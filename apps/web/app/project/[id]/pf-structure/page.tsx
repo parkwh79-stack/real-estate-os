@@ -140,15 +140,21 @@ export default function PfStructurePage() {
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => void runPfPod()}
-          disabled={loading || running}
-          className="inline-flex h-10 items-center gap-2 rounded-lg bg-indigo-600 px-4 text-sm font-bold text-white disabled:opacity-50"
-        >
-          {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-          PF-Credit Pod 실행
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <Link href={"/project/" + encodeURIComponent(projectId) + "/feasibility#dated-financing-review"}
+            className="inline-flex h-10 items-center rounded-lg border border-slate-200 bg-white px-4 text-sm font-bold dark:border-slate-700 dark:bg-slate-900">
+            인출 조건 검토
+          </Link>
+          <button
+            type="button"
+            onClick={() => void runPfPod()}
+            disabled={loading || running}
+            className="inline-flex h-10 items-center gap-2 rounded-lg bg-indigo-600 px-4 text-sm font-bold text-white disabled:opacity-50"
+          >
+            {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+            PF-Credit Pod 실행
+          </button>
+        </div>
       </header>
 
       {loading ? (

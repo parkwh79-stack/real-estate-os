@@ -1,6 +1,6 @@
 # Cash Flow Engine / Cash Flow Agent Roadmap
 
-Updated: 2026-07-16
+Updated: 2026-11-30
 Project: REALYTICS AI LAB  
 Module Code: P1-Calculation-CashFlow-Scenario-Engine  
 Agent Name: Cash Flow Engine / Cash Flow Agent  
@@ -19,6 +19,8 @@ Agent Name: Cash Flow Engine / Cash Flow Agent
 - `POST /projects/{id}/feasibility/model-review`의 `dated_financing`은 명시 입력을
   사용해 ACT/365F, ACT/360 이자, 인출 조건·한도, 만기 의무와 상환 부족액을 검토한다.
   기간 내 단리와 비회전 약정을 지원한다. 만기 이후 추가 이자·상환은 별도 검토한다.
+  선택한 인출 회차는 약정 조항·인허가 원문과 이행·대주 확인일을 대사한다.
+  보류 사유와 계산에 실제 사용한 입력을 저장 실행에 함께 기록한다.
 - 같은 API의 `rental_exit`은 입력된 기간별 임대 운영, 제한 보증금, LTV·DSCR·Debt Yield·약정한도,
   만기일 차환, 매각 정산, 투자자별 원금 순위 및 잔여현금 비율을 계산한다.
   임대차별 자동 수납 스케줄, 고급 투자자 배분, 법정 세액 자동 적용은 후속 범위다.

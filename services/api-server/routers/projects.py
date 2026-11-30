@@ -3287,17 +3287,29 @@ def get_workbook_input_reconciliation(project_id: str, request: Request):
     return reconcile_workbook_inputs(project)
 
 
+@router.get("/{project_id}/feasibility/draw-condition-sources")
+def get_draw_condition_sources(project_id: str, request: Request, response: Response):
+    authorize_request(request, "project:read")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"documents": _project_review_archive_options(project_id, project)}
+
+
 @router.post("/{project_id}/feasibility/model-review")
 def run_feasibility_model_review(project_id: str, request: Request, payload: Dict[str, Any]):
-    authorize_request(request, "project:analyze")
+    authorization = authorize_request(request, "project:analyze")
     project = authoritative_project(project_id, request)
     enforce_project_tenant_scope(request, project)
 
     model = payload.get("model")
     assumptions = payload.get("assumptions")
     reason = payload.get("reason")
-    if (set(payload) != {"model", "assumptions", "reason"} or not isinstance(assumptions, dict)
-            or not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 1000):
+    required = {"model", "assumptions", "reason"}
+    has_draw_review = "drawConditionReview" in payload
+    if (not required <= payload.keys() or payload.keys() - required - {"drawConditionReview"}
+            or not isinstance(assumptions, dict) or not isinstance(reason, str)
+            or not 1 <= len(reason.strip()) <= 1000 or (has_draw_review and model != "dated_financing")):
         raise HTTPException(status_code=422, detail="검토 방식, 입력 자료와 가정의 근거를 확인하세요.")
     if model == "dated_financing":
         from core.dated_financing import run_dated_financing
@@ -3310,16 +3322,43 @@ def run_feasibility_model_review(project_id: str, request: Request, payload: Dic
 
     try:
         # Five full snapshots are reopened together on the review screen.
-        input_size = len(json.dumps(assumptions, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+        bounded_input = payload if has_draw_review else assumptions
+        input_size = len(json.dumps(bounded_input, ensure_ascii=False, allow_nan=False).encode("utf-8"))
         if input_size > 256 * 1024:
             raise HTTPException(status_code=413, detail="검토 입력 용량이 256 KiB를 초과합니다.")
+        source_review = {}
+        if has_draw_review:
+            actor = verified_actor_id(authorization)
+            from pydantic import ValidationError
+            from use_cases.draw_condition_review import (
+                DrawConditionReview,
+                draw_condition_archive_ids,
+                prepare_draw_condition_review,
+            )
+
+            try:
+                selection = DrawConditionReview.model_validate(payload["drawConditionReview"])
+            except ValidationError as exc:
+                message = "인출일과 트랜치, 조건별 원본·위치 및 이행·대주 확인일을 확인하세요."
+                validator_message = exc.errors(include_input=False, include_url=False)[0]["msg"]
+                if validator_message.startswith("Value error, "):
+                    message = validator_message.removeprefix("Value error, ")
+                raise HTTPException(status_code=422, detail=message) from exc
+            sources = _project_archive_sources(project_id, project, draw_condition_archive_ids(selection))
+            assumptions, review = prepare_draw_condition_review(assumptions, selection, sources)
+            source_review = {"drawConditionSelection": selection.model_dump(exclude_none=True),
+                             "drawConditionReview": review, "reviewedBy": actor}
+
         calculation = engine(assumptions)
         snapshot = {"assumptions": assumptions, "reason": reason.strip(), "source": "analyst_model_review",
-                    "engineVersion": calculation.get("engineVersion", f"{model}-v1")}
+                    "engineVersion": calculation.get("engineVersion", f"{model}-v1"), **source_review}
         digest = financial_input_hash(snapshot)
         result = {**calculation, "analysisOnly": True, "reportEligible": False}
+        if source_review:
+            result["drawConditionReview"] = source_review["drawConditionReview"]
         result_size = len(json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-        if input_size + result_size > 600 * 1024:
+        snapshot_size = len(json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode("utf-8")) if source_review else input_size
+        if snapshot_size + result_size > 600 * 1024:
             raise HTTPException(status_code=413, detail="저장할 검토안이 너무 큽니다. 기간이나 거래 건수를 줄여 주세요.")
     except (ValueError, RecursionError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -3423,21 +3462,10 @@ def get_project_statutory_cost_review(project_id: str, request: Request, respons
         exact_basis = _scoped_calculation_run(project_id, request, base_run_id)
         if exact_basis and reviewable_statutory_basis(exact_basis):
             runs = [*runs, exact_basis]
-    documents = project_source_document_read_repository(project_id, project).list(project_id)
-    documents_by_archive = {}
-    for document in documents:
-        if not isinstance(document, dict):
-            continue
-        archive_id = document.get("archiveId") or document.get("originalFileHash")
-        if isinstance(archive_id, str) and len(archive_id) == 64:
-            documents_by_archive[archive_id] = {
-                "archiveId": archive_id,
-                "fileName": document.get("originalFileName") or "보관 원본",
-            }
     response.headers["Cache-Control"] = "private, no-store"
     return {
         **study,
-        "documents": list(documents_by_archive.values()),
+        "documents": _project_review_archive_options(project_id, project),
         "basisRuns": [{
             "calculationRunId": run["calculationRunId"],
             "financialInputHash": run["financialInputHash"],
@@ -3446,6 +3474,17 @@ def get_project_statutory_cost_review(project_id: str, request: Request, respons
             "lastMonthIndex": len((run.get("resultSnapshot") or {}).get("monthlyCashFlow") or []) - 1,
         } for run in runs if reviewable_statutory_basis(run)],
     }
+
+
+def _project_review_archive_options(project_id: str, project: dict) -> list[dict]:
+    documents = {}
+    for document in project_source_document_read_repository(project_id, project).list(project_id):
+        if not isinstance(document, dict):
+            continue
+        archive_id = document.get("archiveId") or document.get("originalFileHash")
+        if isinstance(archive_id, str) and re.fullmatch(r"[0-9a-f]{64}", archive_id):
+            documents[archive_id] = {"archiveId": archive_id, "fileName": document.get("originalFileName") or "보관 원본"}
+    return list(documents.values())
 
 
 def _project_archive_sources(project_id: str, project: dict, archive_ids: set[str]) -> dict[str, dict]:
@@ -3468,11 +3507,6 @@ def get_project_collateral_review(project_id: str, request: Request, response: R
     authorize_request(request, "project:read")
     project = authoritative_project(project_id, request)
     enforce_project_tenant_scope(request, project)
-    documents = {}
-    for document in project_source_document_read_repository(project_id, project).list(project_id):
-        archive_id = document.get("archiveId") or document.get("originalFileHash")
-        if isinstance(archive_id, str) and re.fullmatch(r"[0-9a-f]{64}", archive_id):
-            documents[archive_id] = {"archiveId": archive_id, "fileName": document.get("originalFileName") or "보관 원본"}
     saved = project.get("collateralReview")
     is_current = None
     if isinstance(saved, dict):
@@ -3487,7 +3521,7 @@ def get_project_collateral_review(project_id: str, request: Request, response: R
     else:
         saved = None
     response.headers["Cache-Control"] = "private, no-store"
-    return {"schemaVersion": COLLATERAL_REVIEW_VERSION, "documents": list(documents.values()),
+    return {"schemaVersion": COLLATERAL_REVIEW_VERSION, "documents": _project_review_archive_options(project_id, project),
             "saved": saved, "isCurrent": is_current}
 
 

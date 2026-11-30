@@ -1,9 +1,11 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { apiBase, authHeaders } from "../../lib/auth-client";
 import type { CalculationRunRecord } from "../../lib/project-client";
 import { modelReviewOptions, type Model } from "./model-review-options";
+import { DrawConditionEditor, restoreDrawAssumptions, type DrawConditionSelection } from "./draw-condition-editor";
+import { DrawConditionResults } from "./draw-condition-results";
 
 function money(value: unknown) {
   return typeof value === "number" && Number.isFinite(value)
@@ -19,6 +21,8 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
   const [model, setModel] = useState<Model>("dated_financing");
   const config = modelReviewOptions[model];
   const [assumptions, setAssumptions] = useState("");
+  const [drawConditionSelection, setDrawConditionSelection] = useState<DrawConditionSelection>({ bindings: [] });
+  const detailsRef = useRef<HTMLDetailsElement>(null);
   const [reason, setReason] = useState("");
   const [runs, setRuns] = useState<CalculationRunRecord[]>([]);
   const [historyChecked, setHistoryChecked] = useState(false);
@@ -28,9 +32,18 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
   const [error, setError] = useState("");
   const endpoint = `${apiBase}/projects/${encodeURIComponent(projectId)}`;
 
+  useEffect(() => {
+    const details = detailsRef.current;
+    if (details && window.location.hash === "#" + details.id) {
+      details.open = true;
+      details.scrollIntoView();
+    }
+  }, []);
+
   function changeModel(value: Model) {
     setModel(value);
     setAssumptions("");
+    setDrawConditionSelection({ bindings: [] });
     setReason("");
     setRuns([]);
     setHistoryChecked(false);
@@ -61,7 +74,11 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
     const run = runs.find((row) => row.calculationRunId === runId);
     setSelected(runId);
     setResult(run?.resultSnapshot ?? null);
-    setAssumptions(run?.inputSnapshot?.assumptions ? JSON.stringify(run.inputSnapshot.assumptions, null, 2) : "");
+    const snapshot = run?.inputSnapshot;
+    const selection = snapshot?.drawConditionSelection as DrawConditionSelection | undefined;
+    setDrawConditionSelection(Array.isArray(selection?.bindings) ? selection : { bindings: [] });
+    const inputs = model === "dated_financing" ? restoreDrawAssumptions(snapshot) : snapshot?.assumptions;
+    setAssumptions(inputs ? JSON.stringify(inputs, null, 2) : "");
     setReason(typeof run?.inputSnapshot?.reason === "string" ? run.inputSnapshot.reason : "");
   }
 
@@ -82,7 +99,9 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
       const response = await fetch(`${endpoint}/feasibility/model-review`, {
         method: "POST",
         headers: { ...authHeaders("web"), "Content-Type": "application/json" },
-        body: JSON.stringify({ model, assumptions: input, reason: reason.trim() }),
+        body: JSON.stringify({ model, assumptions: input, reason: reason.trim(),
+          ...(model === "dated_financing" && drawConditionSelection.bindings.length ? { drawConditionReview: drawConditionSelection } : {}),
+        }),
       });
       const body = await response.json() as Record<string, unknown>;
       if (!response.ok) throw new Error(typeof body.detail === "string" ? body.detail : "입력값과 분석 권한을 확인해 주세요.");
@@ -100,7 +119,7 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
   const summary = result?.summary as Record<string, unknown> | undefined;
   const rows = result?.[config.detailKey];
   const refinance = result?.refinance as Record<string, unknown> | undefined;
-  return <details className="rounded-xl border border-re-border bg-re-surface p-5">
+  return <details id="dated-financing-review" ref={detailsRef} className="scroll-mt-24 rounded-xl border border-re-border bg-re-surface p-5">
     <summary className="cursor-pointer font-bold">날짜별 금융과 임대·회수 검토</summary>
     <form onSubmit={(event) => void calculate(event)} className="mt-4 space-y-3">
       <fieldset disabled={busy} className="space-y-3">
@@ -113,6 +132,7 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
         <p className="text-sm text-re-secondary">{config.description}</p>
         <button type="button" onClick={() => {
           setAssumptions(JSON.stringify(config.example, null, 2));
+          setDrawConditionSelection({ bindings: [] });
           setReason(""); setResult(null); setSelected(""); setError("");
         }} className="rounded-lg border border-re-border px-3 py-2 text-sm font-semibold text-re-action">합성 예시 입력</button>
         <label className="grid gap-1 text-sm font-semibold">검토 입력 (JSON)
@@ -120,6 +140,8 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
             spellCheck={false} value={assumptions} onChange={(event) => setAssumptions(event.target.value)} maxLength={240_000}
             required placeholder="예시를 불러오거나 검토할 입력을 붙여넣으세요." />
         </label>
+        {model === "dated_financing" && <DrawConditionEditor projectId={projectId} endpoint={endpoint}
+          assumptions={assumptions} selection={drawConditionSelection} onChange={setDrawConditionSelection} />}
         <label className="grid gap-1 text-sm font-semibold">입력 근거와 검토 사유
           <input className="rounded-lg border border-re-border bg-re-surface p-2" type="text" value={reason}
             onChange={(event) => setReason(event.target.value)} maxLength={1000} required />
@@ -167,6 +189,7 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
           </tr>)}</tbody>
         </table>
       </div>}
+      {model === "dated_financing" && <DrawConditionResults projectId={projectId} result={result} money={money} />}
       <details className="text-sm"><summary className="cursor-pointer font-semibold">계산 내역</summary>
         <pre className="mt-2 max-h-80 overflow-auto rounded-lg bg-re-subtle p-3 text-xs">{JSON.stringify(result, null, 2)}</pre>
       </details>
