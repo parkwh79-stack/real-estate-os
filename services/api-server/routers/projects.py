@@ -3307,9 +3307,11 @@ def run_feasibility_model_review(project_id: str, request: Request, payload: Dic
     reason = payload.get("reason")
     required = {"model", "assumptions", "reason"}
     has_draw_review = "drawConditionReview" in payload
-    if (not required <= payload.keys() or payload.keys() - required - {"drawConditionReview"}
+    has_permit_review = "permitScheduleReview" in payload
+    has_linked_review = has_draw_review or has_permit_review
+    if (not required <= payload.keys() or payload.keys() - required - {"drawConditionReview", "permitScheduleReview"}
             or not isinstance(assumptions, dict) or not isinstance(reason, str)
-            or not 1 <= len(reason.strip()) <= 1000 or (has_draw_review and model != "dated_financing")):
+            or not 1 <= len(reason.strip()) <= 1000 or (has_linked_review and model != "dated_financing")):
         raise HTTPException(status_code=422, detail="검토 방식, 입력 자료와 가정의 근거를 확인하세요.")
     if model == "dated_financing":
         from core.dated_financing import run_dated_financing
@@ -3322,40 +3324,68 @@ def run_feasibility_model_review(project_id: str, request: Request, payload: Dic
 
     try:
         # Five full snapshots are reopened together on the review screen.
-        bounded_input = payload if has_draw_review else assumptions
+        bounded_input = payload if has_linked_review else assumptions
         input_size = len(json.dumps(bounded_input, ensure_ascii=False, allow_nan=False).encode("utf-8"))
         if input_size > 256 * 1024:
             raise HTTPException(status_code=413, detail="검토 입력 용량이 256 KiB를 초과합니다.")
         source_review = {}
-        if has_draw_review:
-            actor = verified_actor_id(authorization)
+        calculation = draw_review = permit_comparison = None
+        if has_linked_review:
             from pydantic import ValidationError
             from use_cases.draw_condition_review import (
                 DrawConditionReview,
                 draw_condition_archive_ids,
                 prepare_draw_condition_review,
             )
+            from use_cases.permit_schedule_review import (
+                PermitScheduleReview,
+                permit_schedule_archive_ids,
+                run_permit_schedule_review,
+            )
 
+            actor = verified_actor_id(authorization)
             try:
-                selection = DrawConditionReview.model_validate(payload["drawConditionReview"])
+                draw_selection = (DrawConditionReview.model_validate(payload["drawConditionReview"])
+                                  if has_draw_review else None)
+                permit_selection = (PermitScheduleReview.model_validate(payload["permitScheduleReview"])
+                                    if has_permit_review else None)
             except ValidationError as exc:
-                message = "인출일과 트랜치, 조건별 원본·위치 및 이행·대주 확인일을 확인하세요."
+                message = "인출·지급 일정의 날짜, 금액 및 연결한 원본 위치를 확인하세요."
                 validator_message = exc.errors(include_input=False, include_url=False)[0]["msg"]
                 if validator_message.startswith("Value error, "):
                     message = validator_message.removeprefix("Value error, ")
                 raise HTTPException(status_code=422, detail=message) from exc
-            sources = _project_archive_sources(project_id, project, draw_condition_archive_ids(selection))
-            assumptions, review = prepare_draw_condition_review(assumptions, selection, sources)
-            source_review = {"drawConditionSelection": selection.model_dump(exclude_none=True),
-                             "drawConditionReview": review, "reviewedBy": actor}
 
-        calculation = engine(assumptions)
+            draw_archive_ids = draw_condition_archive_ids(draw_selection) if draw_selection else set()
+            permit_archive_ids = permit_schedule_archive_ids(permit_selection) if permit_selection else set()
+            sources = _project_archive_sources(project_id, project, draw_archive_ids | permit_archive_ids)
+            source_review["reviewedBy"] = actor
+            if permit_selection:
+                assumptions, revised, calculation, draw_review, permit_comparison = run_permit_schedule_review(
+                    assumptions, permit_selection, sources, draw_selection,
+                )
+                source_review.update(
+                    permitScheduleSelection=permit_selection.model_dump(exclude_none=True),
+                    permitScheduleSources={archive_id: sources[archive_id] for archive_id in sorted(permit_archive_ids)},
+                    revisedAssumptions=revised,
+                )
+            elif draw_selection:
+                assumptions, draw_review = prepare_draw_condition_review(assumptions, draw_selection, sources)
+
+            if draw_selection:
+                source_review.update(drawConditionSelection=draw_selection.model_dump(exclude_none=True),
+                                     drawConditionReview=draw_review)
+
+        if calculation is None:
+            calculation = engine(assumptions)
         snapshot = {"assumptions": assumptions, "reason": reason.strip(), "source": "analyst_model_review",
                     "engineVersion": calculation.get("engineVersion", f"{model}-v1"), **source_review}
         digest = financial_input_hash(snapshot)
         result = {**calculation, "analysisOnly": True, "reportEligible": False}
-        if source_review:
-            result["drawConditionReview"] = source_review["drawConditionReview"]
+        if draw_review is not None:
+            result["drawConditionReview"] = draw_review
+        if permit_comparison is not None:
+            result["permitScheduleReview"] = permit_comparison
         result_size = len(json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8"))
         snapshot_size = len(json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode("utf-8")) if source_review else input_size
         if snapshot_size + result_size > 600 * 1024:

@@ -190,3 +190,90 @@ def test_draw_evidence_cannot_be_forged_or_used_for_an_unbound_draw(draw_review_
         response = client.post(MODEL_REVIEW, json=attempt)
         assert response.status_code == 422, response.text
     assert saved == []
+
+
+def _permit_schedule_payload():
+    assumptions = dated_scenario(openingRepaymentCash=75_000)
+    return {
+        "model": "dated_financing",
+        "assumptions": assumptions,
+        "reason": "인허가 지연에 따른 공사비와 PF 인출 검토",
+        "permitScheduleReview": {
+            "baselinePermitDate": "2024-02-28", "revisedPermitDate": "2024-03-04",
+            "permitSource": {"archiveId": ARCHIVES["permit"], "location": "2쪽 기준 공정"},
+            "openingOperatingCash": 1_000,
+            "operatingCashMovements": [
+                {"movementId": "construction-1", "label": "공사비 1차", "date": "2024-02-28",
+                 "kind": "construction_payment", "amount": 30_000, "shiftWithPermit": True,
+                 "source": {"archiveId": ARCHIVES["fulfillment"], "location": "3쪽 지급표"}},
+                {"movementId": "fixed-1", "label": "고정 관리비", "date": "2024-03-01",
+                 "kind": "other_payment", "amount": 5_000, "shiftWithPermit": False},
+                {"movementId": "receipt-1", "label": "사업 수입", "date": "2024-03-05",
+                 "kind": "receipt", "amount": 2_000, "shiftWithPermit": False},
+            ],
+            "operatingDraws": [{"trancheId": "senior", "drawDate": "2024-02-28", "shiftWithPermit": True}],
+        },
+    }
+
+
+def test_permit_schedule_delay_saves_both_financing_inputs_and_operating_shortfall(draw_review_project):
+    authority, _events, client, saved = draw_review_project
+    original = deepcopy(authority.row)
+    payload = _permit_schedule_payload()
+    payload["assumptions"]["tranches"][0]["drawAvailableThrough"] = "2024-03-02"
+    response = client.post(MODEL_REVIEW, json=payload)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    comparison = result["permitScheduleReview"]
+    assert result["analysisOnly"] and not result["reportEligible"]
+    assert comparison["delayDays"] == 5
+    assert comparison["permitSource"]["fileName"] == "permit.pdf"
+    assert comparison["movedPayments"][0]["revisedDate"] == "2024-03-04"
+    assert comparison["movedPayments"][0]["source"]["fileName"] == "fulfillment.pdf"
+    assert comparison["movedDraws"][0]["revisedDate"] == "2024-03-04"
+    assert comparison["baseline"]["summary"]["firstOperatingShortfallDate"] is None
+    revised = comparison["revised"]
+    assert revised["summary"]["firstOperatingShortfallDate"] == "2024-03-01"
+    assert revised["summary"]["peakOperatingShortfall"] == 34_000
+    assert revised["summary"]["endingOperatingCash"] == -32_000
+    assert revised["summary"]["peakMaturityShortfall"] == 0
+    assert revised["draws"][0]["reason"] == "outside_draw_window"
+    assert revised["summary"]["totalOperatingDrawn"] == 0
+    assert comparison["baseline"]["summary"]["totalInterestAccrued"] == 120
+    assert revised["summary"]["totalInterestAccrued"] == 0
+
+    record = saved[0]
+    snapshot = record["inputSnapshot"]
+    assert snapshot["assumptions"] == payload["assumptions"]
+    assert snapshot["revisedAssumptions"]["tranches"][0]["drawAvailableThrough"] == "2024-03-02"
+    assert snapshot["permitScheduleSelection"] == payload["permitScheduleReview"]
+    assert snapshot["reviewedBy"] == "verified-analysis-user"
+    assert snapshot["financialInputHash"] == financial_input_hash({
+        key: value for key, value in snapshot.items() if key != "financialInputHash"
+    })
+    assert run_dated_financing(snapshot["revisedAssumptions"])["draws"][0]["reason"] == "outside_draw_window"
+    assert client.get(DRAW_REVIEW_RUNS).json()["records"] == [record]
+    assert authority.row == original
+
+
+def test_permit_schedule_applies_same_evidence_dates_to_both_draw_dates(draw_review_project):
+    _authority, _events, client, saved = draw_review_project
+    payload = _permit_schedule_payload()
+    payload["drawConditionReview"] = _draw_review_payload()["drawConditionReview"]
+    _draw_review_condition(payload)["lenderConfirmation"] = {"date": "2024-03-01", "source": {
+        "archiveId": ARCHIVES["lender"], "location": "대주 확인서 1쪽"}}
+    response = client.post(MODEL_REVIEW, json=payload)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    snapshot = saved[0]["inputSnapshot"]
+    assert snapshot["assumptions"]["tranches"][0]["draws"][0]["conditionsMet"] is False
+    assert snapshot["revisedAssumptions"]["tranches"][0]["draws"][0]["conditionsMet"] is True
+    assert snapshot["drawConditionSelection"] == payload["drawConditionReview"]
+    assert result["drawConditionReview"]["bindings"][0]["conditions"][0]["status"] == "confirmed_after_draw"
+    assert result["permitScheduleReview"]["revised"]["summary"]["totalOperatingDrawn"] == 36_500
+    assert result["permitScheduleReview"]["revised"]["summary"]["totalInterestAccrued"] == 70
+
+    payload["permitScheduleReview"]["permitSource"]["archiveId"] = "f" * 64
+    assert client.post(MODEL_REVIEW, json=payload).status_code == 422
+    assert client.post(MODEL_REVIEW, json={**payload, "model": "rental_exit"}).status_code == 422
+    assert len(saved) == 1

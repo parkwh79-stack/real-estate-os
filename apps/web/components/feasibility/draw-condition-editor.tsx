@@ -63,7 +63,7 @@ export function restoreDrawAssumptions(snapshot?: Record<string, unknown>): unkn
   }) };
 }
 
-function readDrawTargets(assumptions: string): Map<string, DrawKey> {
+export function readDrawTargets(assumptions: string): Map<string, DrawKey> {
   const targets = new Map<string, DrawKey>();
   try {
     const parsed = record(JSON.parse(assumptions));
@@ -86,7 +86,7 @@ function readDrawTargets(assumptions: string): Map<string, DrawKey> {
 type ArchiveDocument = { archiveId: string; fileName: string };
 type SourceFieldProps = { projectId: string; documents: ArchiveDocument[]; label: string };
 
-function SourceField({ projectId, documents, label, value, onChange }: SourceFieldProps & {
+export function SourceField({ projectId, documents, label, value, onChange }: SourceFieldProps & {
   value: SourceSelection; onChange: (source: SourceSelection) => void;
 }) {
   return <div className="grid min-w-0 gap-2 sm:grid-cols-2">
@@ -133,25 +133,12 @@ function blankCondition(): Condition {
   return { label: "", agreement: EMPTY_SOURCE, permitCondition: EMPTY_SOURCE };
 }
 
-export function DrawConditionEditor({ projectId, endpoint, assumptions, selection, onChange }: {
-  projectId: string;
-  endpoint: string;
-  assumptions: string;
-  selection: DrawConditionSelection;
-  onChange: (selection: DrawConditionSelection) => void;
-}) {
-  const targets = useMemo(() => readDrawTargets(assumptions), [assumptions]);
-  const [chosenKey, setChosenKey] = useState("");
+export function useDrawConditionSources(endpoint: string, active: boolean) {
   const [catalog, setCatalog] = useState<{ documents: ArchiveDocument[]; error?: string } | null>(null);
   const [catalogRequest, setCatalogRequest] = useState(0);
-  const hasBindings = selection.bindings.length > 0;
-  const documents = catalog?.documents ?? [];
-  const availableTargets = [...targets].filter(([key]) =>
-    !selection.bindings.some((binding) => drawKey(binding.trancheId, binding.drawDate) === key));
-  const canAdd = availableTargets.some(([key]) => key === chosenKey);
 
   useEffect(() => {
-    if (!hasBindings) return;
+    if (!active) return;
     const controller = new AbortController();
     const load = async () => {
       try {
@@ -167,7 +154,31 @@ export function DrawConditionEditor({ projectId, endpoint, assumptions, selectio
     };
     void load();
     return () => controller.abort();
-  }, [catalogRequest, endpoint, hasBindings]);
+  }, [catalogRequest, endpoint, active]);
+
+  function refreshCatalog() {
+    setCatalog(null);
+    setCatalogRequest((number) => number + 1);
+  }
+
+  return { catalog, refreshCatalog };
+}
+
+export function DrawConditionEditor({ projectId, endpoint, assumptions, selection, onChange }: {
+  projectId: string;
+  endpoint: string;
+  assumptions: string;
+  selection: DrawConditionSelection;
+  onChange: (selection: DrawConditionSelection) => void;
+}) {
+  const targets = useMemo(() => readDrawTargets(assumptions), [assumptions]);
+  const [chosenKey, setChosenKey] = useState("");
+  const hasBindings = selection.bindings.length > 0;
+  const { catalog, refreshCatalog } = useDrawConditionSources(endpoint, hasBindings);
+  const documents = catalog?.documents ?? [];
+  const availableTargets = [...targets].filter(([key]) =>
+    !selection.bindings.some((binding) => drawKey(binding.trancheId, binding.drawDate) === key));
+  const canAdd = availableTargets.some(([key]) => key === chosenKey);
 
   function replaceConditions(index: number, conditions: Condition[]) {
     onChange({ bindings: selection.bindings.map((binding, current) => current === index ? { ...binding, conditions } : binding) });
@@ -202,9 +213,7 @@ export function DrawConditionEditor({ projectId, endpoint, assumptions, selectio
           {!documents.length && <p>{catalog.error ?? "연결할 보관 문서가 없습니다."}</p>}
           <Link href={"/project/" + encodeURIComponent(projectId) + "/input-package"} target="_blank" rel="noreferrer"
             className="font-semibold text-re-action underline">자료 입력 열기</Link>
-          <button type="button" className={buttonClass} onClick={() => {
-            setCatalog(null); setCatalogRequest((number) => number + 1);
-          }}>보관 문서 다시 조회</button>
+          <button type="button" className={buttonClass} onClick={refreshCatalog}>보관 문서 다시 조회</button>
         </>}
     </div>}
     {selection.bindings.map((binding, index) => <fieldset key={drawKey(binding.trancheId, binding.drawDate)}

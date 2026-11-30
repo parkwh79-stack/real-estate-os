@@ -3,13 +3,13 @@
 import Link from "next/link";
 import { archiveReviewPath, drawKey, type ArchiveSource, type DrawConditionReview } from "./draw-condition-editor";
 
-const drawReasons: Record<string, string> = {
+export const drawReasons: Record<string, string> = {
   outside_draw_window: "약정 인출 기간 밖",
   conditions_not_met: "인출 선행조건 미충족",
   commitment_exceeded: "인출 가능 한도 초과",
 };
 
-const evidenceStatuses: Record<string, string> = {
+export const evidenceStatuses: Record<string, string> = {
   met: "인출일까지 증빙 충족",
   fulfillment_missing: "이행 증빙 필요",
   lender_confirmation_missing: "대주 확인 필요",

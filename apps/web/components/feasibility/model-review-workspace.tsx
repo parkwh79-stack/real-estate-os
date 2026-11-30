@@ -6,6 +6,9 @@ import type { CalculationRunRecord } from "../../lib/project-client";
 import { modelReviewOptions, type Model } from "./model-review-options";
 import { DrawConditionEditor, restoreDrawAssumptions, type DrawConditionSelection } from "./draw-condition-editor";
 import { DrawConditionResults } from "./draw-condition-results";
+import { PermitScheduleEditor, permitScheduleDraft, permitScheduleSelection,
+  type PermitScheduleDraft, type PermitScheduleSelection } from "./permit-schedule-editor";
+import { PermitScheduleResults, type PermitScheduleReview } from "./permit-schedule-results";
 
 function money(value: unknown) {
   return typeof value === "number" && Number.isFinite(value)
@@ -22,6 +25,7 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
   const config = modelReviewOptions[model];
   const [assumptions, setAssumptions] = useState("");
   const [drawConditionSelection, setDrawConditionSelection] = useState<DrawConditionSelection>({ bindings: [] });
+  const [scheduleDraft, setScheduleDraft] = useState<PermitScheduleDraft | null>(null);
   const detailsRef = useRef<HTMLDetailsElement>(null);
   const [reason, setReason] = useState("");
   const [runs, setRuns] = useState<CalculationRunRecord[]>([]);
@@ -44,6 +48,7 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
     setModel(value);
     setAssumptions("");
     setDrawConditionSelection({ bindings: [] });
+    setScheduleDraft(null);
     setReason("");
     setRuns([]);
     setHistoryChecked(false);
@@ -77,6 +82,8 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
     const snapshot = run?.inputSnapshot;
     const selection = snapshot?.drawConditionSelection as DrawConditionSelection | undefined;
     setDrawConditionSelection(Array.isArray(selection?.bindings) ? selection : { bindings: [] });
+    const savedSchedule = snapshot?.permitScheduleSelection as PermitScheduleSelection | undefined;
+    setScheduleDraft(savedSchedule ? permitScheduleDraft(savedSchedule) : null);
     const inputs = model === "dated_financing" ? restoreDrawAssumptions(snapshot) : snapshot?.assumptions;
     setAssumptions(inputs ? JSON.stringify(inputs, null, 2) : "");
     setReason(typeof run?.inputSnapshot?.reason === "string" ? run.inputSnapshot.reason : "");
@@ -96,11 +103,13 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
       if (!input || Array.isArray(input) || typeof input !== "object") {
         throw new Error("검토 입력은 하나의 JSON 객체로 입력해 주세요.");
       }
+      const schedule = model === "dated_financing" && scheduleDraft ? permitScheduleSelection(scheduleDraft) : null;
       const response = await fetch(`${endpoint}/feasibility/model-review`, {
         method: "POST",
         headers: { ...authHeaders("web"), "Content-Type": "application/json" },
         body: JSON.stringify({ model, assumptions: input, reason: reason.trim(),
           ...(model === "dated_financing" && drawConditionSelection.bindings.length ? { drawConditionReview: drawConditionSelection } : {}),
+          ...(schedule ? { permitScheduleReview: schedule } : {}),
         }),
       });
       const body = await response.json() as Record<string, unknown>;
@@ -119,6 +128,7 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
   const summary = result?.summary as Record<string, unknown> | undefined;
   const rows = result?.[config.detailKey];
   const refinance = result?.refinance as Record<string, unknown> | undefined;
+  const scheduleReview = result?.permitScheduleReview as PermitScheduleReview | undefined;
   return <details id="dated-financing-review" ref={detailsRef} className="scroll-mt-24 rounded-xl border border-re-border bg-re-surface p-5">
     <summary className="cursor-pointer font-bold">날짜별 금융과 임대·회수 검토</summary>
     <form onSubmit={(event) => void calculate(event)} className="mt-4 space-y-3">
@@ -133,6 +143,7 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
         <button type="button" onClick={() => {
           setAssumptions(JSON.stringify(config.example, null, 2));
           setDrawConditionSelection({ bindings: [] });
+          setScheduleDraft(null);
           setReason(""); setResult(null); setSelected(""); setError("");
         }} className="rounded-lg border border-re-border px-3 py-2 text-sm font-semibold text-re-action">합성 예시 입력</button>
         <label className="grid gap-1 text-sm font-semibold">검토 입력 (JSON)
@@ -140,8 +151,12 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
             spellCheck={false} value={assumptions} onChange={(event) => setAssumptions(event.target.value)} maxLength={240_000}
             required placeholder="예시를 불러오거나 검토할 입력을 붙여넣으세요." />
         </label>
-        {model === "dated_financing" && <DrawConditionEditor projectId={projectId} endpoint={endpoint}
-          assumptions={assumptions} selection={drawConditionSelection} onChange={setDrawConditionSelection} />}
+        {model === "dated_financing" && <>
+          <DrawConditionEditor projectId={projectId} endpoint={endpoint} assumptions={assumptions}
+            selection={drawConditionSelection} onChange={setDrawConditionSelection} />
+          <PermitScheduleEditor projectId={projectId} endpoint={endpoint} assumptions={assumptions}
+            draft={scheduleDraft} onChange={setScheduleDraft} />
+        </>}
         <label className="grid gap-1 text-sm font-semibold">입력 근거와 검토 사유
           <input className="rounded-lg border border-re-border bg-re-surface p-2" type="text" value={reason}
             onChange={(event) => setReason(event.target.value)} maxLength={1000} required />
@@ -166,6 +181,10 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
     {error && <p role="alert" className="mt-3 text-sm text-re-danger">{error}</p>}
     {result && <section aria-label="저장된 분석 결과" className="mt-4 space-y-3">
       <p className="text-sm font-bold">저장된 분석 결과 <span className="font-normal text-re-secondary">· 검토용</span></p>
+      {scheduleReview && <>
+        <PermitScheduleResults projectId={projectId} review={scheduleReview} money={money} />
+        <h3 className="text-sm font-bold">기준안의 금융 내역</h3>
+      </>}
       {result.status === "partial" && <p className="text-sm text-re-danger">만기 미상환분의 추가 이자·비용을 입력하면 매각 정산과 배분을 계산할 수 있습니다.</p>}
       {model === "dated_financing" && Number(summary?.maturitiesPending) > 0 &&
         <p className="text-sm text-re-secondary">기준일 이후 만기가 {Number(summary?.maturitiesPending)}건 남았습니다.</p>}
