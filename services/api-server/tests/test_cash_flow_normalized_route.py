@@ -136,3 +136,71 @@ def test_program_area_drawing_uses_project_archive_and_survives_reopen(normalize
     assert latest["inputSnapshot"]["programAreaBasis"]["construction"]["revision"] == "R3"
     assert any(row["label"] == "토지·시공 면적 근거" for row in comparison["inputChanges"])
     assert next(row["delta"] for row in comparison["metrics"] if row["key"] == "totalProjectCost") == -50_500_000
+
+
+def test_program_sales_requires_all_product_rows_and_reopens_with_exact_amounts(normalized_cash_flow, monkeypatch):
+    from use_cases.cash_flow_comparison import compare_cash_flow_runs
+
+    authority, _events, client, saved = normalized_cash_flow
+    authority.row["feasibility_input"].pop("total_revenue")
+    authority.row["project"]["type"] = "apartment"
+    products = [
+        {"type": "공공분양 84㎡", "units": 10, "contractAreaPy": 31.25, "pricePerPy": 20_000_000},
+        {"type": "임대 84㎡", "units": 5, "pricePerPy": 10_000_000},
+    ]
+    authority.row["sales_assumptions"] = {"product_mix": products}
+    monkeypatch.setattr(projects, "list_deal_state_records", lambda *_args, **_kwargs: [])
+    build = "/projects/p/feasibility/build-input"
+    run = "/projects/p/cash-flow/run"
+    list_runs = "/projects/p/calculation-runs?engine_key=cash_flow_engine&limit=3"
+
+    attempt = client.post(build, json={"apply": True})
+    assert attempt.status_code == 200, attempt.text
+    body = attempt.json()
+    assert body["applied"] is False and body["programRevenueIncomplete"]
+    basis = body["programBreakdown"]["programRevenueBasis"]
+    assert basis["amountKrw"] is None
+    assert basis["rows"][0]["revenue"] == 6_250_000_000
+    assert basis["rows"][1]["missing"] == ["contractAreaPy"]
+    assert "total_revenue" not in authority.row["feasibility_input"]
+
+    products[1]["contractAreaPy"] = 29.5
+    expected = 6_250_000_000 + 1_475_000_000
+    adopted = client.post(build, json={})
+    assert adopted.status_code == 200, adopted.text
+    assert adopted.json()["applied"]
+    assert adopted.json()["feasibilityInput"]["total_revenue"] == expected
+
+    first = client.post(run, json={})
+    assert first.status_code == 200, first.text
+    first_id = first.json()["calculationRunId"]
+    persisted = client.get(list_runs).json()["records"][0]
+    assert persisted["calculationRunId"] == first_id
+    snapshot = persisted["inputSnapshot"]
+    assert snapshot["programRevenueBasis"]["amountKrw"] == expected
+    assert not snapshot["programRevenueBasis"]["rows"][0]["isRental"]
+    assert snapshot["programRevenueBasis"]["rows"][0]["contractAreaPy"] == 31.25
+    assert [row["totalSalesRevenue"] for row in snapshot["productMix"]] == [6_250_000_000, 1_475_000_000]
+    assert snapshot["productMix"][1]["defaultCollection"] == "forward_sale_closing"
+    assert persisted["resultSnapshot"]["summary"]["totalRevenue"] == expected
+    assert sum(sum(row["cashIn"]["salesCollection"].values())
+               for row in persisted["resultSnapshot"]["monthlyCashFlow"]) == pytest.approx(expected)
+
+    authority.row["sales_assumptions"]["product_mix"][1].pop("contractAreaPy")
+    assert client.post(build, json={}).json()["programRevenueIncomplete"]
+    assert authority.row["feasibility_input"]["total_revenue"] == expected
+    authority.row["sales_assumptions"]["product_mix"][1]["contractAreaPy"] = 30.5
+    assert client.post(build, json={}).json()["applied"]
+    replay = client.post(run, json={})
+    assert replay.status_code == 200, replay.text
+    changed, original = client.get(list_runs).json()["records"]
+    assert original == persisted
+    assert changed["inputSnapshot"]["programRevenueBasis"]["amountKrw"] == expected + 50_000_000
+    compared = compare_cash_flow_runs(original, changed)
+    assert any(row["label"] == "상품별 계약면적·분양수입 근거" for row in compared["inputChanges"])
+    assert len(saved) >= 2
+
+    direct = {key: value for key, value in snapshot.items() if key != "financialInputHash"}
+    supplied = client.post(run, json=direct)
+    assert supplied.status_code == 200, supplied.text
+    assert "programRevenueBasis" not in client.get(list_runs).json()["records"][0]["inputSnapshot"]

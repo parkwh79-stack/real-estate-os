@@ -27,6 +27,8 @@ def development_feasibility_input_basis(
     """
     source = deep_merge(project_data, overrides)
     basis = {key: deepcopy(source[key]) for key in _DEVELOPMENT_FEASIBILITY_INPUT_KEYS if key in source}
+    if not overrides and "feasibility_input_sources" in source:
+        basis["feasibility_input_sources"] = deepcopy(source["feasibility_input_sources"])
     metadata = source.get("_meta")
     if isinstance(metadata, dict):
         if "parsing_source" in metadata:
@@ -42,4 +44,6 @@ def analyze_development_feasibility_use_case(
 ) -> Dict[str, Any]:
     """Analyze developer/PF feasibility from project state plus request overrides."""
     source_data = deep_merge(project_data, overrides)
+    if overrides:
+        source_data.pop("feasibility_input_sources", None)
     return DevelopmentFeasibilityAgent().analyze(source_data)

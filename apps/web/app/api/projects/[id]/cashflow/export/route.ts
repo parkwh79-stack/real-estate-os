@@ -6,6 +6,9 @@ import { SCHOOL_EDITION_LABELS, SCHOOL_EVENT_LABELS, type SchoolSiteLawBasis } f
 import { STATUTORY_AMOUNT_KIND, STATUTORY_COST_INCLUSION, type SavedStatutoryCostSelection,
   type StatutoryAmountKind } from "../../../../../../lib/statutory-cost-review";
 import type { ProgramAreaBasis } from "../../../../../../lib/program-area-basis";
+import {
+  PROGRAM_REVENUE_COLLECTION_LABEL, programPriceSourceLabel, type ProgramRevenueBasis,
+} from "../../../../../../lib/program-revenue-basis";
 import { trancheAmounts, amountInEok } from "../../../../../../lib/tranche-display";
 
 export const runtime = "nodejs";
@@ -413,6 +416,28 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     }
     for (const column of [2, 3, 4, 9]) area.getColumn(column).numFmt = "#,##0";
     area.getColumn(8).width = 32;
+  }
+
+  const revenueBasis = input.programRevenueBasis as ProgramRevenueBasis | undefined;
+  if (purpose === "draft" && revenueBasis?.status === "estimated" && revenueBasis.rows.length) {
+    const revenue = workbook.addWorksheet("08_상품별수입근거");
+    const collectionLabel = revenueBasis.collectionBasis
+      ? PROGRAM_REVENUE_COLLECTION_LABEL[revenueBasis.collectionBasis] : "수금 방식 미확인";
+    addTitle(revenue, "상품별 수입 근거", collectionLabel + " · 계약면적 원값을 사용");
+    setHeader(revenue.addRow(["상품", "수량", "계약면적(평)", "평당가(원)", "추정 수입(원)", "단가 근거"]));
+    for (const product of revenueBasis.rows) {
+      const row = revenue.addRow([product.type, product.units, product.contractAreaPy, product.pricePerPy,
+        null, programPriceSourceLabel(product.priceSource)]);
+      row.getCell(5).value = { formula: "ROUND(B" + row.number + "*C" + row.number + "*D" + row.number + ",0)",
+        result: product.revenue ?? undefined };
+    }
+    const last = revenue.rowCount;
+    const total = revenue.addRow(["합계"]);
+    total.font = { bold: true };
+    total.getCell(5).value = { formula: "SUM(E4:E" + last + ")", result: revenueBasis.amountKrw ?? undefined };
+    for (const column of [2, 3, 4, 5]) revenue.getColumn(column).numFmt = "#,##0";
+    revenue.getColumn(1).width = 30;
+    revenue.getColumn(6).width = 34;
   }
 
   for (const sheet of workbook.worksheets) {

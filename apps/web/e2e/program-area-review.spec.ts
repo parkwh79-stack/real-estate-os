@@ -13,6 +13,11 @@ test("보관 도면으로 구성한 면적을 같은 저장 현금흐름에서 �
     construction: { kind: "drawing", grossFloorAreaSqm: drawing.grossFloorAreaSqm, revision: drawing.revision,
       amountKrw: 1_800_500_000, sourceLocator: { archiveId, fileName: "사업 도면.pdf", location: drawing.location } },
   };
+  const revenueBasis = {
+    status: "estimated", amountKrw: 3_000_000_000, collectionBasis: "estimated_product_schedule",
+    rows: [{ productId: "program-product-1", type: "84㎡ 일반분양", units: 5, contractAreaPy: 31.25,
+      pricePerPy: 19_200_000, priceSource: "parsed", rentalSaleFactor: null, revenue: 3_000_000_000, missing: [] }],
+  };
   let calculated = false;
   await page.route("**/api/backend/**", async (route) => {
     const url = new URL(route.request().url());
@@ -32,7 +37,7 @@ test("보관 도면으로 구성한 면적을 같은 저장 현금흐름에서 �
       body = { calculationRunId: runId };
     } else if (url.pathname.endsWith("/calculation-runs")) {
       body = { records: calculated && url.searchParams.get("engine_key") === "cash_flow_engine" ? [{
-        calculationRunId: runId, engineKey: "cash_flow_engine", inputSnapshot: { programAreaBasis: areaBasis },
+        calculationRunId: runId, engineKey: "cash_flow_engine", inputSnapshot: { programAreaBasis: areaBasis, programRevenueBasis: revenueBasis },
         resultSnapshot: { summary: { totalRevenue: 3_000_000_000, totalProjectCost: 1_900_500_000 },
           monthlyCashFlow: [{ monthIndex: 0, period: "M0", cashOut: { totalCashOut: 100_000_000 } }] },
       }] : [] };
@@ -51,5 +56,9 @@ test("보관 도면으로 구성한 면적을 같은 저장 현금흐름에서 �
   await page.reload();
   await expect(page.getByRole("link", { name: "사업 도면.pdf" })).toHaveAttribute("href", "/project/" + projectId + "/documents/review?archiveId=" + archiveId);
   await expect(page.getByText(/R2 · A-10 면적표/)).toBeVisible();
+  await page.getByText("저장된 계산의 상품별 수입 근거", { exact: true }).click();
+  const product = page.getByRole("row", { name: /84㎡ 일반분양/ });
+  await expect(product).toContainText("3,000,000,000");
+  await expect(product.getByRole("cell", { name: "31", exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "수식 Excel 다운로드" })).toHaveAttribute("href", "/api/projects/" + projectId + "/cashflow/export?anchorCalculationRunId=" + runId);
 });

@@ -1,4 +1,5 @@
 import math
+from copy import deepcopy
 from typing import Any, Dict, List
 
 from agents.cash_flow_engine import run_cash_flow_engine
@@ -120,6 +121,8 @@ class DevelopmentFeasibilityAgent:
             if pf["missingFields"]
             else build_cash_flow_run_request_from_feasibility_study(feasibility_v2_draft)
         )
+        if cash_flow_request_draft is not None:
+            self._use_composed_revenue(project_data, cash_flow_request_draft)
         cash_flow_run_result = None
         cash_flow_issue = None
         try:
@@ -685,6 +688,43 @@ class DevelopmentFeasibilityAgent:
                          "CapRateExitValue": "NOI / cap_rate", "ForwardSaleLTV": "pf_amount / forward_sale_price",
                          "AppraisalLTV": "pf_amount / appraisal_value"},
         }
+
+    def _use_composed_revenue(self, project_data: Dict[str, Any], request: Dict[str, Any]) -> None:
+        source = (project_data.get("feasibility_input_sources") or {}).get("total_revenue") or {}
+        basis = source.get("revenueBasis")
+        total = request["sourcesAndUses"]["revenue"]["totalSalesRevenue"]
+        if (source.get("source") != "program_composition"
+                or not isinstance(basis, dict) or basis.get("status") != "estimated"
+                or source.get("value") != total or basis.get("amountKrw") != total
+                or "capturedWorkbookCashFlow" in request):
+            return
+
+        rows = basis.get("rows") or []
+        if not rows or any(not isinstance(row, dict) or not row.get("revenue") or row.get("missing") for row in rows):
+            return
+        if sum(row["revenue"] for row in rows) != total:
+            return
+
+        products = []
+        for row in rows:
+            asset_type = self._asset_type(row["assetType"])
+            if asset_type == "other":
+                asset_type = request["project"]["buildingUse"]
+            profile = ASSET_CALCULATION_PROFILES.get(asset_type, ASSET_CALCULATION_PROFILES["other"])
+            products.append({
+                **profile,
+                "productId": row["productId"],
+                "type": asset_type,
+                "productName": row["type"],
+                "units": int(row["units"]),
+                "contractAreaSqm": self._py_to_sqm_or_none(row["contractAreaPy"]),
+                "pricePerPy": row["pricePerPy"],
+                "totalSalesRevenue": row["revenue"],
+            })
+            if row["isRental"]:
+                products[-1].update(revenueMode="rental_conversion_estimate", defaultCollection="forward_sale_closing")
+        request["productMix"] = products
+        request["programRevenueBasis"] = {**deepcopy(basis), "collectionBasis": "estimated_product_schedule"}
 
     def _product_mix_v2(self, project_data: Dict[str, Any], revenue: Dict[str, Any]) -> List[Dict[str, Any]]:
         product_mix = project_data.get("product_mix") or project_data.get("productMix") or []

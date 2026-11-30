@@ -132,7 +132,8 @@ def build_feasibility_input_draft(
     refreshed_fields = set()
     for field in FIELDS:
         previous = previous_sources.get(field) or {}
-        if (field in PROGRAM_COST_FIELDS and field not in fields and previous.get("source") == "program_composition"
+        if ((field in PROGRAM_COST_FIELDS or field == "total_revenue") and field not in fields
+                and previous.get("source") == "program_composition"
                 and _num(previous.get("value")) == _num(existing.get(field)) and _num(existing.get(field)) is not None):
             refreshed_fields.add(field)
             continue
@@ -174,7 +175,10 @@ def build_feasibility_input_draft(
         old_basis = old_construction.get("areaBasis") or {}
         if not drawing and "construction_cost" in refreshed_fields and old_basis.get("kind") == "drawing":
             drawing = old_basis
-        program_options = dict(options or {})
+        old_revenue = previous_sources.get("total_revenue") or {}
+        old_revenue_basis = old_revenue.get("revenueBasis") or {}
+        carried_options = old_revenue_basis.get("options") if "total_revenue" in refreshed_fields else None
+        program_options = {**(carried_options or {}), **(options or {})}
         if "construction_cost" in refreshed_fields and old_basis.get("unitPriceKrw") is not None:
             program_options.setdefault("construction_cost_per_sqm", old_basis["unitPriceKrw"])
         program = build_feasibility_from_program(project_data, parsed_facts=parsed_facts, options=program_options, drawing=drawing)
@@ -185,6 +189,8 @@ def build_feasibility_input_draft(
             basis = program["programAreaBasis"].get(PROGRAM_COST_KEYS.get(field))
             if basis and field in sources:
                 sources[field]["areaBasis"] = basis
+            if field == "total_revenue":
+                sources[field]["revenueBasis"] = program["programRevenueBasis"]
 
     if "total_cost" not in fields:
         parts = [fields.get("land_cost"), fields.get("construction_cost"), fields.get("finance_cost")]
@@ -209,6 +215,8 @@ def build_feasibility_input_draft(
             "landAreaSqm": program.get("landAreaSqm"),
             "grossFloorAreaSqm": program.get("grossFloorAreaSqm"),
             "programAreaBasis": program.get("programAreaBasis"),
+            "programRevenueBasis": (sources.get("total_revenue") or {}).get("revenueBasis")
+            or (program.get("programRevenueBasis") if "total_revenue" not in fields else None),
             "comparablePricePerPy": program.get("comparablePricePerPy"),
             "developmentProfit": program.get("developmentProfit"),
             "profitMargin": program.get("profitMargin"),
@@ -222,7 +230,10 @@ def build_feasibility_input_draft(
         "method": method if not (program and program.get("hasRevenueAndCost") and method in ("no_source", "derived")) else "program_composition",
         "needsReview": needs_review,
         "programBreakdown": program_breakdown,
-        "staleProgramCosts": sorted(refreshed_fields.difference(fields)),
+        "staleProgramCosts": sorted((refreshed_fields & PROGRAM_COST_FIELDS).difference(fields)),
+        "programRevenueIncomplete": "total_revenue" not in fields and (
+            "total_revenue" in refreshed_fields or bool(program.get("programRevenueBasis"))
+        ),
         "programCostsIncomplete": bool(program.get("programAreaBasis") and "total_cost" not in fields),
         "hasRevenueAndCost": bool(fields.get("total_revenue") and fields.get("total_cost")),
         "note": (

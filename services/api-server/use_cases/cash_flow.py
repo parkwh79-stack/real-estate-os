@@ -85,7 +85,8 @@ def _cash_flow_request(project_data: Dict[str, Any], input_data: Dict[str, Any])
             "대출 금액이 미입력되어 현금흐름을 계산할 수 없습니다: "
             + ", ".join(missing_amount_fields)
         )
-    request = _external_candidate_request(project_data, analysis["cashFlowRunRequestDraft"], allow_captured=True)
+    request = _external_candidate_request(project_data, analysis["cashFlowRunRequestDraft"], allow_captured=True,
+                                          allow_program_revenue=not input_data)
     # Only attach reviews to the saved working inputs they describe. Caller
     # overrides and approved canonical studies have their own source authority.
     if not input_data:
@@ -182,7 +183,7 @@ def _working_input_request(project_data: Dict[str, Any], review: Any) -> Dict[st
     missing = (analysis.get("pfReadiness") or {}).get("missingFields") or []
     if missing:
         raise ValueError("자금조달 금액을 확인한 뒤 예산 계산을 실행하세요: " + ", ".join(missing))
-    request = _external_candidate_request(project_data, draft)
+    request = _external_candidate_request(project_data, draft, allow_program_revenue=True)
     if "monthlyFinancing" in request or "capturedWorkbookCashFlow" in request:
         raise ValueError("저장 검토 입력의 예산 계산에 원본 현금흐름이나 월별 약정 계산을 섞을 수 없습니다.")
     request["workingInputReview"] = {"reviewHash": expected, "basis": "saved_working_input_budget"}
@@ -229,7 +230,7 @@ def _reviewed_monthly_request(project_data: Dict[str, Any], review: Any) -> Dict
     draft = analysis.get("cashFlowRunRequestDraft")
     if not isinstance(draft, dict):
         raise ValueError("금액이 미입력된 자금조달 항목을 확인한 뒤 계산하세요.")
-    request = _external_candidate_request(project_data, draft)
+    request = _external_candidate_request(project_data, draft, allow_program_revenue=True)
     request["monthlyFinancing"] = policy
     request["reviewedMonthlyFinancingReview"] = {"reason": reason.strip(), "reviewHash": expected}
     request["sourceMetadata"].update({"analysisOnly": True, "reportEligible": False,
@@ -261,7 +262,7 @@ def _approved_canonical_cash_flow_request(project_data: Dict[str, Any]) -> Dict[
 def _external_candidate_request(
     project_data: Dict[str, Any],
     direct_request: Dict[str, Any],
-    *, allow_captured: bool = False,
+    *, allow_captured: bool = False, allow_program_revenue: bool = False,
 ) -> Dict[str, Any]:
     """Copy and de-authorize an API-supplied CashFlowRunRequest.
 
@@ -289,6 +290,9 @@ def _external_candidate_request(
     source_metadata.pop("inputReview", None)
     # Only the project-scoped statutory review route may attach adoption records.
     candidate.pop("programAreaBasis", None)
+    if not allow_program_revenue:
+        candidate.pop("programRevenueBasis", None)
+    source_metadata.pop("programRevenueBasis", None)
     candidate.pop("statutoryCostSelection", None)
     source_metadata.pop("statutoryCostSelection", None)
 

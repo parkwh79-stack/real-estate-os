@@ -32,7 +32,7 @@ FEASIBILITY_FROM_PROGRAM_SCHEMA = "realytics-feasibility-from-program-v1"
 
 DEFAULT_CONSTRUCTION_COST_PER_SQM = 3_000_000  # 연면적당 공사비 벤치마크(원/㎡)
 DEFAULT_RENTAL_SALE_FACTOR = 0.7  # 공공지원민간임대 매각/분양전환가 = 분양가 × factor (가정)
-_RENTAL_MARKERS = ("임대", "공공")
+_RENTAL_MARKERS = ("임대", "rental")
 
 
 class DrawingAreaSelection(BaseModel):
@@ -134,7 +134,7 @@ def _product_mix(project_data: Dict[str, Any]) -> List[Dict[str, Any]]:
     sa = project_data.get("sales_assumptions") or {}
     for source in (sa.get("product_mix"), project_data.get("product_mix"), project_data.get("productMix")):
         if isinstance(source, list) and source:
-            return [item for item in source if isinstance(item, dict)]
+            return [item if isinstance(item, dict) else {} for item in source]
     return []
 
 
@@ -159,38 +159,51 @@ def build_feasibility_from_program(
         assumptions.append("필지별 용적률을 합산한 결과는 규모 검토 후보입니다.")
     if parcel_envelope and parcel_envelope["blockingCodes"]:
         assumptions.append("필지 규제 용량 산정 전 누락·충돌 자료를 확인하세요.")
-    comparable = _num(options.get("sale_price_per_py")) or _comparable_price_per_py(project_data, parsed_facts)
+    override_price = _num(options.get("sale_price_per_py"))
+    comparable = override_price or _comparable_price_per_py(project_data, parsed_facts)
     rental_factor = _num(options.get("rental_sale_factor")) or DEFAULT_RENTAL_SALE_FACTOR
 
     # --- Revenue from product mix ---
     product_mix = _product_mix(project_data)
     items: List[Dict[str, Any]] = []
     total_revenue = 0
-    for pm in product_mix:
-        units = _num(pm.get("units"))
+    for index, pm in enumerate(product_mix, start=1):
+        units = _num(pm.get("units") or pm.get("unit_count"))
         contract = _num(pm.get("contractAreaPy") or pm.get("contract_area_py"))
-        label = str(pm.get("type") or pm.get("productType") or "")
-        is_rental = any(marker in label for marker in _RENTAL_MARKERS)
-        price = _num(pm.get("pricePerPy") or pm.get("price_per_py"))
+        label = str(pm.get("product_name") or pm.get("type") or pm.get("productType") or f"상품 {index}")
+        asset_type = str(pm.get("asset_type") or pm.get("productType") or pm.get("type") or "")
+        is_rental = any(marker in f"{label} {asset_type}" for marker in _RENTAL_MARKERS)
+        price = _num(pm.get("pricePerPy") or pm.get("price_per_py") or pm.get("pricePerContractPy"))
         price_source = "parsed" if price else None
-        if not price and comparable:
-            price = excel_round_int(to_decimal(comparable) * to_decimal(rental_factor if is_rental else 1.0))
-            price_source = "rental_conversion_estimate" if is_rental else "market_comparable_estimate"
-        if not (units and contract and price):
-            items.append({"type": label, "units": int(units) if units else None, "status": "no_price"})
-            continue
-        revenue = excel_round_int(to_decimal(price) * to_decimal(contract) * to_decimal(units))
-        total_revenue += revenue
+        if price is None and comparable:
+            price = excel_round_int(to_decimal(comparable) * to_decimal(rental_factor if is_rental else 1))
+            price_source = "rental_conversion_estimate" if is_rental else (
+                "user_price_estimate" if override_price else "market_comparable_estimate"
+            )
+        missing = []
+        if units is None or not units.is_integer():
+            missing.append("units")
+        if contract is None:
+            missing.append("contractAreaPy")
+        if not price:
+            missing.append("pricePerPy")
+        revenue = None if missing else excel_round_int(to_decimal(price) * to_decimal(contract) * to_decimal(units))
+        total_revenue += revenue or 0
         items.append({
+            "productId": f"program-product-{index}",
             "type": label,
-            "units": int(units),
+            "assetType": asset_type,
+            "units": units,
             "contractAreaPy": contract,
-            "pricePerPy": excel_round_int(price),
+            "pricePerPy": price,
             "isRental": is_rental,
             "priceSource": price_source,
+            "rentalSaleFactor": rental_factor if price_source == "rental_conversion_estimate" else None,
             "revenue": revenue,
+            "missing": missing,
         })
-    if comparable and any(i.get("priceSource", "").endswith("estimate") for i in items):
+    if comparable and any(i["priceSource"] in {"rental_conversion_estimate", "market_comparable_estimate",
+                                                  "user_price_estimate"} for i in items):
         assumptions.append(
             f"평당가 미기재 → 일반분양 = 시장 비교사례 {round(comparable/10000):,}만원/평, "
             f"임대(공공지원민간임대·공공임대) = 그 {rental_factor:g}배로 추정(매각/전환가 가정) — 실제 분양가·임대료 확인 필요."
@@ -229,8 +242,9 @@ def build_feasibility_from_program(
     total_cost = land_cost + construction_cost + finance_cost if land_cost and construction_cost else None
 
     feasibility_input: Dict[str, Any] = {}
-    if total_revenue > 0:
-        feasibility_input["total_revenue"] = excel_round_int(total_revenue)
+    revenue_complete = bool(items) and all(not item["missing"] for item in items)
+    if revenue_complete and total_revenue > 0:
+        feasibility_input["total_revenue"] = total_revenue
     if land_cost:
         feasibility_input["land_cost"] = excel_round_int(land_cost)
     if construction_cost:
@@ -266,6 +280,13 @@ def build_feasibility_from_program(
         "schemaVersion": FEASIBILITY_FROM_PROGRAM_SCHEMA,
         "feasibilityInput": feasibility_input,
         "productRevenue": items,
+        "programRevenueBasis": {
+            "status": "estimated" if revenue_complete and total_revenue > 0 else "incomplete",
+            "amountKrw": feasibility_input.get("total_revenue"),
+            "rows": items,
+            "options": {key: value for key, value in (("sale_price_per_py", override_price),
+                        ("rental_sale_factor", _num(options.get("rental_sale_factor")))) if value is not None},
+        } if items else None,
         "assumptions": assumptions,
         "landAreaSqm": land_area,
         "grossFloorAreaSqm": gfa,

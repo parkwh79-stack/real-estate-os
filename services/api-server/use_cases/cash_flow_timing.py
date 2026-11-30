@@ -231,6 +231,8 @@ def apply_timing_to_monthly_request(project: dict, request: dict) -> dict:
         "collectionSteps": [{"stage": key, "monthlyCollectionAmounts": [
             next((row[key] for row in collections if row["monthIndex"] == month), 0)
             for month in range(last_month + 1)]} for key in ("contract", "interim", "balance")]}]
+    if "programRevenueBasis" in updated:
+        updated["programRevenueBasis"]["collectionBasis"] = "aggregate_monthly_assumption"
     review = deepcopy(((project.get("_meta") or {}).get("feasibilityTermReviews") or {}).get("cashFlowTiming") or {})
     updated["periodBasis"] = {"schemaVersion": "cash-flow-period-basis-v1", "kind": "calendar_monthly",
         "monthIndexOrigin": "explicit_user_analysis_assumption", "baseMonth": timing["baseDate"][:7],

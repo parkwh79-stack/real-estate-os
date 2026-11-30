@@ -4078,7 +4078,8 @@ def build_project_feasibility_input(project_id: str, request: Request, input_dat
     options = payload.get("options") if isinstance(payload.get("options"), dict) else None
     draft = build_feasibility_input_draft(project, parsed_facts=parsed_facts, options=options, drawing=drawing)
     apply = payload.get("apply", True)
-    if apply and draft.get("feasibilityInput") and not (draft["staleProgramCosts"] or draft["programCostsIncomplete"]):
+    blocked = draft["staleProgramCosts"] or draft["programCostsIncomplete"] or draft["programRevenueIncomplete"]
+    if apply and draft.get("feasibilityInput") and not blocked:
         feasibility_input = dict(project.get("feasibility_input") or {})
         for key, value in draft["feasibilityInput"].items():
             feasibility_input[key] = value
@@ -4086,7 +4087,7 @@ def build_project_feasibility_input(project_id: str, request: Request, input_dat
         update_payload: Dict[str, Any] = {
             "feasibility_input": feasibility_input,
             "feasibility_input_sources": {
-                key: {"areaBasis": None, **source, "value": draft["feasibilityInput"].get(key)}
+                key: {"areaBasis": None, "revenueBasis": None, **source, "value": draft["feasibilityInput"].get(key)}
                 for key, source in (draft.get("fieldSources") or {}).items()
             },
         }

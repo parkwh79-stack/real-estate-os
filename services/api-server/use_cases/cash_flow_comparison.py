@@ -283,6 +283,8 @@ def _change_label(path: str) -> str:
     key = path.lower()
     if key.startswith("programareabasis"):
         return "토지·시공 면적 근거"
+    if key.startswith("programrevenuebasis"):
+        return "상품별 계약면적·분양수입 근거"
     if key.startswith("statutorycostselection"):
         if ".legalbasis" in key:
             return "법정 비용의 검토 사건일·법령 판본"

@@ -16,6 +16,8 @@ import { CashFlowRecalculationBasisSelector } from "../../../../components/feasi
 
 import { DrawingAreaForm, ProgramAreaBasisPanel } from "../../../../components/feasibility/program-area-review";
 import type { AreaDrawing, ProgramAreaBasis } from "../../../../lib/program-area-basis";
+import type { ProgramRevenueBasis } from "../../../../lib/program-revenue-basis";
+import { ProgramRevenueReview } from "../../../../components/feasibility/program-revenue-review";
 
 const FEAS_METHOD_LABEL: Record<string, string> = {
   feasibility_workbook_v2: "사업수지 워크북(정본)",
@@ -70,7 +72,8 @@ export default function ProjectCashflowPage() {
   const [buildingFeas, setBuildingFeas] = useState(false);
   const [feasInfo, setFeasInfo] = useState<{ method?: string; needsReview?: boolean; missing?: string[];
     hasRevenueAndCost?: boolean; applied?: boolean; staleProgramCosts?: string[];
-    programBreakdown?: { programAreaBasis?: ProgramAreaBasis };
+    programRevenueIncomplete?: boolean;
+    programBreakdown?: { programAreaBasis?: ProgramAreaBasis; programRevenueBasis?: ProgramRevenueBasis };
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -173,6 +176,8 @@ export default function ProjectCashflowPage() {
 
   const areaBasis = cashflow?.inputSnapshot?.programAreaBasis as ProgramAreaBasis | undefined;
   const previewAreaBasis = feasInfo?.programBreakdown?.programAreaBasis;
+  const revenueBasis = cashflow?.inputSnapshot?.programRevenueBasis as ProgramRevenueBasis | undefined;
+  const previewRevenueBasis = feasInfo?.programBreakdown?.programRevenueBasis;
   const rows = useMemo(() => cashflow?.monthly ?? [], [cashflow]);
   const summary = cashflow?.summary ?? {};
   const runId = cashflow?.runId ?? "-";
@@ -213,11 +218,16 @@ export default function ProjectCashflowPage() {
       {areaBasis ? <ProgramAreaBasisPanel basis={areaBasis} projectId={projectId} saved /> : null}
       {previewAreaBasis && (!areaBasis || !feasInfo?.applied || !feasInfo.hasRevenueAndCost)
         ? <ProgramAreaBasisPanel basis={previewAreaBasis} projectId={projectId} saved={false} /> : null}
+      {revenueBasis ? <ProgramRevenueReview basis={revenueBasis} saved /> : null}
+      {previewRevenueBasis && (!revenueBasis || !feasInfo?.applied || !feasInfo.hasRevenueAndCost)
+        ? <ProgramRevenueReview basis={previewRevenueBasis} saved={false} /> : null}
       {calculationNotice ? <p role="status" className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">{calculationNotice}</p> : null}
       {error ? <div className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm font-bold text-rose-700">{error}</div> : null}
       {feasInfo ? (
         <div className="rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs font-semibold text-indigo-800">
-          {feasInfo.staleProgramCosts?.length
+          {feasInfo.programRevenueIncomplete
+            ? "상품별 수입 근거를 확인하세요. 수량·계약면적·평당가에 누락이 있으면 계산 입력을 저장할 수 없습니다."
+            : feasInfo.staleProgramCosts?.length
             ? "기존 추정 비용을 갱신하려면 편입 필지의 공시지가와 시공 연면적을 보완하세요."
             : feasInfo.hasRevenueAndCost
             ? `사업수지 구성 완료 — 출처: ${FEAS_METHOD_LABEL[feasInfo.method ?? ""] ?? feasInfo.method}${feasInfo.needsReview ? " · 일부 추정값(검토 필요)" : ""}${feasInfo.missing?.length ? ` · 미확보: ${feasInfo.missing.join(", ")}` : ""}`
