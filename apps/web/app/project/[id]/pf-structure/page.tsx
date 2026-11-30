@@ -12,6 +12,7 @@ import {
 } from "../../../../lib/financial-decision-package";
 import { displayText, fetchWorkspaceContext, type WorkspacePageContext } from "../../../../lib/workspace-context";
 import { CovenantEodPanel } from "../../../../components/pf/covenant-eod-panel";
+import { CollateralReviewPanel } from "../../../../components/pf/collateral-review-panel";
 
 type Tranche = {
   tranche?: string;
@@ -174,6 +175,9 @@ export default function PfStructurePage() {
             <Kpi label="Credit Decision" value={displayText(creditDecision.decisionLabel ?? creditDecision.decision, "미실행")} />
             <Kpi label="PF artifact" value={artifactPackage?.artifactKey ?? "미확인"} />
           </section>
+
+          <CollateralReviewPanel key={projectId} projectId={projectId}
+            artifactReview={selectedArtifact?.result?.collateralReview} />
 
           <Panel title="Tranche 구조">
             {tranches.length ? (

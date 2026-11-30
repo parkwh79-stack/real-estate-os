@@ -164,3 +164,41 @@ def test_pf_runtime_invalidates_old_artifacts_and_replays_only_unchanged_inputs(
     assert rerun["replayed"] is False and calls == [True, True]
     assert changed["pfStructureInput"]["total_revenue"] == 1200
     assert changed["pfStructure"]["ltv"] != captured["pfStructure"]["ltv"]
+
+
+
+def test_pf_pod_refers_to_review_scope_without_replacing_loan_or_valuation_inputs():
+    from use_cases.collateral_review import CollateralReviewSelection, build_collateral_review
+
+    data = project()
+    pnu = "1111010100100010000"
+    lender_id, appraisal_id = "a" * 64, "b" * 64
+    data["landLedger"] = {"parcels": [{"pnu": pnu}]}
+    data["source_documents"] = [
+        {"archiveId": lender_id, "originalFileName": "lender.pdf"},
+        {"archiveId": appraisal_id, "originalFileName": "appraisal.pdf"},
+    ]
+    baseline = _execute_pod_artifact("collateral-basis", "pf_credit", deepcopy(data), {})
+    input_before = stable_digest(pod_input_snapshot("pf_credit", data))
+    data["collateralReview"] = build_collateral_review(data, CollateralReviewSelection(
+        lender={"archiveId": lender_id, "location": "p. 3", "pnus": [pnu]},
+        appraisal={"archiveId": appraisal_id, "location": "p. 2", "pnus": [pnu],
+                   "valuationDate": "2026-11-25", "amountKrw": 10_000},
+    ), {lender_id: {"archiveId": lender_id, "fileName": "lender.pdf"},
+        appraisal_id: {"archiveId": appraisal_id, "fileName": "appraisal.pdf"}})
+
+    scoped = _execute_pod_artifact("collateral-basis", "pf_credit", deepcopy(data), {})
+    assert scoped["collateralReview"]["status"] == "matched"
+    assert scoped["collateralReview"]["matchedParcelCount"] == 1
+    assert scoped["collateralReview"]["valuationDate"] == "2026-11-25"
+    assert scoped["collateralReview"]["reportEligible"] is False
+    assert scoped["pfStructureInput"] == baseline["pfStructureInput"]
+    assert scoped["pfStructure"]["metrics"] == baseline["pfStructure"]["metrics"]
+    assert scoped["creditReviewDecision"]["status"] == baseline["creditReviewDecision"]["status"]
+    assert stable_digest(pod_input_snapshot("pf_credit", data)) != input_before
+
+    data["source_documents"].pop()
+    stale = _execute_pod_artifact("collateral-basis", "pf_credit", deepcopy(data), {})
+    assert stale["collateralReview"]["status"] == "stale"
+    assert stale["collateralReview"]["matchedParcelCount"] is None
+    assert stale["pfStructureInput"] == scoped["pfStructureInput"]

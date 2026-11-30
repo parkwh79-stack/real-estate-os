@@ -196,6 +196,13 @@ from use_cases.feasibility_workbook_llm import (
     feasibility_review_state,
     extract_feasibility_fields_via_llm,
 )
+from use_cases.collateral_review import (
+    COLLATERAL_REVIEW_VERSION,
+    CollateralReviewSave,
+    CollateralReviewSelection,
+    build_collateral_review,
+    is_collateral_review_current,
+)
 from use_cases.intake_finalize import finalize_project_intake_use_case
 from use_cases.parcel_pnu_resolution import (
     retain_land_ledger_sources,
@@ -761,6 +768,7 @@ _SERVER_MANAGED_PROJECT_AUTHORITY_FIELDS = frozenset(
     {
         "_meta",
         "landCostReview",
+        "collateralReview",
         "source_documents",
         "sourceDocuments",
         "canonicalFeasibilityStudyV2",
@@ -859,8 +867,10 @@ def record_sensitive_project_event(
     project_id: str,
     run_id: str | None = None,
     metadata: Dict[str, Any] | None = None,
+    event_id: str | None = None,
 ) -> None:
     event = {
+        **({"eventId": event_id} if event_id else {}),
         "eventType": event_type,
         "projectId": project_id,
         "runId": run_id,
@@ -3451,6 +3461,92 @@ def _project_archive_sources(project_id: str, project: dict, archive_ids: set[st
             "archiveId": archive_id, "fileName": document.get("originalFileName") or "보관 원본",
         }
     return source_documents
+
+
+@router.get("/{project_id}/collateral-review")
+def get_project_collateral_review(project_id: str, request: Request, response: Response):
+    authorize_request(request, "project:read")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    documents = {}
+    for document in project_source_document_read_repository(project_id, project).list(project_id):
+        archive_id = document.get("archiveId") or document.get("originalFileHash")
+        if isinstance(archive_id, str) and re.fullmatch(r"[0-9a-f]{64}", archive_id):
+            documents[archive_id] = {"archiveId": archive_id, "fileName": document.get("originalFileName") or "보관 원본"}
+    saved = project.get("collateralReview")
+    is_current = None
+    if isinstance(saved, dict):
+        is_current = is_collateral_review_current(project, saved)
+        if is_current:
+            try:
+                _project_archive_sources(project_id, project, {saved["lender"]["archiveId"], saved["appraisal"]["archiveId"]})
+            except HTTPException as exc:
+                if exc.status_code != 422:
+                    raise
+                is_current = False
+    else:
+        saved = None
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"schemaVersion": COLLATERAL_REVIEW_VERSION, "documents": list(documents.values()),
+            "saved": saved, "isCurrent": is_current}
+
+
+def _build_project_collateral_review(project_id: str, project: dict, selection: CollateralReviewSelection) -> dict:
+    sources = _project_archive_sources(project_id, project, {selection.lender.archiveId, selection.appraisal.archiveId})
+    return build_collateral_review(project, selection, sources)
+
+
+@router.post("/{project_id}/collateral-review/preview")
+def preview_project_collateral_review(
+    project_id: str, request: Request, response: Response, selection: CollateralReviewSelection,
+):
+    authorize_request(request, "project:analyze")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    review = _build_project_collateral_review(project_id, project, selection)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {**review, "previousReviewHash": (project.get("collateralReview") or {}).get("reviewHash")}
+
+
+@router.put("/{project_id}/collateral-review")
+def save_project_collateral_review(
+    project_id: str, request: Request, response: Response, selection: CollateralReviewSave,
+):
+    authorization = authorize_request(request, "project:analyze")
+    actor = verified_actor_id(authorization)
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    review = _build_project_collateral_review(project_id, project, selection)
+    if selection.expectedReviewHash != review["reviewHash"]:
+        raise HTTPException(status_code=409, detail="토지 원장 또는 문서 근거가 변경됐습니다. 필지 대사를 다시 확인하세요.")
+
+    previous = project.get("collateralReview") or {}
+    if previous.get("reviewHash") == review["reviewHash"]:
+        saved = previous
+    else:
+        if selection.previousReviewHash != previous.get("reviewHash"):
+            raise HTTPException(status_code=409, detail="다른 검토가 먼저 저장됐습니다. 최신 담보 근거를 다시 확인하세요.")
+        saved = {**review, "reviewedBy": actor, "reviewedAt": now_iso(), "reviewEventId": str(uuid4())}
+        repository = project_repository(request)
+        try:
+            patch = {"collateralReview": saved}
+            if storage_backend() in {"postgres", "postgresql"}:
+                updated = repository.update(project_id, patch, expected_state_version=(project.get("_meta") or {}).get("stateVersion"))
+            else:
+                updated = repository.update(project_id, patch)
+        except ProjectVersionConflict as exc:
+            raise HTTPException(status_code=409, detail="사업 자료가 변경됐습니다. 필지 대사를 다시 확인하세요.") from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="현재 프로젝트에서 담보 검토를 저장할 수 없습니다.")
+
+    if saved.get("reviewedBy") == actor:
+        record_sensitive_project_event(
+            request, event_type="collateral_review_saved", project_id=project_id,
+            event_id=saved.get("reviewEventId"),
+            metadata={"reviewHash": saved["reviewHash"], "status": saved["status"], "parcelCount": len(saved["rows"])},
+        )
+    response.headers["Cache-Control"] = "private, no-store"
+    return saved
 
 
 @router.post("/{project_id}/statutory-cost-review/school-site-law-basis")

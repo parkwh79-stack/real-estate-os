@@ -29,6 +29,7 @@ from schemas.orchestration import (
     SharedDealStateGraph,
 )
 from use_cases.cash_flow import build_cash_flow_request_use_case
+from use_cases.collateral_review import is_collateral_review_current
 from use_cases.covenant_eod import evaluate_covenant_eod_use_case
 from use_cases.developability_score import score_developability_use_case
 from use_cases.statutory_cost_review import STATUTORY_COST_REVIEW_VERSION, build_statutory_cost_review
@@ -1747,7 +1748,7 @@ def _execute_pod_artifact(
             # risk/credit review when the current scenario could not execute.
             standard_artifacts.pop("scenariosEvaluation", None)
         review_project = deepcopy({key: value for key, value in project_data.items()
-                                   if key != "chief_orchestration_state"})
+                                   if key not in {"chief_orchestration_state", "collateralReview"}})
         risk_register = run_child_agent(
             agent_id="RiskRegisterAgent",
             task_type="risk_register_aggregation",
@@ -1787,6 +1788,21 @@ def _execute_pod_artifact(
             "riskRegister": risk_register,
             "creditReviewDecision": credit_review,
         }
+        collateral_review = project_data.get("collateralReview")
+        if isinstance(collateral_review, dict):
+            current = is_collateral_review_current(project_data, collateral_review)
+            artifact["collateralReview"] = {
+                "reviewHash": collateral_review.get("reviewHash"),
+                "reviewedAt": collateral_review.get("reviewedAt"),
+                "status": collateral_review["status"] if current else "stale",
+                "valuationDate": collateral_review["appraisal"]["valuationDate"] if current else None,
+                "matchedParcelCount": sum(
+                    row["inLender"] and row["inAppraisal"] and row["ledgerStatus"] == "included"
+                    for row in collateral_review["rows"]
+                ) if current else None,
+                "analysisOnly": True,
+                "reportEligible": False,
+            }
         try:  # deterministic covenant/EOD definitions (reviewed by the pod AI reviewer)
             artifact["covenantEod"] = run_child_agent(
                 agent_id="CovenantEodAgent",
