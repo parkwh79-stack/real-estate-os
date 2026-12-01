@@ -163,7 +163,8 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
         {model === "dated_financing" && !jsonMode
           ? <DatedFinancingFields value={assumptions} onChange={setAssumptions} />
           : <label className="grid gap-1 text-sm font-semibold">검토 입력 (JSON)
-            <textarea className="min-h-48 rounded-lg border border-re-border bg-re-surface p-3 font-mono text-xs"
+            {model === "dated_financing" && <span id="dated-financing-json-rate" aria-hidden="true" className="font-normal text-re-secondary">고급 JSON에서 연 금리 5%는 0.05로 입력합니다.</span>}
+            <textarea aria-describedby={model === "dated_financing" ? "dated-financing-json-rate" : undefined} className="min-h-48 rounded-lg border border-re-border bg-re-surface p-3 font-mono text-xs"
               spellCheck={false} value={assumptions} onChange={(event) => setAssumptions(event.target.value)} maxLength={240_000}
               required placeholder="예시를 불러오거나 검토할 입력을 붙여넣으세요." />
           </label>}

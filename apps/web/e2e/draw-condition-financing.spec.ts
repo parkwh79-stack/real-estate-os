@@ -89,7 +89,8 @@ test("인출 증빙을 연결하고 보류된 금융 검토안을 다시 열어 
   await page.goto("/project/" + projectId + "/pf-structure");
   await page.getByRole("link", { name: "인출 조건 검토" }).click();
   await page.getByRole("button", { name: "고급 JSON 입력", exact: true }).click();
-  const modelInput = page.getByRole("textbox", { name: "검토 입력 (JSON)" });
+  await expect(page.getByText("고급 JSON에서 연 금리 5%는 0.05로 입력합니다.", { exact: true })).toBeVisible();
+  const modelInput = page.getByRole("textbox", { name: "검토 입력 (JSON)", exact: true });
   const advanced = structuredClone(originalAssumptions);
   advanced.tranches[0]!.commitment = 290_000_000;
   await modelInput.fill(JSON.stringify(advanced));

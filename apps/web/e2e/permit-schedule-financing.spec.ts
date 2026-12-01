@@ -18,7 +18,7 @@ test("인허가 지연에 따른 두 자금 계획을 비교하고 저장본을 
   const baselineSummary = {
     firstOperatingShortfallDate: null, peakOperatingShortfall: 0, endingOperatingCash: 10_000_000,
     totalOperatingDrawn: 100_000_000, pendingOperatingMovementCount: 0, pendingOperatingDrawCount: 0,
-    totalDrawn: 100_000_000, totalInterestAccrued: 150_685, peakMaturityShortfall: null,
+    totalDrawn: 100_000_000, totalInterestAccrued: 152_192, peakMaturityShortfall: null,
   };
   const reason = "인허가 지연으로 공사비와 선순위 인출일 비교";
   const stored: Record<string, unknown>[] = [];

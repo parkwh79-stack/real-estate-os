@@ -11,7 +11,7 @@ type ModelOption = {
 export const modelReviewOptions: Record<Model, ModelOption> = {
   dated_financing: {
     label: "날짜별 대출과 만기 상환",
-    description: "약정한도, 인출 조건, 적용 금리와 상환계정의 입출금을 입력합니다. 금액은 원, 금리는 소수 비율(5%는 0.05)입니다.",
+    description: "약정한도, 인출 조건, 적용 금리와 상환계정의 입출금을 입력합니다. 금액은 원 단위입니다.",
     metrics: [
       ["totalDrawn", "실행 인출액"], ["totalInterestAccrued", "발생 이자"],
       ["peakMaturityShortfall", "최대 만기 부족액"], ["endingRepaymentCash", "기말 상환계정"],
