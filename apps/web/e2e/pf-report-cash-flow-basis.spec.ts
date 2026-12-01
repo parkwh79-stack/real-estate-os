@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 
 test.setTimeout(90_000);
 
-async function fixture(page: Page, failure = 0, additional = false) {
+async function fixture(page: Page, failure = 0, additional = false, permit = false) {
   const posts: unknown[] = [];
   let hasReport = false;
   const run = { calculationRunId: "saved-cash-flow-original", label: "검토한 기준 계산", inputHash: "a".repeat(64),
@@ -36,7 +36,22 @@ async function fixture(page: Page, failure = 0, additional = false) {
     report: { calculationSnapshots, calculationReconciliation: reconciliation,
     financingBasis: { schemaVersion: "report-financing-inputs-v1", sectionRunIds: { fundingStructure: null, useOfFunds: null, financialTerms: null } },
     timingBasis: { schemaVersion: "report-timing-inputs-v1", sectionRunIds: { projectSchedule: null, salesPaymentSchedule: null, financialStructureDiagram: null } } } };
-  const activeDetail = additional ? additionalDetail : detail;
+  const permitRunId = "saved-permit-comparison";
+  const permitSummary = {
+    firstOperatingShortfallDate: null, peakOperatingShortfall: 0, endingOperatingCash: 1_000,
+    totalOperatingDrawn: 20_000, totalDrawn: 20_000, totalInterestAccrued: 320,
+    peakMaturityShortfall: null, pendingOperatingMovementCount: 0, pendingOperatingDrawCount: 0,
+  };
+  const permitDetail = { ...metadata, report_display_markdown: "# 인허가 지연과 자금 부족 비교",
+    report: { calculationSnapshots: { permit_schedule: { calculationRunId: permitRunId, resultSnapshot: {
+      permitScheduleReview: { baselinePermitDate: "2024-02-28", revisedPermitDate: "2024-03-04", delayDays: 5,
+        asOfDate: "2024-03-10", movedPayments: [], movedDraws: [],
+        baseline: { summary: permitSummary, operatingLedger: [], draws: [] },
+        revised: { summary: { ...permitSummary, firstOperatingShortfallDate: "2024-03-01", peakOperatingShortfall: 34_000 },
+          operatingLedger: [], draws: [] },
+      },
+    } } } } };
+  const activeDetail = permit ? permitDetail : additional ? additionalDetail : detail;
   await page.route("**/api/backend/**", async (route) => {
     const path = new URL(route.request().url()).pathname.replace(/\/$/, "");
     let body: unknown = {};
@@ -49,6 +64,9 @@ async function fixture(page: Page, failure = 0, additional = false) {
     else if (path.endsWith("/deal-state-records")) body = { records: [] };
     else if (path.endsWith("/cash-flow/comparison")) body = { availableRuns: [run], selection: null, comparisonHash: "c".repeat(64), comparison: null };
     else if (path.endsWith("/reports/calculation-bases")) body = { records: [
+      ...(permit && new URL(route.request().url()).searchParams.get("permit_run_id") === permitRunId
+        ? [{ slot: "permit_schedule", calculationRunId: permitRunId, eligible: true,
+          reviewReason: "기존 인허가 일정 검토", inputHash: "a".repeat(64), resultHash: "e".repeat(64) }] : []),
       { slot: "feasibility", calculationRunId: "saved-feasibility-original", createdAt: "2026-10-14", eligible: true,
         inputHash: "d".repeat(64), resultHash: "e".repeat(64) },
       { slot: "pf", calculationRunId: "legacy-pf", eligible: false, issue: "실행 입력 미보관" },
@@ -57,19 +75,50 @@ async function fixture(page: Page, failure = 0, additional = false) {
       posts.push(route.request().postDataJSON());
       if (failure) return route.fulfill({ status: failure, json: { detail: "계산 기록을 다시 확인해 주세요." } });
       hasReport = true; body = activeDetail;
-    } else if (path.endsWith("/exports")) body = { export_id: "json-export" };
-    else if (path.endsWith("/download")) body = { report: activeDetail.report };
+    } else if (path.endsWith("/exports")) {
+      if (permit) {
+        expect(path.endsWith("/reports/frozen-pf/exports")).toBe(true);
+        expect(route.request().postDataJSON()).toEqual({ format: "xlsx" });
+      }
+      body = { export_id: permit ? "xlsx-export" : "json-export" };
+    }
+    else if (path.endsWith("/download")) {
+      if (permit) {
+        expect(path.endsWith("/reports/frozen-pf/exports/xlsx-export/download")).toBe(true);
+        return route.fulfill({ status: 200, body: "검증용 Excel 응답",
+          contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+      }
+      body = { report: activeDetail.report };
+    }
     else if (path.endsWith("/reports/frozen-pf")) body = activeDetail;
     else if (path.endsWith("/reports")) body = hasReport ? [metadata] : [];
     else if (path.endsWith("/projects/basis")) body = { project: { name: "현재 수정된 프로젝트" }, feasibility_input: { total_revenue: 99999 } };
     await route.fulfill({ status: 200, json: body });
   });
-  await page.goto("/project/basis/report", { waitUntil: "domcontentloaded" });
+  await page.goto(permit ? `/project/basis/report?permitRunId=${permitRunId}#pf-calculation-basis` : "/project/basis/report",
+    { waitUntil: "domcontentloaded" });
   const panel = page.getByRole("region", { name: "저장된 비교와 검토 초안", exact: true });
   const selector = panel.getByLabel("보고서에 넣을 현금흐름 계산");
   await expect(selector).toBeEnabled({ timeout: 60_000 });
   return { panel, selector, posts, snapshot, calculationSnapshots };
 }
+
+test("linked permit run is selected and the saved report supplies its Excel", async ({ page }) => {
+  const { panel, posts } = await fixture(page, 0, false, true);
+  await panel.getByRole("button", { name: "사업성·PF·시나리오 계산 불러오기", exact: true }).click();
+  await expect(panel.getByLabel("보고서에 넣을 인허가 지연 비교")).toHaveValue("saved-permit-comparison");
+  await panel.getByRole("button", { name: "선택 계산으로 PF 초안 생성" }).click();
+  const comparison = panel.getByRole("region", { name: "인허가 일정 비교 결과" });
+  await expect(comparison).toContainText("34,000원");
+  await expect(comparison).toContainText("2024-03-01");
+  expect(posts).toEqual([{ calculationBases: { permit_schedule: { calculationRunId: "saved-permit-comparison",
+    inputHash: "a".repeat(64), resultHash: "e".repeat(64) } } }]);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(comparison).toContainText("34,000원");
+  const pending = page.waitForEvent("download");
+  await panel.getByRole("button", { name: "인허가 지연 비교 Excel 다운로드" }).click();
+  expect((await pending).suggestedFilename()).toBe("pf-calculation-review.xlsx");
+});
 
 test("additional calculation alone is selected, saved, reopened and downloaded with its own input", async ({ page }) => {
   const { panel, posts, calculationSnapshots } = await fixture(page, 0, true);

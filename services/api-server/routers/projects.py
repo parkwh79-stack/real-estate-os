@@ -5713,7 +5713,10 @@ def get_reports(project_id: str, request: Request):
     return report_repository(request).list_metadata(project_id)
 
 @router.get("/{project_id}/reports/calculation-bases")
-def get_report_calculation_bases(project_id: str, request: Request):
+def get_report_calculation_bases(
+    project_id: str, request: Request,
+    permit_run_id: str | None = Query(default=None, min_length=1, max_length=200),
+):
     project = authoritative_project(project_id, request)
     authorize_request(request, "project:read")
     enforce_project_tenant_scope(request, project)
@@ -5732,6 +5735,14 @@ def get_report_calculation_bases(project_id: str, request: Request):
                     if str(run.get("projectId")) == project_id and str(run.get("tenantId") or "legacy") == tenant)
     except (CalculationRunRepositoryError, ValueError) as exc:
         raise HTTPException(503, "계산 저장소를 조회하지 못했습니다. 다시 시도해 주세요.") from exc
+    if permit_run_id and not any(
+        row["slot"] == "permit_schedule" and row["calculationRunId"] == permit_run_id for row in choices
+    ):
+        run = _scoped_calculation_run(project_id, request, permit_run_id)
+        if (not run or run.get("calculationRunId") != permit_run_id
+                or str(run.get("projectId")) != project_id or str(run.get("tenantId") or "legacy") != tenant):
+            raise HTTPException(404, "이 프로젝트에서 선택한 인허가 지연 비교를 찾을 수 없습니다.")
+        choices.append(calculation_choice(run, "permit_schedule"))
     return {"records": choices, "perEngineLimit": 20}
 
 
@@ -5921,6 +5932,7 @@ def download_report_export(project_id: str, report_id: str, export_id: str, requ
         content=content,
         media_type=export_record.get("content_type", "text/plain; charset=utf-8"),
         headers={
+            "Cache-Control": "private, no-store",
             "Content-Disposition": f'attachment; filename="{export_record.get("file_name", "report-export.txt")}"'
         },
     )

@@ -3,6 +3,7 @@ from copy import deepcopy
 import math
 
 from use_cases.cash_flow_comparison import content_hash, run_issues, run_summary
+from use_cases.report_permit_schedule import permit_schedule_section, valid_permit_schedule_run
 
 
 CALCULATION_SLOTS = {
@@ -12,6 +13,7 @@ CALCULATION_SLOTS = {
     "waterfall": ("상환순서 시나리오", ("waterfall",)),
     "unsold_ltv": ("미분양 LTV 시나리오", ("unsold_ltv",)),
     "tranche_recovery": ("트랜치 회수 시나리오", ("tranche_recovery",)),
+    "permit_schedule": ("인허가 지연 비교", ("dated_financing",)),
 }
 CALCULATION_NOTE = (
     "각 항목은 표시된 저장 계산의 입력·결과를 사용합니다. 서로 다른 계산의 입력 정합성이나 실제 약정이 "
@@ -47,7 +49,9 @@ def calculation_issue(run: dict, slot: str) -> str | None:
                 return "Pod 계산의 입력·결과 검증값이 일치하지 않습니다."
         elif (run.get("inputDigest") or {}).get("capturePolicy") != "effective_request_v1":
             return "실제 실행 입력을 보관하지 않은 과거 기록입니다. 다시 계산해 주세요."
-        if run["engineKey"] == "development_feasibility":
+        if slot == "permit_schedule":
+            valid = valid_permit_schedule_run(run)
+        elif run["engineKey"] == "development_feasibility":
             valid = (source.get("developmentFeasibilityVersion") == result.get("engineVersion")
                      and bool(source.get("developmentFeasibilityVersion"))
                      and all(isinstance(result.get(key), dict) for key in ("revenue", "costs", "developerReturns", "dataQuality")))
@@ -77,7 +81,8 @@ def calculation_choice(run: dict, slot: str) -> dict:
             "calculationRunId": run.get("calculationRunId"), "createdAt": run.get("createdAt"),
             "engineKey": run.get("engineKey"), "eligible": issue is None, "issue": issue,
             "inputHash": content_hash(run["inputSnapshot"]) if issue is None else None,
-            "resultHash": content_hash(run["resultSnapshot"]) if issue is None else None}
+            "resultHash": content_hash(run["resultSnapshot"]) if issue is None else None,
+            **({"reviewReason": run["inputSnapshot"]["reason"]} if slot == "permit_schedule" and issue is None else {})}
 
 
 def freeze_calculation_basis(run: dict, *, slot: str, project_id: str, tenant_id: str, selection: dict) -> dict:
@@ -107,7 +112,12 @@ def _calculation_block(runs: dict, slot: str) -> dict:
 
 
 def calculation_sections(runs: dict, *, note: str = CALCULATION_NOTE) -> dict:
+    permit_run = runs.get("permit_schedule")
+    appendix = {"permitScheduleComparison": permit_schedule_section(permit_run)} if permit_run else {}
+    if not (runs.keys() - {"permit_schedule"}):
+        return appendix
     return {
+        **appendix,
         "businessFeasibility": {"검토 한계": note,
             **{CALCULATION_SLOTS[slot][0]: _calculation_block(runs, slot)
                for slot in ("feasibility", "pf", "returns", "unsold_ltv")}},

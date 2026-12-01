@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { apiBase, authHeaders } from "../../lib/auth-client";
 import type { CalculationRunRecord } from "../../lib/project-client";
@@ -182,6 +183,13 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
     {result && <section aria-label="저장된 분석 결과" className="mt-4 space-y-3">
       <p className="text-sm font-bold">저장된 분석 결과 <span className="font-normal text-re-secondary">· 검토용</span></p>
       {scheduleReview && <>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+          <span className="break-all text-re-secondary">계산 기록 {selected}</span>
+          <Link className="font-semibold text-re-action underline"
+            href={`/project/${encodeURIComponent(projectId)}/report?permitRunId=${encodeURIComponent(selected)}#pf-calculation-basis`}>
+            PF 초안에서 이 계산 연결하기
+          </Link>
+        </div>
         <PermitScheduleResults projectId={projectId} review={scheduleReview} money={money} />
         <h3 className="text-sm font-bold">기준안의 금융 내역</h3>
       </>}

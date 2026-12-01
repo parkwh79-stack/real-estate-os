@@ -13,7 +13,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 
 class ReportExportAgent:
-    supported_formats = {"markdown", "json", "html", "pdf", "docx"}
+    supported_formats = {"markdown", "json", "html", "pdf", "docx", "xlsx"}
     _PDF_PAGE_WIDTH = 595
     _PDF_HORIZONTAL_MARGIN = 42
     _PDF_FONT_SIZE = 10
@@ -161,6 +161,17 @@ class ReportExportAgent:
         elif normalized_format == "pdf":
             content_bytes = self._render_pdf(report_record)
             return self._binary_export(report_record, normalized_format, "pdf", "application/pdf", content_bytes)
+        elif normalized_format == "xlsx":
+            from use_cases.report_permit_schedule_workbook import render_permit_schedule_workbook
+
+            run = ((report_record.get("report") or {}).get("calculationSnapshots") or {}).get("permit_schedule")
+            if not run:
+                raise ValueError("인허가 지연 비교 계산을 연결한 PF 초안에서 Excel을 다운로드할 수 있습니다.")
+            content_bytes = render_permit_schedule_workbook(report_record["report_id"], run)
+            return self._binary_export(
+                report_record, normalized_format, "xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content_bytes,
+            )
         else:
             content_bytes = self._render_docx(report_record)
             return self._binary_export(
@@ -201,10 +212,14 @@ class ReportExportAgent:
         """All formats consume the saved body and saved provenance, never live reviews."""
         rows = [(meta, (report.get("sections") or {}).get(meta.get("key")))
                 for meta in report.get("sectionOrder") or []]
-        if report.get("calculationSnapshots"):
+        if (report.get("calculationSnapshots") or {}).keys() - {"permit_schedule"}:
             rows = [(meta, {"표시 안내": ReportExportAgent.ENGINE_INPUT_NOTE, **value})
                     if meta.get("key") in {"businessFeasibility", "salesRevenueDistribution", "exitStrategy"}
                     and isinstance(value, dict) else (meta, value) for meta, value in rows]
+        permit_schedule = (report.get("sections") or {}).get("permitScheduleComparison")
+        if permit_schedule:
+            rows.append(({"index": "부록", "key": "permitScheduleComparison", "title": "인허가 지연과 자금 부족 비교"},
+                         permit_schedule))
         reconciliation = report.get("calculationReconciliation")
         if reconciliation:
             from use_cases.report_input_reconciliation import reconciliation_document

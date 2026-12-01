@@ -83,7 +83,8 @@ def financing_sections(report: dict) -> tuple[dict, dict]:
 
 
 def attach_financing_basis(report: dict) -> None:
-    if report.get("cashFlowCalculationSnapshot") or report.get("calculationSnapshots"):
+    selected = (report.get("calculationSnapshots") or {}).keys()
+    if report.get("cashFlowCalculationSnapshot") or selected - {"permit_schedule"}:
         sections, basis = financing_sections(report)
         report["sections"].update(sections)
         report["financingBasis"] = basis

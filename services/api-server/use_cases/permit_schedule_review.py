@@ -12,7 +12,7 @@ from core.dated_financing import MAX_AMOUNT_KRW, MAX_MODEL_DAYS, run_dated_finan
 from use_cases.draw_condition_review import DrawConditionReview, prepare_draw_condition_review
 
 
-_VERSION = "realytics-permit-schedule-review-v1"
+PERMIT_SCHEDULE_VERSION = "realytics-permit-schedule-review-v1"
 _MAX_SAFE_KRW = (1 << 53) - 1
 _MAX_MOVEMENTS = 200
 _MAX_DRAWS = 50
@@ -293,7 +293,7 @@ def run_permit_schedule_review(
 
     opening = selection.openingOperatingCash
     comparison = {
-        "schemaVersion": _VERSION,
+        "schemaVersion": PERMIT_SCHEDULE_VERSION,
         "baselinePermitDate": selection.baselinePermitDate,
         "revisedPermitDate": selection.revisedPermitDate,
         "delayDays": delay.days,

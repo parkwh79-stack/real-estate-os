@@ -27,7 +27,8 @@ STATUS_LABELS = {"different": "차이 있음", "same": "확인한 입력 일치"
 
 
 def _runs(report: dict) -> dict:
-    runs = dict(report.get("calculationSnapshots") or {})
+    runs = {slot: run for slot, run in (report.get("calculationSnapshots") or {}).items()
+            if slot != "permit_schedule"}
     if report.get("cashFlowCalculationSnapshot"):
         runs["cash_flow"] = report["cashFlowCalculationSnapshot"]
     return dict(sorted(runs.items()))
