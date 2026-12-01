@@ -97,6 +97,46 @@ def test_permit_comparison_survives_reopen_and_excel_export(permit_reports, monk
     assert client.get(report_path, headers={"x-test-tenant": "tenant-b"}).status_code == 404
 
 
+def test_permit_excel_preserves_requested_amounts_for_pending_inflows(permit_reports):
+    _authority, _, client, saved, _database = permit_reports
+    payload = _permit_schedule_payload()
+    payload["assumptions"]["asOfDate"] = "2024-03-05"
+    payload["permitScheduleReview"]["revisedPermitDate"] = "2024-03-06"
+    payload["assumptions"]["tranches"][0]["draws"].append({
+        "date": "2024-03-07", "amount": 1234, "conditionsMet": True,
+    })
+    payload["permitScheduleReview"]["operatingDraws"].append({
+        "trancheId": "senior", "drawDate": "2024-03-07", "shiftWithPermit": False,
+    })
+    calculated = client.post(MODEL_REVIEW, json=payload)
+    assert calculated.status_code == 200, calculated.text
+    run = saved[0]
+    review = run["resultSnapshot"]["permitScheduleReview"]
+    assert review["baseline"]["summary"]["pendingOperatingDrawCount"] == 1
+    assert review["revised"]["summary"]["pendingOperatingDrawCount"] == 2
+
+    endpoint = "/projects/p/reports"
+    created = client.post(f"{endpoint}/generate", json={"calculationBases": {"permit_schedule": selection(run)}})
+    assert created.status_code == 200, created.text
+    report_path = f"{endpoint}/{created.json()['report_id']}"
+    exported = client.post(f"{report_path}/exports", json={"format": "xlsx"})
+    assert exported.status_code == 200, exported.text
+    downloaded = client.get(f"{report_path}/exports/{exported.json()['export_id']}/download")
+    assert downloaded.status_code == 200, downloaded.text
+    workbook = load_workbook(BytesIO(downloaded.content), read_only=True)
+    try:
+        rows = list(workbook["04_PF 인출 판단"].values)[1:]
+        pending = [row[:7] for row in rows if row[6] == "기준일 이후 · 미계산"]
+        assert pending == [
+            ("기준안", "senior", "2024-03-07", "고정", 1234, None, "기준일 이후 · 미계산"),
+            ("변경안", "senior", "2024-03-06", "연동", 36_500, None, "기준일 이후 · 미계산"),
+            ("변경안", "senior", "2024-03-07", "고정", 1234, None, "기준일 이후 · 미계산"),
+        ]
+        assert rows[0][:7] == ("기준안", "senior", "2024-02-28", "연동", 36_500, 36_500, "인출 반영")
+    finally:
+        workbook.close()
+
+
 def test_permit_slot_rejects_changed_input_and_non_comparison(permit_reports):
     _authority, _, client, saved, database = permit_reports
     created = client.post(MODEL_REVIEW, json=_permit_schedule_payload())

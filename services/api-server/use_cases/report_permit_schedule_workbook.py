@@ -216,6 +216,11 @@ def _write_draws(workbook, review, snapshot):
         (14, 26, 16, 15, 23, 23, 25, 48, 64),
     )
     selected = snapshot["permitScheduleSelection"]["operatingDraws"]
+    planned_amounts = {
+        (tranche["trancheId"], draw["date"]): draw["amount"]
+        for tranche in snapshot["assumptions"]["tranches"]
+        for draw in tranche["draws"]
+    }
     shifted = {(item["trancheId"], item["baselineDate"]): item for item in review["movedDraws"]}
     bindings = {
         (item["trancheId"], item["drawDate"]): item
@@ -240,7 +245,8 @@ def _write_draws(workbook, review, snapshot):
             evidence = _draw_evidence(bindings.get((tranche, baseline_date), {}))
             row = _row(sheet, (
                 label, tranche, actual_date, "연동" if move else "고정",
-                decision.get("requested", move["requested"] if move else None), decision.get("drawn"),
+                decision.get("requested", planned_amounts.get((tranche, baseline_date))),
+                decision.get("drawn"),
                 judgement, _condition_text(decision), evidence,
             ))
             lines = max(
