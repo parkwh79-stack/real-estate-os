@@ -14,7 +14,8 @@ test("인출 증빙을 연결하고 보류된 금융 검토안을 다시 열어 
       trancheId: "선순위", commitment: 300_000_000, drawAvailableFrom: "2026-01-01", drawAvailableThrough: "2026-10-31",
       maturityDate: "2026-12-01", dayCount: "ACT/365F", repaymentPriority: 1, rateSchedule: [{ date: "2026-01-01", annualRate: 0.05 }],
       draws: [{ date: "2026-02-01", amount: 100_000_000, conditionsMet: true }, { date: "2026-03-01", amount: 100_000_000, conditionsMet: true }],
-      scheduledPrincipal: [], interestPaymentDates: [], fees: [],
+      scheduledPrincipal: [{ date: "2026-10-31", amount: 10_000, sourceLocator: { cell: "약정!B3" } }],
+      interestPaymentDates: ["2026-04-01"], fees: [{ date: "2026-02-01", amount: 750 }],
     }],
   };
   type LocatorInput = { archiveId: string; location: string };
@@ -87,8 +88,13 @@ test("인출 증빙을 연결하고 보류된 금융 검토안을 다시 열어 
 
   await page.goto("/project/" + projectId + "/pf-structure");
   await page.getByRole("link", { name: "인출 조건 검토" }).click();
+  await page.getByRole("button", { name: "고급 JSON 입력", exact: true }).click();
   const modelInput = page.getByRole("textbox", { name: "검토 입력 (JSON)" });
-  await modelInput.fill(JSON.stringify(originalAssumptions));
+  const advanced = structuredClone(originalAssumptions);
+  advanced.tranches[0]!.commitment = 290_000_000;
+  await modelInput.fill(JSON.stringify(advanced));
+  await page.getByRole("button", { name: "입력 양식 사용", exact: true }).click();
+  await page.getByLabel("약정한도 (원)").fill("300000000");
   const selectDraw = page.getByRole("combobox", { name: "연결할 인출 일정" });
   async function attachCondition(day: string, label: string): Promise<Locator> {
     await selectDraw.selectOption({ label: "선순위 · " + day });
@@ -122,6 +128,7 @@ test("인출 증빙을 연결하고 보류된 금융 검토안을 다시 열어 
   await page.reload();
   await page.getByRole("button", { name: "저장한 검토안 보기" }).click();
   await page.getByRole("combobox", { name: "저장한 검토안" }).selectOption("draw-run-1");
+  await page.getByRole("button", { name: "고급 JSON 입력", exact: true }).click();
   const editable = JSON.parse(await modelInput.inputValue()) as typeof originalAssumptions;
   expect(editable).toEqual(originalAssumptions);
   await expect(results).toContainText("보류 · 인출 선행조건 미충족");

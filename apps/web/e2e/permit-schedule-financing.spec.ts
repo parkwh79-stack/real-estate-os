@@ -8,7 +8,7 @@ test("인허가 지연에 따른 두 자금 계획을 비교하고 저장본을 
     tranches: [{
       trancheId: "선순위", commitment: 100_000_000, drawAvailableFrom: "2026-01-01",
       drawAvailableThrough: "2026-02-15", maturityDate: "2026-06-01", dayCount: "ACT/365F", repaymentPriority: 1,
-      rateSchedule: [{ date: "2026-01-01", annualRate: 0.05 }],
+      rateSchedule: [{ date: "2026-01-01", annualRate: 0.0505 }],
       draws: [{ date: "2026-02-11", amount: 100_000_000, conditionsMet: true }],
       scheduledPrincipal: [], interestPaymentDates: [], fees: [],
     }],
@@ -76,7 +76,26 @@ test("인허가 지연에 따른 두 자금 계획을 비교하고 저장본을 
   });
 
   await page.goto("/project/" + projectId + "/feasibility#dated-financing-review");
-  await page.getByRole("textbox", { name: "검토 입력 (JSON)" }).fill(JSON.stringify(operatingAssumptions));
+  const form = page.getByRole("region", { name: "날짜별 금융 입력 양식" });
+  await form.getByLabel("분석 기준일").fill("2026-02-22");
+  await form.getByLabel("기초 상환계정 잔액 (원)").fill("0");
+  await form.getByRole("button", { name: "대출 추가", exact: true }).click();
+  const loan = form.getByRole("group", { name: "대출 1", exact: true });
+  await loan.getByLabel("대출 이름").fill("선순위");
+  await loan.getByLabel("약정한도 (원)").fill("100000000");
+  await loan.getByLabel("상환순위 (1부터)").fill("1");
+  await loan.getByLabel("인출 가능 시작일").fill("2026-01-01");
+  await loan.getByLabel("인출 가능 종료일").fill("2026-02-15");
+  await loan.getByLabel("만기일").fill("2026-06-01");
+  await loan.getByLabel("이자 일수 기준").selectOption("ACT/365F");
+  await loan.getByLabel("금리 적용일").fill("2026-01-01");
+  await loan.getByLabel("연 금리 (%)").fill("5.05");
+  await loan.getByRole("button", { name: "인출 일정 추가", exact: true }).click();
+  await loan.getByLabel("인출 예정일").fill("2026-02-11");
+  await loan.getByLabel("인출 요청액 (원)").fill("100000000");
+  const conditions = loan.getByRole("checkbox", { name: "검토 가정에서 다른 인출 선행조건 충족" });
+  await expect(conditions).not.toBeChecked();
+  await conditions.check();
   await page.getByRole("button", { name: "인허가 일정 비교 추가" }).click();
   const input = page.getByRole("region", { name: "인허가 일정 비교 입력" });
   await input.getByLabel("기준 인허가일").fill("2026-02-10");
@@ -123,6 +142,9 @@ test("인허가 지연에 따른 두 자금 계획을 비교하고 저장본을 
   await page.getByRole("button", { name: "저장한 검토안 보기" }).click();
   await page.getByRole("combobox", { name: "저장한 검토안" }).selectOption("permit-schedule-run-1");
   await expect(firstShortfall).toContainText("2026-02-12");
+  await expect(loan.getByLabel("연 금리 (%)")).toHaveValue("5.05");
+  await expect(loan.getByLabel("인출 예정일")).toHaveValue("2026-02-11");
+  await expect(conditions).toBeChecked();
   await expect(input.getByLabel("변경 인허가일")).toHaveValue("2026-02-20");
   await expect(construction.getByRole("checkbox", { name: "인허가일 변경에 따라 지급일 이동" })).toBeChecked();
   await expect(input.getByRole("checkbox", { name: "인허가일 변경에 따라 인출일 이동" })).toBeChecked();

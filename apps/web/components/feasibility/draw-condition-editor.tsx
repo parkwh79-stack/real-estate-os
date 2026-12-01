@@ -70,10 +70,10 @@ export function readDrawTargets(assumptions: string): Map<string, DrawKey> {
     if (!Array.isArray(parsed?.tranches)) return targets;
     for (const entry of parsed.tranches) {
       const tranche = record(entry);
-      if (typeof tranche?.trancheId !== "string" || !Array.isArray(tranche.draws)) continue;
+      if (typeof tranche?.trancheId !== "string" || !tranche.trancheId.trim() || !Array.isArray(tranche.draws)) continue;
       for (const row of tranche.draws) {
         const draw = record(row);
-        if (typeof draw?.date !== "string") continue;
+        if (typeof draw?.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(draw.date)) continue;
         targets.set(drawKey(tranche.trancheId, draw.date), { trancheId: tranche.trancheId, drawDate: draw.date });
       }
     }

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { apiBase, authHeaders } from "../../lib/auth-client";
 import type { CalculationRunRecord } from "../../lib/project-client";
+import { DatedFinancingFields } from "./dated-financing-fields";
 import { modelReviewOptions, type Model } from "./model-review-options";
 import { DrawConditionEditor, restoreDrawAssumptions, type DrawConditionSelection } from "./draw-condition-editor";
 import { DrawConditionResults } from "./draw-condition-results";
@@ -25,6 +26,7 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
   const [model, setModel] = useState<Model>("dated_financing");
   const config = modelReviewOptions[model];
   const [assumptions, setAssumptions] = useState("");
+  const [jsonMode, setJsonMode] = useState(false);
   const [drawConditionSelection, setDrawConditionSelection] = useState<DrawConditionSelection>({ bindings: [] });
   const [scheduleDraft, setScheduleDraft] = useState<PermitScheduleDraft | null>(null);
   const detailsRef = useRef<HTMLDetailsElement>(null);
@@ -47,6 +49,7 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
 
   function changeModel(value: Model) {
     setModel(value);
+    setJsonMode(false);
     setAssumptions("");
     setDrawConditionSelection({ bindings: [] });
     setScheduleDraft(null);
@@ -98,6 +101,9 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
     setResult(null);
     setSelected("");
     try {
+      if (model === "dated_financing" && !assumptions.trim()) {
+        throw new Error("분석 기준일을 입력하고 대출을 추가해 주세요.");
+      }
       let input: unknown;
       try { input = JSON.parse(assumptions); }
       catch { throw new Error("입력 자료의 JSON 형식을 확인해 주세요."); }
@@ -147,11 +153,20 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
           setScheduleDraft(null);
           setReason(""); setResult(null); setSelected(""); setError("");
         }} className="rounded-lg border border-re-border px-3 py-2 text-sm font-semibold text-re-action">합성 예시 입력</button>
-        <label className="grid gap-1 text-sm font-semibold">검토 입력 (JSON)
-          <textarea className="min-h-48 rounded-lg border border-re-border bg-re-surface p-3 font-mono text-xs"
-            spellCheck={false} value={assumptions} onChange={(event) => setAssumptions(event.target.value)} maxLength={240_000}
-            required placeholder="예시를 불러오거나 검토할 입력을 붙여넣으세요." />
-        </label>
+        {model === "dated_financing" && <div className="flex flex-wrap items-center gap-2">
+          <button type="button" onClick={() => setJsonMode(!jsonMode)}
+            className="rounded-lg border border-re-border px-3 py-2 text-sm font-semibold text-re-action">
+            {jsonMode ? "입력 양식 사용" : "고급 JSON 입력"}
+          </button>
+          {!jsonMode && <p className="text-sm text-re-secondary">중도상환·이자 지급일·수수료는 고급 JSON 입력에서 편집할 수 있습니다.</p>}
+        </div>}
+        {model === "dated_financing" && !jsonMode
+          ? <DatedFinancingFields value={assumptions} onChange={setAssumptions} />
+          : <label className="grid gap-1 text-sm font-semibold">검토 입력 (JSON)
+            <textarea className="min-h-48 rounded-lg border border-re-border bg-re-surface p-3 font-mono text-xs"
+              spellCheck={false} value={assumptions} onChange={(event) => setAssumptions(event.target.value)} maxLength={240_000}
+              required placeholder="예시를 불러오거나 검토할 입력을 붙여넣으세요." />
+          </label>}
         {model === "dated_financing" && <>
           <DrawConditionEditor projectId={projectId} endpoint={endpoint} assumptions={assumptions}
             selection={drawConditionSelection} onChange={setDrawConditionSelection} />
