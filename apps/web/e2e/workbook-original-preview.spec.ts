@@ -6,12 +6,12 @@ const otherArchiveId = "a".repeat(64);
 const fileName = "합성검증_상봉_브릿지론현황.xlsx";
 const identity = { archiveId, sourceSha256: archiveId, fileName, archiveVersionId: "source-v1", archiveETag: "etag-v1", archiveIntegrityStatus: "verified", analysisOnly: true, approvalEligible: false };
 
-async function fixture(page: Page, options: { candidate?: boolean; viewer?: boolean; sheetsStatus?: number; mismatchedCells?: boolean; unknownDimensions?: boolean } = {}) {
-  const state = { candidate: Boolean(options.candidate), cellRequests: [] as URLSearchParams[], extractions: [] as Record<string, unknown>[], mutations: [] as string[], sheetsStatus: options.sheetsStatus ?? 200, mismatchedCells: options.mismatchedCells ?? false };
+async function fixture(page: Page, options: { candidate?: boolean; viewer?: boolean; sheetsStatus?: number; mismatchedCells?: boolean; unknownDimensions?: boolean; feasibilityWorkbook?: boolean; evidencePermission?: boolean } = {}) {
+  const state = { candidate: Boolean(options.candidate), cellRequests: [] as URLSearchParams[], extractions: [] as Record<string, unknown>[], mutations: [] as string[], sheetsStatus: options.sheetsStatus ?? 200, mismatchedCells: options.mismatchedCells ?? false, validations: [] as Record<string, unknown>[], candidateSaves: [] as Record<string, unknown>[], validationStatus: 200, mismatchedValidation: false };
   await page.route("**/api/backend/**", async (route) => {
     const request = route.request(); const path = new URL(request.url()).pathname;
     const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
-    if (path.endsWith("/auth/me")) return reply({ authenticated: true, user: { userId: "workbook-viewer", tenantId: "preview-tenant", role: options.viewer ? "viewer" : "analyst" }, permissions: ["project:read", "evidence:read", ...(options.viewer ? [] : ["project:analyze"])] });
+    if (path.endsWith("/auth/me")) return reply({ authenticated: true, user: { userId: "workbook-viewer", tenantId: "preview-tenant", role: options.viewer ? "viewer" : "analyst" }, permissions: ["project:read", ...(options.evidencePermission === false ? [] : ["evidence:read"]), ...(options.viewer ? [] : ["project:analyze"])] });
     if (path.endsWith("/auth/ai-credentials/current")) return reply({ revoked: true });
     if (path.endsWith("/projects")) return reply([{ project: { id: projectId, name: "합성 원본 미리보기" } }]);
     if (path.endsWith("/workspace/context")) return reply({ projectId, projectMemory: { projectName: "합성 원본 미리보기" } });
@@ -19,7 +19,7 @@ async function fixture(page: Page, options: { candidate?: boolean; viewer?: bool
       schemaVersion: "realytics-document-review-workspace-v1", viewModelVersion: "document-review-workspace-2026-07-27", projectId, snapshotId: "original-preview-view", snapshotHash: "f".repeat(64),
       sourceDocuments: [
         { archiveId: otherArchiveId, originalFileName: "합성검증_QA.xlsx", contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", uploadedAt: "2026-11-06T00:00:00Z" },
-        { archiveId, originalFileName: fileName, contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", archiveIntegrityStatus: "verified", uploadedAt: "2026-11-05T00:00:00Z" },
+        { archiveId, originalFileName: fileName, documentType: options.feasibilityWorkbook ? "feasibility_workbook" : "debt_status", contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", archiveIntegrityStatus: "verified", uploadedAt: "2026-11-05T00:00:00Z" },
       ],
       runs: [], packages: [{
         parsingRun: { parsingRunId: state.candidate ? "run-new" : "run-empty-old", documentVersionId: "bridge-v1", profileId: "realytics.source_review_candidates", profileVersion: state.candidate ? "1.1.0" : "1.0.0", executionStatus: "completed" },
@@ -59,6 +59,25 @@ async function fixture(page: Page, options: { candidate?: boolean; viewer?: bool
     if (path.endsWith("/parsing-v2/runs") && request.method() === "POST") {
       const body = request.postDataJSON(); state.extractions.push(body); if (body.archiveId === archiveId) state.candidate = true;
       return reply({ candidateOnly: true, authoritative: false, parsingRun: { projectId, parsingRunId: "run-new", executionStatus: "completed" }, candidateCollection: { candidateCount: body.archiveId === archiveId ? 1 : 0 } }, 201);
+    }
+    if (path.endsWith("/feasibility-workbook/validate-archive") && request.method() === "POST") {
+      state.validations.push(request.postDataJSON());
+      const version = state.mismatchedValidation ? "other-version" : identity.archiveVersionId;
+      if (state.validationStatus === 409) return reply({ detail: { error: "archived_workbook_version_changed" } }, 409);
+      return reply({
+        project_id: projectId,
+        upload: { archiveId, originalFileHash: archiveId, archiveVersionId: version, feasibilityStudyV2DraftHash: "f".repeat(64) },
+        validation: { status: "needs_review", sourceDocumentHash: archiveId, formulaIntegrity: {
+          formulaCount: 81, formulaRefCount: 6, cachedErrorCounts: { "#DIV/0!": 3 }, hasBlockingFormulaErrors: true,
+          formulaRefSamples: [{ sheetName: "sheet", cell: "F4" }],
+          cachedErrorSamples: [{ sheetName: "sheet", cell: "G4", value: "#DIV/0!" }], scopedSheetNames: ["sheet"],
+        } },
+        feasibilityStudyV2Draft: { version: "realytics-feasibility-study-v2", project_id: projectId },
+      });
+    }
+    if (path.endsWith("/feasibility-workbook/import-candidate") && request.method() === "POST") {
+      state.candidateSaves.push(request.postDataJSON());
+      return reply({ projectId, status: "candidate", authoritative: false, importId: "review-only" });
     }
     if (path.endsWith("/glossary/terms")) return reply({ terms: [] });
     if (!["GET", "HEAD"].includes(request.method())) state.mutations.push(path);
@@ -147,4 +166,56 @@ test("unknown declared Excel dimensions do not hide readable original cells or i
   await expect(viewer.getByText(/10,000행|512열/)).toHaveCount(0);
   expect(state.cellRequests.at(-1)?.get("cell_reference")).toBe("A1:G20");
   expect(state.mutations).toEqual([]); expect(state.extractions).toEqual([]);
+});
+
+test("archived feasibility validates the selected version and saves a replacement candidate only when asked", async ({ page }) => {
+  const state = await fixture(page, { feasibilityWorkbook: true });
+  const action = page.getByRole("region", { name: "보관 사업수지 검증" });
+  await expect(action.getByRole("button", { name: "보관 Excel 재검증" })).toBeVisible({ timeout: 20_000 });
+  expect(state.validations).toEqual([]);
+  await action.getByRole("button", { name: "보관 Excel 재검증" }).click();
+  await expect(action.getByText("수식 오류가 있어 정식 입력 승인 전에 수정이 필요합니다.")).toBeVisible();
+  expect(state.validations).toEqual([{ archiveId, expectedArchiveVersionId: identity.archiveVersionId }]);
+  await expect(action.getByText("검사한 수식 81건")).toBeVisible();
+  await expect(action.getByText("끊어진 참조 6건")).toBeVisible();
+  await expect(action.getByText("저장 결과 #DIV/0! 3건")).toBeVisible();
+  await action.getByText("수식 오류가 발생한 시트·셀 보기").click();
+  await expect(action.getByText("sheet!F4 · 끊어진 참조")).toBeVisible();
+  await expect(action.getByText("sheet!G4 · 저장 결과 오류 #DIV/0!")).toBeVisible();
+  expect(state.candidateSaves).toEqual([]);
+
+  await action.getByRole("button", { name: "현재 검토 후보를 이 원본으로 바꾸기" }).click();
+  await expect(action.getByText("이 원본을 현재 사업수지 검토 후보로 저장했습니다.")).toBeVisible();
+  expect(state.candidateSaves).toEqual([expect.objectContaining({
+    sourceDocument: expect.objectContaining({ archiveId, archiveVersionId: identity.archiveVersionId }),
+    validation: expect.objectContaining({ status: "needs_review", sourceDocumentHash: archiveId }),
+    feasibilityStudyV2Draft: expect.objectContaining({ project_id: projectId }),
+  })]);
+  expect(state.mutations).toEqual([]);
+  await expect(action.getByRole("link", { name: "자료 입력에서 정정본 추가·사업수지 검토" })).toHaveAttribute("href", new RegExp("/project/" + projectId + "/input-package"));
+});
+
+test("an obsolete archive version or mismatched response cannot offer candidate replacement", async ({ page }) => {
+  const state = await fixture(page, { feasibilityWorkbook: true });
+  state.validationStatus = 409;
+  const action = page.getByRole("region", { name: "보관 사업수지 검증" });
+  const validate = action.getByRole("button", { name: "보관 Excel 재검증" });
+  const save = action.getByRole("button", { name: "현재 검토 후보를 이 원본으로 바꾸기" });
+  await validate.click({ timeout: 20_000 });
+  await expect(action.getByRole("alert")).toContainText("원본을 다시 읽고 재검증");
+  await expect(save).toHaveCount(0);
+  state.validationStatus = 200;
+  state.mismatchedValidation = true;
+  await validate.click();
+  await expect(action.getByRole("alert")).toContainText("버전·출처를 확인할 수 없습니다");
+  await expect(save).toHaveCount(0);
+  expect(state.candidateSaves).toEqual([]);
+});
+
+test("read-only workbook viewers cannot invoke archived feasibility validation", async ({ page }) => {
+  const state = await fixture(page, { feasibilityWorkbook: true, viewer: true });
+  await expect(page.getByRole("region", { name: "Excel 원본 미리보기" }).getByRole("table")).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByRole("region", { name: "보관 사업수지 검증" })).toHaveCount(0);
+  expect(state.validations).toEqual([]);
+  expect(state.candidateSaves).toEqual([]);
 });

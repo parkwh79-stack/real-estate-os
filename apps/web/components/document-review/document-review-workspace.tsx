@@ -1274,6 +1274,7 @@ function SourcePreview({
               key={`${archiveId}:${locatorBound ? sheetCellLabel(locator!) : "original"}`}
               projectId={projectId}
               archiveId={archiveId}
+              feasibilityWorkbook={document.documentType === "feasibility_workbook"}
               locator={locatorBound ? locator : undefined}
               onSelectSourceLocator={onSelectSourceLocator}
             />

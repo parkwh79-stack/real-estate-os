@@ -114,6 +114,12 @@ This presentation leaves the sealed report body and the saved result unchanged.
 5. 담당자는 발행용 PDF 전 페이지를 열어 원본·표·출처를 확인하고 검토를 기록한다.
    요청자와 다른 권한 있는 승인 담당자가 PF를 승인한 뒤 발행한다. 공식 파일을
    다시 내려받아 검토 때 기록한 SHA-256과 일치하는지 대조한다.
+
+운영 PostgreSQL에서 정식 PF 실행을 만드는 동기·백그라운드 요청은 권한 확인이 끝난
+서버 프로젝트 입력을 고정한다. 요청자와 테넌트는 인증된 실행 주체에서 기록한다.
+운영에서는 자료 접수와 정식 실행을 각각 진행한다. 법률 검토, 약정 대조, PDF 검토 및
+독립 승인 기준은 발행 단계에서 확인한다.
+
 ### 3. Automated validation
 
 The candidate tests cover A4 rendering, a changed report number/version, a

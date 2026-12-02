@@ -236,7 +236,7 @@ from use_cases.orchestration_approval import (
     review_risk_register_row_by_id_use_case,
 )
 from use_cases.pf_review import run_and_save_pf_review_use_case, plan_orchestration_use_case, run_workflow_use_case
-from routers.project_jobs import build_project_jobs_router
+from routers.project_jobs import build_project_jobs_router, verified_pf_review_options
 from routers.project_parser_v2 import build_project_parser_v2_router
 from routers.project_source_documents import build_project_source_documents_router, require_full_view_content
 from use_cases.document_review_workspace import (
@@ -2683,6 +2683,14 @@ def finalize_smart_intake(project_id: str, request: Request, input_data: Dict[st
     payload = input_data or {}
     track = str(payload.get("track") or "")
     run = payload.get("run", False)
+    if run is True and track in {"development", "pf"} and storage_backend() in {"postgres", "postgresql"}:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "formal_pf_requires_separate_review",
+                "message": "자료 접수를 먼저 완료하세요. 저장된 입력을 검토한 뒤 PF 심사 화면에서 실행할 수 있습니다.",
+            },
+        )
 
     finalize = finalize_project_intake_use_case(project_repository(), project_id, track=track)
 
@@ -3334,6 +3342,14 @@ async def upload_business_plan_and_run_pf_review(
 ):
     if project_id not in _project_store():
         raise HTTPException(status_code=404, detail="Project not found")
+    if storage_backend() in {"postgres", "postgresql"}:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "formal_pf_requires_separate_review",
+                "message": "자료 입력 화면에서 원본을 올리고 검토 결과를 저장한 뒤 PF 심사 화면에서 실행하세요.",
+            },
+        )
 
     ai_context = ai_context_from_request(
         request,
@@ -6239,6 +6255,33 @@ def _hydrated_project_source(
     return source_data
 
 
+def _formal_pf_project_source(
+    project_id: str,
+    input_data: Dict[str, Any],
+    authoritative_source: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Freeze the normalized, server-owned project basis for a persisted PF run."""
+    if storage_backend() in {"postgres", "postgresql"}:
+        if input_data.get("project_data") not in (None, {}):
+            raise HTTPException(status_code=422, detail={
+                "error": "formal_pf_requires_saved_project",
+                "message": "정식 PF 심사는 서버에 저장된 프로젝트 입력으로 실행합니다. 검토 화면에서 입력을 저장한 뒤 다시 실행하세요.",
+            })
+        input_data = {}
+    return _hydrated_project_source(project_id, input_data, authoritative_source)
+
+
+def _formal_pf_route_options(
+    input_data: Dict[str, Any], request: Request, authorization: Dict[str, Any],
+) -> Dict[str, Any]:
+    if storage_backend() in {"postgres", "postgresql"}:
+        return verified_pf_review_options(authorization, input_data.get("options"))
+    options = dict(input_data.get("options") or {})
+    actor_id = user_id_from_request(request)
+    options.update(user_id=actor_id, requested_by=actor_id, tenant_id=tenant_id_from_request(request))
+    return options
+
+
 def _project_display_name(project_id: str, project_data: Dict[str, Any]) -> str:
     project = project_data.get("project") if isinstance(project_data.get("project"), dict) else {}
     stored_name = (
@@ -8061,8 +8104,7 @@ def run_orchestration_workflow(
     When ``channel == 'kakao'`` the response also carries a KakaoTalk-safe
     completion message so the intake flow can notify the user of the result.
     """
-    if project_id not in _project_store():
-        raise HTTPException(status_code=404, detail="Project not found")
+    project = authoritative_project(project_id, request)
     authorization = authorize_request(request, "project:analyze")
     if not authorization.get("authenticated"):
         raise HTTPException(
@@ -8072,21 +8114,19 @@ def run_orchestration_workflow(
                 "scope": "orchestration_workflow",
             },
         )
-    enforce_project_tenant_scope(request, _project_store()[project_id])
+    enforce_project_tenant_scope(request, project)
     input_data = input_data or {}
     workflow = input_data.get("workflow")
     if not workflow:
         raise HTTPException(status_code=422, detail="Missing 'workflow' selection")
-    source_data = _hydrated_project_source(project_id, input_data)
     if workflow == "full_pf_review":
-        options = dict(input_data.get("options") or {})
-        options["user_id"] = user_id_from_request(request)
-        options["requested_by"] = user_id_from_request(request)
-        options["tenant_id"] = tenant_id_from_request(request)
+        options = _formal_pf_route_options(input_data, request, authorization)
+        source_data = _formal_pf_project_source(project_id, input_data, project)
         run = run_and_save_pf_review_use_case(
             orchestration_repository(request), project_id, source_data, options,
         )
     else:
+        source_data = _hydrated_project_source(project_id, input_data, project)
         run = run_workflow_use_case(project_id, source_data, workflow, input_data.get("options", {}))
 
     if str(input_data.get("channel") or "").lower() == "kakao":
@@ -8124,15 +8164,8 @@ def start_pf_review_orchestration(
     enforce_project_tenant_scope(request, project)
 
     input_data = input_data or {}
-    source_data = _hydrated_project_source(
-        project_id,
-        input_data,
-        project,
-    )
-    options = dict(input_data.get("options") or {})
-    options["user_id"] = user_id_from_request(request)
-    options["requested_by"] = user_id_from_request(request)
-    options["tenant_id"] = tenant_id_from_request(request)
+    options = _formal_pf_route_options(input_data, request, authorization)
+    source_data = _formal_pf_project_source(project_id, input_data, project)
     return run_and_save_pf_review_use_case(
         orchestration_repository(request),
         project_id,
@@ -8605,7 +8638,7 @@ jobs_router = build_project_jobs_router(
     project_lookup=lambda project_id, tenant_id: project_repository(
         tenant_id=tenant_id
     ).get(str(project_id)),
-    source_builder=_hydrated_project_source,
+    source_builder=_formal_pf_project_source,
     orchestration_repository_factory=(
         lambda tenant_id: orchestration_repository(tenant_id=tenant_id)
     ),
