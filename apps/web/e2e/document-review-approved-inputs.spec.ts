@@ -10,7 +10,8 @@ const values = ["승인된 사업", "서울특별시 중랑구 상봉동 1-1", 1
 
 async function fixture(page: Page, seeded = false) {
   const state = { selections: [] as CanonicalSelectionRecord[], snapshots: [] as ApprovedInputSnapshotRecord[],
-    posts: [] as { path: string; body: Record<string, unknown> }[], selectionStatus: 201, snapshotStatus: 201, applyStatus: 200,
+    posts: [] as { path: string; body: Record<string, unknown> }[], landPreviews: [] as unknown[],
+    selectionStatus: 201, snapshotStatus: 201, applyStatus: 200,
     failReads: false, omitSavedSelection: false, failReadsAfterSelection: false, failPreviewAfterApply: false, malformedSelection: false,
     current: ["기존 사업", "기존 주소", 100] as unknown[], lastApplication: null as ParserInputApplicationPreview["lastApplication"],
   };
@@ -68,6 +69,13 @@ async function fixture(page: Page, seeded = false) {
         landEvidenceSummary: {count:0}, landEvidenceRecords: [], pnuValidation: {}}});
     if (path.endsWith("/workspace/document-review")) return state.failReads ? reply({}, 503) : reply(data());
     if (path.endsWith("/input-preview")) return state.failPreviewAfterApply && state.lastApplication ? reply({}, 503) : reply(preview(decodeURIComponent(path.split("/").at(-2)!)));
+    if (request.method() === "POST" && path === `/api/backend/projects/${projectId}/legal-pod/preview`) {
+      state.landPreviews.push(request.postDataJSON());
+      return reply({
+        previewOnly: true, previewHash: "e".repeat(64), legalReview: {},
+        parcelBatch: { parcelRevision: "f".repeat(64), totalParcels: 0, nextOffset: null, rows: [] },
+      });
+    }
     if (request.method() === "POST") {
       const body = request.postDataJSON() as Record<string, unknown>; state.posts.push({path, body});
       if (path.endsWith("/canonical-selections")) {
@@ -151,7 +159,11 @@ test("area and address apply only after current-versus-approved comparison and r
   await page.locator("summary").filter({hasText:"토지 기본 정보·저장된 증빙"}).click();
   await expect(page.getByText("서울특별시 중랑구 상봉동 1-1", {exact:true})).toBeVisible();
   await expect(page.getByText("1,235㎡", {exact:true})).toBeVisible();
-  expect(state.posts).toHaveLength(1);
+  await expect(page.getByRole("status").filter({hasText: "보관 자료와 사업 주소에서 일치하는 필지를 찾지 못했습니다."})).toBeVisible();
+  expect(state.landPreviews).toEqual([{}]);
+  expect(state.posts.map(({ path }) => path.split("/").at(-1))).toEqual(["apply-input"]);
+  expect(state.posts[0]?.body.fieldKeys).toEqual(expect.arrayContaining(["land.address", "land.area_sqm"]));
+  expect(state.posts[0]?.body.fieldKeys).toHaveLength(2);
 });
 
 test("saved selection with failed readback blocks duplicate writes and recovers only from the stored record", async ({page}) => {
