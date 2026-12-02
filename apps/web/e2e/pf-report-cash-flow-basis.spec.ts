@@ -40,10 +40,13 @@ async function fixture(page: Page, failure = 0, additional = false, permit = fal
   const permitSummary = {
     firstOperatingShortfallDate: null, peakOperatingShortfall: 0, endingOperatingCash: 1_000,
     totalOperatingDrawn: 20_000, totalDrawn: 20_000, totalInterestAccrued: 320,
-    peakMaturityShortfall: null, pendingOperatingMovementCount: 0, pendingOperatingDrawCount: 0,
+    peakMaturityShortfall: null, pendingOperatingMovementCount: 0, pendingOperatingDrawCount: 1,
   };
   const permitDetail = { ...metadata, report_display_markdown: "# 인허가 지연과 자금 부족 비교",
-    report: { calculationSnapshots: { permit_schedule: { calculationRunId: permitRunId, resultSnapshot: {
+    report: { calculationSnapshots: { permit_schedule: { calculationRunId: permitRunId, inputSnapshot: {
+      assumptions: { tranches: [{ trancheId: "선순위", draws: [{ date: "2024-03-12", amount: 1_234 }] }] },
+      permitScheduleSelection: { operatingDraws: [{ trancheId: "선순위", drawDate: "2024-03-12", shiftWithPermit: false }] },
+    }, resultSnapshot: {
       permitScheduleReview: { baselinePermitDate: "2024-02-28", revisedPermitDate: "2024-03-04", delayDays: 5,
         asOfDate: "2024-03-10", movedPayments: [], movedDraws: [],
         baseline: { summary: permitSummary, operatingLedger: [], draws: [] },
@@ -111,10 +114,15 @@ test("linked permit run is selected and the saved report supplies its Excel", as
   const comparison = panel.getByRole("region", { name: "인허가 일정 비교 결과" });
   await expect(comparison).toContainText("34,000원");
   await expect(comparison).toContainText("2024-03-01");
+  const fixed = comparison.getByRole("region", { name: "분석 기준일 이후 고정 인출" });
+  await expect(fixed).toContainText("2024-03-12");
+  await expect(fixed).toContainText("요청 1,234원");
+  await expect(fixed).toContainText("기준안·변경안 모두 미계산");
   expect(posts).toEqual([{ calculationBases: { permit_schedule: { calculationRunId: "saved-permit-comparison",
     inputHash: "a".repeat(64), resultHash: "e".repeat(64) } } }]);
   await page.reload({ waitUntil: "domcontentloaded" });
   await expect(comparison).toContainText("34,000원");
+  await expect(fixed).toContainText("요청 1,234원");
   const pending = page.waitForEvent("download");
   await panel.getByRole("button", { name: "인허가 지연 비교 Excel 다운로드" }).click();
   expect((await pending).suggestedFilename()).toBe("pf-calculation-review.xlsx");

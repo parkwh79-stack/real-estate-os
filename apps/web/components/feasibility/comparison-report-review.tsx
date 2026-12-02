@@ -28,6 +28,7 @@ type CalculationChoice = { slot: CalculationSlot; calculationRunId: string; crea
 export type ReportCalculationSnapshots = Partial<Record<CalculationSlot, {
   calculationRunId: string;
   createdAt?: string;
+  inputSnapshot?: Record<string, unknown>;
   resultSnapshot?: { permitScheduleReview?: PermitScheduleReview };
 }>>;
 export type ReportFinancingBasis = { schemaVersion: string; sectionRunIds: {
@@ -102,7 +103,8 @@ export function ComparisonReportReview({ projectId, reportId, snapshot, cashFlow
   const locked = disabled || busy || loading;
   const selectedCashFlow = saved?.availableRuns.find((run) => run.calculationRunId === cashFlowRunId);
   const selectedCalculations = (choices ?? []).filter((choice) => choice.eligible && choice.inputHash && choice.resultHash && selected[choice.slot] === choice.calculationRunId);
-  const permitReview = calculationSnapshots?.permit_schedule?.resultSnapshot?.permitScheduleReview;
+  const permitRun = calculationSnapshots?.permit_schedule;
+  const permitReview = permitRun?.resultSnapshot?.permitScheduleReview;
   const canCreatePf = Boolean(selectedCashFlow?.inputHash && selectedCashFlow?.resultHash) || selectedCalculations.length > 0;
 
   async function loadCalculations() {
@@ -260,7 +262,7 @@ export function ComparisonReportReview({ projectId, reportId, snapshot, cashFlow
       {permitReview ? <div className="mt-3 space-y-3">
         <button type="button" className={button} disabled={locked || !reportId}
           onClick={() => void perform(() => download("xlsx"))}>인허가 지연 비교 Excel 다운로드</button>
-        <PermitScheduleResults projectId={projectId} review={permitReview}
+        <PermitScheduleResults projectId={projectId} review={permitReview} inputSnapshot={permitRun?.inputSnapshot}
           money={(value) => typeof value === "number" && Number.isFinite(value)
             ? `${value.toLocaleString("ko-KR", { maximumFractionDigits: 0 })}원` : "—"} />
       </div> : null}

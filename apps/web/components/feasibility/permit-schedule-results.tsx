@@ -121,10 +121,36 @@ function OperatingLedger({ label, rows, money }: { label: string; rows: Operatin
   </details>;
 }
 
-export function PermitScheduleResults({ projectId, review, money }: {
-  projectId: string; review: PermitScheduleReview; money: (value: unknown) => string;
+type PendingFixedDraw = { trancheId: string; drawDate: string; requested?: number };
+
+function readPendingFixedDraws(inputSnapshot: Record<string, unknown> | undefined, asOfDate: string): PendingFixedDraw[] {
+  const selection = inputSnapshot?.permitScheduleSelection as { operatingDraws?: unknown } | undefined;
+  if (!Array.isArray(selection?.operatingDraws)) return [];
+  const assumptions = inputSnapshot?.assumptions as { tranches?: unknown } | undefined;
+  const requests = new Map<string, number>();
+  if (Array.isArray(assumptions?.tranches)) {
+    for (const tranche of assumptions.tranches) {
+      if (typeof tranche?.trancheId !== "string" || !Array.isArray(tranche.draws)) continue;
+      for (const draw of tranche.draws) {
+        if (typeof draw?.date === "string" && Number.isSafeInteger(draw.amount) && draw.amount > 0) {
+          requests.set(drawKey(tranche.trancheId, draw.date), draw.amount);
+        }
+      }
+    }
+  }
+  return selection.operatingDraws.flatMap((item) => {
+    if (item?.shiftWithPermit !== false || typeof item.trancheId !== "string"
+        || typeof item.drawDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(item.drawDate)
+        || item.drawDate <= asOfDate) return [];
+    return [{ trancheId: item.trancheId, drawDate: item.drawDate, requested: requests.get(drawKey(item.trancheId, item.drawDate)) }];
+  });
+}
+
+export function PermitScheduleResults({ projectId, review, inputSnapshot, money }: {
+  projectId: string; review: PermitScheduleReview; inputSnapshot?: Record<string, unknown>; money: (value: unknown) => string;
 }) {
   const { baseline, revised } = review;
+  const pendingFixedDraws = readPendingFixedDraws(inputSnapshot, review.asOfDate);
   const baselineDraws = new Map(baseline.draws.map((draw) => [drawKey(draw.trancheId, draw.date), draw]));
   const revisedDraws = new Map(revised.draws.map((draw) => [drawKey(draw.trancheId, draw.date), draw]));
   const amounts = [baseline.summary, revised.summary];
@@ -195,6 +221,16 @@ export function PermitScheduleResults({ projectId, review, money }: {
         </li>)}
       </ul>
     </div>}
+    {pendingFixedDraws.length > 0 && <section aria-label="분석 기준일 이후 고정 인출" className="space-y-2 text-sm">
+      <h4 className="font-semibold">분석 기준일 이후 고정 인출</h4>
+      <ul className="space-y-2">
+        {pendingFixedDraws.map((item) => <li key={drawKey(item.trancheId, item.drawDate)} className="space-y-1 rounded-lg border border-re-border p-2">
+          <p className="break-words"><strong>{item.trancheId} PF 인출</strong> · {item.drawDate}</p>
+          <p>{item.requested === undefined ? "요청액 미기록" : "요청 " + money(item.requested)}</p>
+          <p className="text-re-secondary">기준안·변경안 모두 미계산</p>
+        </li>)}
+      </ul>
+    </section>}
     <OperatingLedger label="기준안" rows={baseline.operatingLedger} money={money} />
     <OperatingLedger label="변경안" rows={revised.operatingLedger} money={money} />
   </section>;

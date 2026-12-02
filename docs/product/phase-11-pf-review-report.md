@@ -1,4 +1,6 @@
-# Phase 11: AI PF 심사보고서 완전 개편
+# Phase 11 PF 검토 초안
+
+Updated: 2026-12-02
 
 ## 목적
 
@@ -8,7 +10,9 @@ Phase 11의 목표는 실제 금융기관 PF 심사보고서 구조를 기준으
 
 ## 구현 상태
 
-- 2026-09-28 정리: 구조화 보고서와 PDF/DOCX/Excel 관련 내보내기 경로가 구현돼 있다. 실제 프로젝트 초안과 최종 발행 자격은 별도이며, 현재 연결 과제는 [구현 현황](current-implementation-status.md)을 따른다.
+- 실제 프로젝트에서 20절 검토 초안을 생성하고 저장한다. 저장 보고서가 PDF·Word·JSON 내보내기의 기준이다.
+- 선택한 인허가 지연 비교는 저장 실행 ID와 입출력 해시를 확인해 부록에 고정한다. 이 초안의 Excel은 같은 실행의 비교표·운영계정·지급 및 인출 판단을 표시한다.
+- 선택 계산을 담은 보고서는 분석 초안으로 저장한다. [현재 구현과 검증 범위](current-implementation-status.md) · [API 계약](../api.md)
 - 실제 프로젝트 화면: `apps/web/app/project/[id]/report/page.tsx`
 - 샘플 화면: `apps/web/app/report/page.tsx`
 - 보고서 섹션 컴포넌트:
@@ -54,9 +58,7 @@ Phase 11의 목표는 실제 금융기관 PF 심사보고서 구조를 기준으
 | P0 | 보고서 데이터 스키마 고정 | 20개 섹션 key와 API payload 구조 반영 완료, 프론트 공통 타입 분리 필요 |
 | P0 | 실제 문서 샘플 기반 fixture | 하나금융투자식 실제 보고서 값을 익명화하여 테스트 fixture로 저장 |
 | P0 | PDF 인쇄 레이아웃 QA | A4 기준 페이지 나눔, 표 잘림, 목차/결재란 출력 검증 |
-| P1 | DOCX Export | 금융기관 내부 공유용 Word 문서 생성 |
 | P1 | PPT/IC Memo Export | 투자심의위원회 발표용 요약 슬라이드 생성 |
-| P1 | 보고서 생성 API | `POST /projects/{project_id}/reports/generate`가 20개 섹션 JSON과 Markdown 호환 출력을 반환 |
 | P1 | 보고서 템플릿 버전관리 | 금융기관별 템플릿, 문구, Covenant 기준 분리 |
 | P2 | AI 근거 추적 | 각 의견에 계산 근거, 원문 근거, 법규/약정 근거 연결 |
 | P2 | 내부 심사 기준 학습 | 금융기관별 Private AI 기준표 반영 |
@@ -100,7 +102,6 @@ interface PfReviewReport {
 
 ## 다음 단계
 
-1. `report-data.ts`를 임시 샘플 데이터에서 명시적 타입 기반 데이터로 분리합니다.
-2. 프론트엔드 `/report` 화면이 백엔드 구조화 JSON을 직접 렌더링하도록 연결합니다.
-3. PDF/DOCX Export를 보고서 화면과 동일한 데이터 소스에서 생성하도록 연결합니다.
-4. 실제 샘플 문서 기준으로 표 단위 regression test를 추가합니다.
+1. 실제 계약을 확보한 사업에서 20절의 수치·조건과 원본 근거를 대사한다.
+2. 검토한 PDF 기준을 등록하고 다른 report ID로 생성한 결과와 비교한다. [PDF 시각 검증](pdf-print-layout-qa.md)
+3. 현재 구현 범위와 후속 작업 순서는 제품 실행 계획을 따른다. [제품 실행 계획](realytics-os-next-work-roadmap.md)

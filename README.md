@@ -2,13 +2,13 @@
 
 부동산 개발과 PF 검토에서 자료를 다시 입력하는 시간, 숫자를 대조하는 시간, 보완자료를 요청하는 시간을 줄이는 업무 도구다.
 
-Updated: 2026-09-28
+Updated: 2026-12-02
 
 공개 코드의 이용 조건은 [MIT License](LICENSE), 보안 제보는 [SECURITY.md](SECURITY.md),
 기여 방법은 [CONTRIBUTING.md](CONTRIBUTING.md)를 따른다. 공개 저장소와 CI 통과는
 운영 서비스 가동 또는 금융 심사 승인을 뜻하지 않는다.
 
-현재 목표는 **자료 업로드 → 숫자·출처 확인 → 가정 변경과 재계산 → 검토 초안 저장**을 실제 프로젝트 하나에서 끝내는 것이다. 결정론적 계산과 명시적인 사용자 가정으로 먼저 가치를 만들고, AI 설명과 외부 데이터는 필요한 곳에 붙인다.
+REALYTICS는 **자료 업로드 → 숫자·출처 확인 → 가정 변경과 재계산 → 검토 초안 저장·재열기**를 지원한다. 상봉 사업수지는 운영 검증 프로젝트에서 이 흐름을 확인했다. 날짜별 금융과 인허가 비교의 검증 범위도 여기에 기록한다. [현재 구현 현황](docs/product/current-implementation-status.md)
 
 ## 먼저 읽을 문서
 
@@ -23,15 +23,16 @@ Updated: 2026-09-28
 |---|---|
 | `apps/web` | 프로젝트 자료 검토, 사업수지·Cash Flow, PF·리스크, 보고서 화면과 BFF |
 | `services/api-server` | FastAPI, 계산 엔진, 자료 파싱·검토, Pod 실행과 저장 |
+| `services/mcp-server` | CLI와 MCP의 운영 프로젝트·보관 원본·검토 후보 조회 |
 | `packages/ui` | 실제 화면에서 사용하는 금융 수치·상태 표현 |
-| `supabase/migrations` | 기존 DB 마이그레이션 이력 |
+| `services/api-server/db/migrations`, `supabase/migrations` | API 기준 마이그레이션과 Supabase 배포용 파일 |
 | `docs/product` | 기능별 계약과 검증 근거 |
 
 개발 환경에는 로컬 SQLite 호환 경로가 있고, 다중 사용자 운영의 데이터 권한 기준은 PostgreSQL이다. 로그인·테넌트·저장소·Worker의 운영 연결은 별도 검증 대상이다. 현재 상세 경계는 [아키텍처 계약](docs/architecture/architecture-boundary.md)에 있다.
 
 ## 로컬 실행
 
-Node.js 20.9 이상, 저장소의 npm 설정, Python 3.12를 사용한다. 기존 설치 환경이 있으면 다시 설치할 필요가 없다. 신규 환경은 저장소 루트에서 준비한다.
+로컬 검증은 GitHub CI와 같은 Node.js 22 및 Python 3.12, 저장소에서 지정한 npm 버전으로 실행한다. 기존 설치 환경이 있으면 다시 설치할 필요가 없다. 신규 환경은 저장소 루트에서 준비한다.
 
 ```powershell
 npm ci

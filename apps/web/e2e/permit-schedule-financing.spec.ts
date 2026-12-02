@@ -9,7 +9,10 @@ test("인허가 지연에 따른 두 자금 계획을 비교하고 저장본을 
       trancheId: "선순위", commitment: 100_000_000, drawAvailableFrom: "2026-01-01",
       drawAvailableThrough: "2026-02-15", maturityDate: "2026-06-01", dayCount: "ACT/365F", repaymentPriority: 1,
       rateSchedule: [{ date: "2026-01-01", annualRate: 0.0505 }],
-      draws: [{ date: "2026-02-11", amount: 100_000_000, conditionsMet: true }],
+      draws: [
+        { date: "2026-02-11", amount: 100_000_000, conditionsMet: true },
+        { date: "2026-02-24", amount: 1_234, conditionsMet: false },
+      ],
       scheduledPrincipal: [], interestPaymentDates: [], fees: [],
     }],
   };
@@ -17,7 +20,7 @@ test("인허가 지연에 따른 두 자금 계획을 비교하고 저장본을 
     drawn: 100_000_000, undrawnRequest: 0, reason: null };
   const baselineSummary = {
     firstOperatingShortfallDate: null, peakOperatingShortfall: 0, endingOperatingCash: 10_000_000,
-    totalOperatingDrawn: 100_000_000, pendingOperatingMovementCount: 0, pendingOperatingDrawCount: 0,
+    totalOperatingDrawn: 100_000_000, pendingOperatingMovementCount: 0, pendingOperatingDrawCount: 1,
     totalDrawn: 100_000_000, totalInterestAccrued: 152_192, peakMaturityShortfall: null,
   };
   const reason = "인허가 지연으로 공사비와 선순위 인출일 비교";
@@ -50,7 +53,10 @@ test("인허가 지연에 따른 두 자금 계획을 비교하고 저장본을 
           { movementId: expect.any(String), kind: "construction_payment", label: "착공 공사비", date: "2026-02-13",
             amount: 30_000_000, shiftWithPermit: true, source: { archiveId: permit.archiveId, location: "3쪽 공정표" } },
         ],
-        operatingDraws: [{ trancheId: "선순위", drawDate: "2026-02-11", shiftWithPermit: true }],
+        operatingDraws: [
+          { trancheId: "선순위", drawDate: "2026-02-11", shiftWithPermit: true },
+          { trancheId: "선순위", drawDate: "2026-02-24", shiftWithPermit: false },
+        ],
       });
       const calculationRunId = "permit-schedule-run-1";
       body = { calculationRunId, asOfDate: "2026-02-22", summary: baselineSummary, draws: [acceptedDraw],
@@ -64,7 +70,7 @@ test("인허가 지연에 따른 두 자금 계획을 비교하고 저장본을 
           baseline: { summary: baselineSummary, draws: [acceptedDraw], operatingLedger: [] },
           revised: { summary: { firstOperatingShortfallDate: "2026-02-12", peakOperatingShortfall: 60_000_000,
             endingOperatingCash: -60_000_000, totalOperatingDrawn: 0, pendingOperatingMovementCount: 1,
-            pendingOperatingDrawCount: 0, totalDrawn: 0, totalInterestAccrued: 0, peakMaturityShortfall: null },
+            pendingOperatingDrawCount: 1, totalDrawn: 0, totalInterestAccrued: 0, peakMaturityShortfall: null },
           draws: [{ ...acceptedDraw, date: "2026-02-21", drawn: 0, undrawnRequest: 100_000_000, reason: "outside_draw_window" }],
           operatingLedger: [{ date: "2026-02-12", openingCash: 40_000_000, receipts: 0, operatingDrawn: 0,
             constructionPayments: 0, otherPayments: 100_000_000, closingCash: -60_000_000, shortfall: 60_000_000 }] },
@@ -91,11 +97,16 @@ test("인허가 지연에 따른 두 자금 계획을 비교하고 저장본을 
   await loan.getByLabel("금리 적용일").fill("2026-01-01");
   await loan.getByLabel("연 금리 (%)").fill("5.05");
   await loan.getByRole("button", { name: "인출 일정 추가", exact: true }).click();
-  await loan.getByLabel("인출 예정일").fill("2026-02-11");
-  await loan.getByLabel("인출 요청액 (원)").fill("100000000");
-  const conditions = loan.getByRole("checkbox", { name: "검토 가정에서 다른 인출 선행조건 충족" });
+  const firstDraw = loan.getByRole("group", { name: "인출 일정 1", exact: true });
+  await firstDraw.getByLabel("인출 예정일").fill("2026-02-11");
+  await firstDraw.getByLabel("인출 요청액 (원)").fill("100000000");
+  const conditions = firstDraw.getByRole("checkbox", { name: "검토 가정에서 다른 인출 선행조건 충족" });
   await expect(conditions).not.toBeChecked();
   await conditions.check();
+  await loan.getByRole("button", { name: "인출 일정 추가", exact: true }).click();
+  const fixedDraw = loan.getByRole("group", { name: "인출 일정 2", exact: true });
+  await fixedDraw.getByLabel("인출 예정일").fill("2026-02-24");
+  await fixedDraw.getByLabel("인출 요청액 (원)").fill("1234");
   await page.getByRole("button", { name: "인허가 일정 비교 추가" }).click();
   const input = page.getByRole("region", { name: "인허가 일정 비교 입력" });
   await input.getByLabel("기준 인허가일").fill("2026-02-10");
@@ -121,7 +132,10 @@ test("인허가 지연에 따른 두 자금 계획을 비교하고 저장본을 
   await construction.getByRole("textbox", { name: "거래 근거 위치" }).fill("3쪽 공정표");
   await input.getByRole("combobox", { name: "운영계정 인출 일정" }).selectOption({ label: "선순위 · 2026-02-11" });
   await input.getByRole("button", { name: "운영계정 인출 추가" }).click();
-  await input.getByRole("checkbox", { name: "인허가일 변경에 따라 인출일 이동" }).check();
+  const shifted = input.getByRole("group", { name: "운영계정 인출 선순위 · 2026-02-11", exact: true });
+  await shifted.getByRole("checkbox", { name: "인허가일 변경에 따라 인출일 이동" }).check();
+  await input.getByRole("combobox", { name: "운영계정 인출 일정" }).selectOption({ label: "선순위 · 2026-02-24" });
+  await input.getByRole("button", { name: "운영계정 인출 추가" }).click();
   await page.getByRole("textbox", { name: "입력 근거와 검토 사유" }).fill(reason);
   await page.getByRole("button", { name: "분석안 계산·저장" }).click();
 
@@ -132,6 +146,13 @@ test("인허가 지연에 따른 두 자금 계획을 비교하고 저장본을 
   await expect(results.getByRole("row", { name: /최대 운영자금 부족액/ })).toContainText("60,000,000원");
   await expect(results).toContainText("보류 · 약정 인출 기간 밖");
   await expect(results).toContainText("2026-02-13 → 2026-02-23 · 분석 기준일 이후 · 미계산");
+  const pending = results.getByRole("region", { name: "분석 기준일 이후 고정 인출" });
+  await expect(pending).toContainText("2026-02-24");
+  await expect(pending).toContainText("요청 1,234원");
+  await expect(pending).toContainText("기준안·변경안 모두 미계산");
+  await fixedDraw.getByLabel("인출 요청액 (원)").fill("5678");
+  await expect(pending).toContainText("요청 1,234원");
+  await expect(pending).not.toContainText("5,678원");
   await expect(results.getByRole("link", { name: permit.fileName }).first()).toHaveAttribute(
     "href", "/project/" + projectId + "/documents/review?archiveId=" + permit.archiveId,
   );
@@ -143,9 +164,11 @@ test("인허가 지연에 따른 두 자금 계획을 비교하고 저장본을 
   await page.getByRole("combobox", { name: "저장한 검토안" }).selectOption("permit-schedule-run-1");
   await expect(firstShortfall).toContainText("2026-02-12");
   await expect(loan.getByLabel("연 금리 (%)")).toHaveValue("5.05");
-  await expect(loan.getByLabel("인출 예정일")).toHaveValue("2026-02-11");
+  await expect(firstDraw.getByLabel("인출 예정일")).toHaveValue("2026-02-11");
+  await expect(fixedDraw.getByLabel("인출 요청액 (원)")).toHaveValue("1234");
+  await expect(pending).toContainText("요청 1,234원");
   await expect(conditions).toBeChecked();
   await expect(input.getByLabel("변경 인허가일")).toHaveValue("2026-02-20");
   await expect(construction.getByRole("checkbox", { name: "인허가일 변경에 따라 지급일 이동" })).toBeChecked();
-  await expect(input.getByRole("checkbox", { name: "인허가일 변경에 따라 인출일 이동" })).toBeChecked();
+  await expect(shifted.getByRole("checkbox", { name: "인허가일 변경에 따라 인출일 이동" })).toBeChecked();
 });

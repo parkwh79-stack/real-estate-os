@@ -237,10 +237,32 @@ This document outlines the core APIs required for the REALYTICS x PLATFORM9 appl
 ### `GET /projects/{project_id}/permit-reviews`
 - **Description**: List persisted permit review records, newest first, including parser availability and missing-document reasons.
 
+### `POST /projects/{project_id}/feasibility/model-review`
+
+Requires `project:analyze`. Pass `model` (`dated_financing` or `rental_exit`),
+an `assumptions` object and a review `reason` of 1–1,000 characters.
+`dated_financing` also accepts optional `drawConditionReview` and
+`permitScheduleReview`. Their document references resolve within this project.
+The result includes `calculationRunId`, `financialInputHash`, `analysisOnly: true`
+and `reportEligible: false`. Reopen the stored input and result through
+`GET /projects/{project_id}/calculation-runs/{calculation_run_id}`.
+
+### `GET /projects/{project_id}/reports/calculation-bases`
+
+Requires `project:read`. Returns eligible calculation choices and their hashes.
+The optional `permit_run_id` query includes an exact dated comparison even
+when it is older than the recent list.
+
 ### `POST /projects/{project_id}/reports/generate`
-- **Description**: Generate the PF Review Report.
-- **Request Body**: `{ "template": "phase-11-pf-review", "options": {...} }`
-- **Response**: Structured 20-section PF review report data plus Markdown compatibility output, report ID, and report version.
+
+Requires `report:export`. For a draft based on saved calculations, pass
+`cashFlowBasis` or entries in `calculationBases`. Each entry contains
+`calculationRunId`, `inputHash` and `resultHash`. Use `calculationBases.permit_schedule`
+for a completed dated financing comparison. Optional template selection uses
+`templateId`. The server resolves the snapshots within the project and checks
+their hashes. These requests accept calculation references and template options.
+The response includes the 20-section report, Markdown, report ID and version.
+Selected calculations are retained in an analysis draft with `reportEligible: false`.
 
 ```json
 {
@@ -300,9 +322,9 @@ The `phase-11-pf-review` template returns these `report.sections` keys:
 - **Response**: Report metadata, `report`, `report_markdown`, and `exports`.
 
 ### `POST /projects/{project_id}/reports/{report_id}/exports`
-- **Description**: Create an export artifact from a saved Phase 11 report.
-- **Request Body**: `{ "format": "markdown" }`, `{ "format": "json" }`, `{ "format": "html" }`, `{ "format": "pdf" }`, or `{ "format": "docx" }`.
-- **Response**: Export metadata including `export_id`, `file_name`, `content_type`, `byte_size`, and `sha256`. Export content is stored for download but omitted from metadata responses. Binary PDF/DOCX artifacts are stored internally as base64 so they remain compatible with the JSON/SQLite MVP state store.
+- Creates an artifact from the saved report with `report:export` permission.
+- Pass `{ "format": "markdown" }`, `json`, `html`, `pdf` or `docx`. The `xlsx` format is available on a saved PF draft with a `permit_schedule` comparison.
+- The response contains `export_id`, `file_name`, `content_type`, `byte_size` and `sha256`. The download endpoint serves the saved bytes. Both operations record audit events.
 
 ### `GET /projects/{project_id}/reports/{report_id}/exports`
 - **Description**: List export artifacts for a saved report.

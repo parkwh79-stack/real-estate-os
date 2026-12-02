@@ -44,11 +44,12 @@ Worker 테스트가 이동 전 import 위치를 참조한 것이었다. 로컬 �
 확인했다. 이 수정과 마지막 추가 시험을 포함해 전체 2,193개가 통과했다.
 경고 231개는 남아 있으며 주로 httpx/Starlette의 deprecated API 안내다.
 
-검증 원본은 로컬 `.runtime`에 보관한다:
-[최종 API 로그](../../.runtime/remediation-20260914-api-verified.log),
-[브라우저 전체 로그](../../.runtime/remediation-20260914-e2e-final2.log),
-[npm 보안 검사](../../.runtime/remediation-20260914-audit-final.json),
-[751 복구 후보](../../.runtime/recovery-751-20260914/candidate.json).
+당시 검증 산출물 경로는 작업 환경의 로컬 기록이다.
+
+- 최종 API 로그 `.runtime/remediation-20260914-api-verified.log`
+- 전체 브라우저 로그 `.runtime/remediation-20260914-e2e-final2.log`
+- npm 보안 검사 `.runtime/remediation-20260914-audit-final.json`
+- 751 복구 후보 `.runtime/recovery-751-20260914/candidate.json`
 
 ## R01–R18 연결
 

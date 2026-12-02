@@ -34,7 +34,11 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
   const [runs, setRuns] = useState<CalculationRunRecord[]>([]);
   const [historyChecked, setHistoryChecked] = useState(false);
   const [selected, setSelected] = useState("");
-  const [result, setResult] = useState<Record<string, unknown> | null>(null);
+  const [savedCalculation, setSavedCalculation] = useState<{
+    resultSnapshot: Record<string, unknown>;
+    inputSnapshot?: Record<string, unknown>;
+  } | null>(null);
+  const result = savedCalculation?.resultSnapshot;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const endpoint = `${apiBase}/projects/${encodeURIComponent(projectId)}`;
@@ -57,7 +61,7 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
     setRuns([]);
     setHistoryChecked(false);
     setSelected("");
-    setResult(null);
+    setSavedCalculation(null);
     setError("");
   }
 
@@ -82,8 +86,8 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
   function reopen(runId: string) {
     const run = runs.find((row) => row.calculationRunId === runId);
     setSelected(runId);
-    setResult(run?.resultSnapshot ?? null);
     const snapshot = run?.inputSnapshot;
+    setSavedCalculation(run?.resultSnapshot ? { resultSnapshot: run.resultSnapshot, inputSnapshot: snapshot } : null);
     const selection = snapshot?.drawConditionSelection as DrawConditionSelection | undefined;
     setDrawConditionSelection(Array.isArray(selection?.bindings) ? selection : { bindings: [] });
     const savedSchedule = snapshot?.permitScheduleSelection as PermitScheduleSelection | undefined;
@@ -98,7 +102,7 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
     if (busy) return;
     setBusy(true);
     setError("");
-    setResult(null);
+    setSavedCalculation(null);
     setSelected("");
     try {
       if (model === "dated_financing" && !assumptions.trim()) {
@@ -122,7 +126,10 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
       const body = await response.json() as Record<string, unknown>;
       if (!response.ok) throw new Error(typeof body.detail === "string" ? body.detail : "입력값과 분석 권한을 확인해 주세요.");
       setSelected(String(body.calculationRunId));
-      setResult(body);
+      setSavedCalculation({
+        resultSnapshot: body,
+        inputSnapshot: schedule ? { assumptions: input, permitScheduleSelection: schedule } : undefined,
+      });
       setHistoryChecked(false);
       setRuns([]);
     } catch (cause) {
@@ -151,7 +158,7 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
           setAssumptions(JSON.stringify(config.example, null, 2));
           setDrawConditionSelection({ bindings: [] });
           setScheduleDraft(null);
-          setReason(""); setResult(null); setSelected(""); setError("");
+          setReason(""); setSavedCalculation(null); setSelected(""); setError("");
         }} className="rounded-lg border border-re-border px-3 py-2 text-sm font-semibold text-re-action">합성 예시 입력</button>
         {model === "dated_financing" && <div className="flex flex-wrap items-center gap-2">
           <button type="button" onClick={() => setJsonMode(!jsonMode)}
@@ -206,7 +213,7 @@ export function ModelReviewWorkspace({ projectId }: { projectId: string }) {
             PF 초안에서 이 계산 연결하기
           </Link>
         </div>
-        <PermitScheduleResults projectId={projectId} review={scheduleReview} money={money} />
+        <PermitScheduleResults projectId={projectId} review={scheduleReview} inputSnapshot={savedCalculation?.inputSnapshot} money={money} />
         <h3 className="text-sm font-bold">기준안의 금융 내역</h3>
       </>}
       {result.status === "partial" && <p className="text-sm text-re-danger">만기 미상환분의 추가 이자·비용을 입력하면 매각 정산과 배분을 계산할 수 있습니다.</p>}

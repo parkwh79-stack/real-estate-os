@@ -1,6 +1,6 @@
 # Calculation Run Registry
 
-Updated: 2026-11-09
+Updated: 2026-12-02
 
 Project: REALYTICS x PLATFORM9
 
@@ -25,6 +25,14 @@ execution hashes/reasons are distinguished from actual business input changes;
 changed dates, cost rows and collection amounts still count. Principal repaid is
 reported only when the saved monthly engine actually calculated it, and remains
 unavailable in budget results. Historical runs and reports are not rewritten.
+
+## Saved dated financing and permit comparison
+
+The model review stores the effective assumptions and result. The permit comparison
+also captures the selected dates and source references, revised assumptions, and both
+scenarios under one CalculationRun. An analysis draft selects this run by ID and
+input/result hashes. Reopening and exporting the draft read its captured run.
+[API contract](../api.md#post-projectsproject_idfeasibilitymodel-review)
 
 ## Goal
 
@@ -55,6 +63,7 @@ Each calculation run stores:
 ```text
 GET /projects/{project_id}/calculation-runs
 GET /projects/{project_id}/calculation-runs?engine_key=pf_metrics
+GET /projects/{project_id}/calculation-runs/{calculation_run_id}
 GET /projects/{project_id}/deal-state-records
 GET /projects/{project_id}/deal-state-records?record_type=metric
 GET /projects/{project_id}/deal-state-records?calculation_run_id={id}
@@ -67,6 +76,7 @@ The following API paths persist calculation runs:
 | API | Engine Key |
 |---|---|
 | `POST /projects/{project_id}/feasibility/calculate` | `feasibility` |
+| `POST /projects/{project_id}/feasibility/model-review` | `dated_financing` or `rental_exit` |
 | `POST /projects/{project_id}/cashflow/calculate` | `cashflow` |
 | `POST /projects/{project_id}/cash-flow/run` | `cash_flow_engine` |
 | `POST /projects/{project_id}/pf/structure` | `pf_metrics` |
@@ -74,7 +84,7 @@ The following API paths persist calculation runs:
 | `POST /projects/{project_id}/scenarios/waterfall` | `waterfall` |
 | `POST /projects/{project_id}/scenarios/unsold-ltv-matrix` | `unsold_ltv` |
 | `POST /projects/{project_id}/scenarios/recovery` | `waterfall` + `unsold_ltv` + `tranche_recovery` (full set) |
-| `POST /projects/{project_id}/stress-test/run` | `stress_test` (discount-stress stages 10%/20% 포함) |
+| `POST /projects/{project_id}/stress-test/run` | `discount_stress` (10% and 20% discount stages) |
 
 Blocker traceability: `SENIOR_SHORTFALL`/`WATERFALL_SHORTFALL`/`STRESS_SENIOR_SHORTFALL`
 flags are routed to the `waterfall` run's `riskIssues`; `UNSOLD_LTV_BREACH`/`UNSOLD_LTV_HIGH`
