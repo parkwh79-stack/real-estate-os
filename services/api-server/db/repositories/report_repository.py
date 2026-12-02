@@ -216,6 +216,8 @@ class ReportRepository:
     def add_export(self, report_record: Dict[str, Any], rendered: Dict[str, Any]) -> Dict[str, Any]:
         with _LOCAL_REPORT_LOCK:
             verify_report_snapshots(report_record)
+            if prior := _existing_pdf_candidate(report_record, rendered):
+                return prior
             export_record = _build_export_record(report_record, rendered)
             if is_cash_flow_comparison_report(report_record):
                 _verify_comparison_export(report_record, export_record)
@@ -240,6 +242,7 @@ class ReportRepository:
             if is_cash_flow_comparison_report(report_record) or has_cash_flow_basis(report_record) or has_calculation_bases(report_record):
                 raise ReportPublicationConflict("현금흐름을 선택한 분석 초안은 최종 승인 보고서로 발행할 수 없습니다.")
             content_sha256 = _verified_report_content_sha256(report_record)
+            _verify_publication_pdf_binding(report_record, decision_package)
             publication = _build_publication_manifest(
                 published_by=published_by,
                 published_at=published_at,
@@ -511,6 +514,8 @@ class PostgresReportRepository:
                 raise ReportPublicationConflict(
                     "Published reports are immutable; create exports before publication"
                 )
+            if prior := _existing_pdf_candidate(current, rendered):
+                return prior
             export_record = _build_export_record(current, rendered)
             if is_cash_flow_comparison_report(current):
                 _verify_comparison_export(current, export_record)
@@ -549,6 +554,7 @@ class PostgresReportRepository:
                 )
 
             decision = deepcopy(dict(decision_package))
+            _verify_publication_pdf_binding(current, decision)
             decision_sha256 = _canonical_sha256(decision)
             idempotency_key = _canonical_sha256(
                 {
@@ -908,6 +914,29 @@ def _build_draft_report_record(
         record["metadata"]["timing_basis_hash"] = _comparison_hash(report["timingBasis"])
     verify_report_snapshots(record, project_id=project_id)
     return record
+
+
+def _verify_publication_pdf_binding(record: dict, decision: Mapping[str, Any]) -> None:
+    from use_cases.report_pdf_publication import verify_bound_publication_pdf
+
+    verify_bound_publication_pdf(
+        record, decision.get("publicationPdf"),
+        required=decision.get("schemaVersion") == "realytics-decision-package-manifest-v2",
+    )
+
+
+def _existing_pdf_candidate(record: dict, rendered: Mapping[str, Any]) -> dict | None:
+    layout = rendered.get("pdf_layout")
+    if layout is None:
+        return None
+    from use_cases.report_pdf_candidate import verify_report_pdf_candidate
+
+    # Concurrent preparation of identical content converges on one export ID.
+    for item in record.get("exports", []):
+        if item.get("pdf_layout") == layout:
+            verify_report_pdf_candidate(record, item)
+            return item
+    return None
 
 
 def _build_export_record(

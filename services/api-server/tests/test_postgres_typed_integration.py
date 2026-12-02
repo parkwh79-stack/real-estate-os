@@ -160,3 +160,91 @@ def test_proposed_user_ai_grants_and_rls_in_rollback_only_isolated_schema(mode):
     finally:
         conn.rollback()
         conn.close()
+
+
+def test_pinned_publication_pdf_and_approval_cas_in_isolated_postgres(tmp_path):
+    from hashlib import sha256
+    from base64 import b64decode
+
+    from db.object_storage import LocalObjectStorage
+    from db.repositories.orchestration_repository import PostgresOrchestrationRepository
+    from db.repositories.project_snapshot_repository import PostgresProjectSnapshotRepository
+    from db.repositories.report_repository import PostgresReportRepository
+    from use_cases.report_pdf_reference_store import ReportPdfReferenceStore
+    from use_cases.report_pdf_publication import (
+        prepare_publication_pdf,
+        publication_pdf_proof,
+        publication_pdf_state,
+        register_publication_pdf_reference,
+    )
+
+    tenant = f"publication-{uuid4()}"
+    conn = postgres.connect(TEST_DSN)
+    try:
+        postgres.ensure_schema(conn)
+        conn.execute("INSERT INTO realytics.tenants(tenant_id,name,status) VALUES (%s,%s,'active')", (tenant, tenant))
+
+        @contextmanager
+        def transaction(tenant_id):
+            conn.execute("SELECT set_config('realytics.tenant_id', %s, true)", (tenant_id,))
+            yield conn
+
+        project = PostgresProjectRepository(tenant_id=tenant, transaction_factory=transaction).create(
+            {"project": {"name": "Isolated publication PDF test"}},
+        )
+        project_id = str(project["id"])
+        reports = PostgresReportRepository(tenant_id=tenant, transaction_factory=transaction)
+        snapshots = PostgresProjectSnapshotRepository(tenant_id=tenant, transaction_factory=transaction)
+        runs = PostgresOrchestrationRepository(
+            tenant_id=tenant, report_repository=reports, project_snapshot_repository=snapshots,
+            transaction_factory=transaction,
+        )
+        report = {
+            "template": "phase-11-pf-review", "title": "PF 심사 검토",
+            "qualityChecks": {"actualSectionCount": 1, "expectedSectionCount": 1, "isComplete": True},
+            "sectionOrder": [{"index": 1, "key": "cover", "title": "검토 요약"}],
+            "sections": {"cover": {"검토 금액": 12345}},
+        }
+        finished_at = "2026-12-02T00:00:00+00:00"
+        saved_run = runs.save_run(project_id, {
+            "run_id": "run-pdf", "project_id": project_id, "workflow": "pf-review",
+            "status": "completed", "executionStatus": "completed", "approvalStatus": "not_requested",
+            "user_id": "analyst", "started_at": finished_at, "completed_at": finished_at,
+            "artifacts": {"phase11Report": {"report": report, "report_markdown": "# 검토 요약"}},
+        }, project)
+        report_id = saved_run["artifacts"]["reportRecord"]["report_id"]
+        saved = reports.get(project_id, report_id)
+        prepare_publication_pdf(reports, saved, saved_run)
+        saved = reports.get(project_id, report_id)
+        references = ReportPdfReferenceStore(LocalObjectStorage(tmp_path / "references"))
+        initial = publication_pdf_state(reports, references, tenant, saved)
+        assert initial["status"] == "reference_required"
+        register_publication_pdf_reference(
+            references, tenant, saved, saved_run,
+            export_id=initial["exportId"], pdf_sha256=initial["pdfSha256"],
+            reviewer="checker", reviewed_at=finished_at, reason="Synthetic review fixture",
+        )
+        proof = publication_pdf_proof(reports, references, tenant, saved)
+        expected = runs.get(project_id, "run-pdf")
+        approved = {**expected, "approvalStatus": "approved", "approval": {
+            "approved_by": "checker", "approved_at": finished_at, "publicationPdf": proof,
+        }}
+        runs.save_verified_approval(project_id, expected, approved)
+        with pytest.raises(ValueError, match="변경"):
+            runs.save_verified_approval(project_id, expected, approved)
+
+        snapshot = approved["artifacts"]["projectSnapshot"]
+        published = reports.publish(saved, published_by="checker", published_at=finished_at, decision_package={
+            "schemaVersion": "realytics-decision-package-manifest-v2",
+            "projectId": project_id, "orchestrationRunId": "run-pdf",
+            "projectSnapshotId": snapshot["snapshotId"], "projectSnapshotHash": snapshot["snapshotHash"],
+            "approvalStatus": "approved", "publicationPdf": proof,
+        })
+        assert published["status"] == "published"
+        reopened = reports.get(project_id, report_id)
+        assert publication_pdf_state(reports, references, tenant, reopened)["status"] == "published"
+        exported = reports.get_export(reopened, proof["exportId"])
+        assert sha256(b64decode(exported["content"], validate=True)).hexdigest() == proof["pdfSha256"]
+    finally:
+        conn.rollback()
+        conn.close()

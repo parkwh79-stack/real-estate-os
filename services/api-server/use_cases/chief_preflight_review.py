@@ -21,6 +21,7 @@ from use_cases.chief_pod_records import stable_digest
 from use_cases.chief_pod_work_orders import route_review_work_orders
 from use_cases.chief_public_collection import collect_land_evidence
 from use_cases.market_comparables import ASSET_TYPE_MAP, fetch_project_market_comparables, recent_deal_yms
+from use_cases.land_legal_preview import with_mined_representative_address
 from use_cases.parcel_pnu_resolution import canonical_project_parcel_rows, parcel_pnu
 from use_cases.common import deep_merge
 from use_cases.covenant_eod import evaluate_covenant_eod_use_case
@@ -315,8 +316,9 @@ def _collect_public(
     project_id: str, source: dict[str, Any], previous: dict[str, Any] | None, *,
     retry_failed: bool, deadline: float,
 ) -> dict[str, Any]:
+    candidate_source = with_mined_representative_address(project_id, source)
     identity = stable_digest({
-        "parcels": canonical_project_parcel_rows(source), "land": source.get("land"),
+        "parcels": canonical_project_parcel_rows(candidate_source), "land": candidate_source.get("land"),
         "type": (source.get("project") or {}).get("type"),
         "market": source.get("market"), "landEvidence": source.get("landEvidence"),
     })
@@ -326,11 +328,7 @@ def _collect_public(
     deferred = any(row["status"] == "deferred" for row in old.get("lookups") or [])
     if old and (attempted >= 18 or (not deferred and (not failed or not retry_failed or int(old.get("failureAttempts") or 0) >= 3))):
         return deepcopy(old)
-    working = deep_merge(source, old.get("patch") or {})
-    site = working.get("land") or {}
-    if not canonical_project_parcel_rows(working) and site.get("address") and not parcel_pnu(site):
-        # Only the user's explicit site address, never an arbitrary document address.
-        working["landLedger"] = {"parcels": [{**deepcopy(site), "addressFragment": site["address"]}]}
+    working = deep_merge(candidate_source, old.get("patch") or {})
     cadastral_matches = []
     checked, lookup = _confirmed_parcels(
         project_id, working, allow_live=True, cadastral_matches=cadastral_matches,

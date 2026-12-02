@@ -569,33 +569,11 @@ class OrchestrationAgent:
                 },
             }, artifact_key="evidenceGraph")
 
-            structure_results = None
-            visual_results = None
-            try:
-                from agents.report_export_agent import ReportExportAgent
-                from agents.visual_qa_agent import VisualQAAgent
-
-                export_agent = ReportExportAgent()
-                report_record = {
-                    "report_id": f"report-{run['run_id']}",
-                    "version": 1,
-                    "title": "AI PF Review Report",
-                    "report": structured_report,
-                    "report_markdown": report_markdown,
-                }
-                pdf_bytes = export_agent._render_pdf(report_record)
-
-                qa_agent = VisualQAAgent()
-                structure_results = qa_agent.analyze_pdf_structure(pdf_bytes)
-                visual_results = qa_agent.run_visual_regression(pdf_bytes, report_id=f"report-{run['run_id']}",
-                    baseline_id=qa_agent.baseline_key(str(run.get("tenant_id") or "legacy"), str(project_id), str(structured_report["template"])))
-            except Exception as qa_exc:
-                run["errors"].append({
-                    "message": "Visual QA execution failed. The report has not passed visual review.",
-                    "type": qa_exc.__class__.__name__
-                })
-
-            quality = self._quality_check(run, structure_results, visual_results)
+            # PDF layout is checked after persistence against the exact saved
+            # report ID, version, and download bytes.
+            quality = self._quality_check(run)
+            quality["pdfStructureQA"] = {"status": "pending_saved_pdf"}
+            quality["pdfVisualQA"] = {"status": "pending_saved_pdf"}
             run["artifacts"]["qualityCheck"] = quality
             self._complete_step(run, "quality_check", quality, artifact_key="qualityCheck")
 

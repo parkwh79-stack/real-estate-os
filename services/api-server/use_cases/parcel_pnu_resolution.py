@@ -90,8 +90,55 @@ def _has_municipality(address: str) -> bool:
 def _locality_tokens(address: str) -> tuple[str, ...]:
     tokens = _address_prefix(address).split()
     if tokens:
-        tokens[0] = re.sub(r"(특별자치시|특별자치도|특별시|광역시)$", "", tokens[0])
+        tokens[0] = "서울" if tokens[0] == "서울시" else re.sub(
+            r"(특별자치시|특별자치도|특별시|광역시)$", "", tokens[0]
+        )
     return tuple(tokens)
+
+
+def representative_jibun_address(address: Any) -> tuple[str, str] | None:
+    """Recognize one explicit lot and full locality in a saved project address."""
+    if not isinstance(address, str) or len(address) > MAX_ADDRESS_CHARS:
+        return None
+    from use_cases.address_mining import mine_addresses_from_text
+
+    matches = mine_addresses_from_text(address)
+    if len(matches) != 1:
+        return None
+    normalized = matches[0]["address"]
+    return normalized, normalized.rsplit(" ", 1)[-1]
+
+
+def _representative_site_parcel(project: Dict[str, Any]) -> Dict[str, Any] | None:
+    land = project.get("land")
+    if not isinstance(land, dict):
+        return None
+    address = land.get("address")
+    identity = representative_jibun_address(address)
+    if identity is None:
+        return None
+    normalized, lot = identity
+    bindings = project.get("parserApprovedInputBindings") or {}
+    binding = bindings.get("land.address") if isinstance(bindings, dict) else None
+    locator = binding.get("sourceLocator") if isinstance(binding, dict) and binding.get("approvedValue") == address else None
+    if not locator:
+        document_locator = land.get("addressDocumentLocator")
+        if isinstance(document_locator, dict) and document_locator.get("reference") == address:
+            documents = project.get("source_documents") or []
+            if any(isinstance(doc, dict) and document_locator.get("sourceDocumentId") in (
+                doc.get("archiveId"), doc.get("originalFileHash")
+            ) for doc in documents):
+                locator = document_locator
+    return {
+        "parcelScope": "representative_address",
+        "addressFragment": normalized,
+        "lotNumber": lot,
+        # The work item comes from the saved address only. An unverified
+        # working PNU does not substitute for a cadastral response.
+        "parcelSourceLocators": [dict(locator) if isinstance(locator, dict) and locator else {
+            "sourceType": "project_input", "reference": "land.address",
+        }],
+    }
 
 
 def _candidate_address(parcel: Dict[str, Any], prefix: str) -> str:
@@ -239,7 +286,9 @@ def _grouped_parcels(project: Dict[str, Any]) -> "List[List[Dict[str, Any]]]":
 
 def _project_prefix(project: Dict[str, Any]) -> str:
     land = project.get("land")
-    return _address_prefix(str(land.get("address") or "")) if isinstance(land, dict) else ""
+    address = str(land.get("address") or "") if isinstance(land, dict) else ""
+    representative = representative_jibun_address(address)
+    return _address_prefix(representative[0] if representative else address)
 
 
 def _stored_group_pnus(group: List[Dict[str, Any]]) -> set[str]:
@@ -252,9 +301,12 @@ def _stored_group_pnus(group: List[Dict[str, Any]]) -> set[str]:
 
 
 def canonical_project_parcel_rows(project: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Merge stored copies of the same parcel for downstream reviews."""
+    """Merge ledger parcels, or expose the sole known address as a lookup candidate."""
     rows = []
     groups = _grouped_parcels(project)
+    if not groups:
+        representative = _representative_site_parcel(project)
+        return [representative] if representative else []
     group_pnu_counts = Counter(pnu for group in groups for pnu in _stored_group_pnus(group))
     for group in groups:
         row = {}
@@ -420,6 +472,12 @@ def resolve_parcel_rows(
 
     prefix = _project_prefix(project)
     groups = _grouped_parcels(project)
+    # Indexed work is a detached review/map/preflight projection. Do not
+    # create an inferred ledger when the ordinary batch save action runs.
+    representative = _representative_site_parcel(project) if not groups and parcel_indexes is not None else None
+    if representative is not None:
+        project["land_acquisition"] = [representative]
+        groups = [[representative]]
     group_pnu_counts = Counter(pnu for group in groups for pnu in _stored_group_pnus(group))
     now = datetime.now(timezone.utc).isoformat()
 
@@ -495,6 +553,8 @@ def resolve_parcel_rows(
                 attempted += 1
                 changed = True
                 looked_up = pnu_lookup(constructed)
+                if head is representative:
+                    looked_up = {**looked_up, "cadastralAddress": looked_up.get("cadastralAddress") or looked_up.get("addressFragment")}
                 lookup_status = looked_up.get("status")
                 if (
                     lookup_status == "resolved"
@@ -528,6 +588,8 @@ def resolve_parcel_rows(
         # --- Fallback: address geocode → point → parcel (with lot-match guard) ----
         attempted += 1
         resolved = resolver(address)
+        if head is representative:
+            resolved = {**resolved, "cadastralAddress": resolved.get("cadastralAddress") or resolved.get("addressFragment")}
         # Geocoders can silently fall back to dong-level coordinates and return a
         # NEIGHBORING parcel — attaching a wrong PNU to lender data is fabrication.
         # Check both the PNU-encoded lot and the reported cadastral lot.

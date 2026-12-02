@@ -76,7 +76,7 @@ def test_pilot_run_summary_contains_key_review_sections():
     assert summary["status"] == "completed_with_warnings"
     assert summary["stepCount"] == 27
     assert summary["qualityCheck"]["pass"] is False
-    assert run["artifacts"]["qualityCheck"]["pdfVisualQA"]["status"] == "baseline_created"
+    assert run["artifacts"]["qualityCheck"]["pdfVisualQA"]["status"] == "pending_saved_pdf"
     assert "approvalReadinessGate" in summary
     assert "creditReview" in summary
     assert "riskRegister" in summary

@@ -15,11 +15,22 @@ from db.repositories.report_repository import ReportRepository, ReportPublicatio
 from use_cases.cash_flow_comparison import compare_cash_flow_runs, content_hash
 from storage import list_deal_state_records, list_pod_ai_review_records
 from use_cases.common import deep_merge
-from use_cases.orchestration_approval import refresh_approval_readiness_gate
 from use_cases.report_calculation_basis import attach_cash_flow_basis, attach_calculation_bases
 from use_cases.report_input_reconciliation import attach_input_reconciliation
 from use_cases.report_financing_basis import attach_financing_basis
 from use_cases.report_timing_basis import attach_timing_basis
+from use_cases.report_pdf_publication import (
+    check_report_run_lineage,
+    publication_pdf_proof,
+    readiness_with_pdf_proof,
+    verify_bound_publication_pdf,
+)
+from use_cases.report_pdf_publication import (
+    check_report_run_lineage,
+    publication_pdf_proof,
+    readiness_with_pdf_proof,
+    verify_bound_publication_pdf,
+)
 
 REPORT_TEMPLATE_TO_REPORT_SECTION = {
     "cover": "cover",
@@ -308,8 +319,10 @@ def publish_saved_report_use_case(
     *,
     published_by: str,
     published_at: str,
+    pdf_reference_store=None,
+    tenant_id: str = "",
 ) -> Dict[str, Any]:
-    """Publish only a report bound to an approved, currently eligible PF run."""
+    """Publish the exact PDF bound to an approved, currently eligible PF run."""
     report_record = report_repository.get(project_id, report_id)
     if not report_record:
         raise LookupError("Report not found")
@@ -345,7 +358,22 @@ def publish_saved_report_use_case(
             "Maker-checker violation: the PF review requester cannot finally publish the same report"
         )
 
-    gate = refresh_approval_readiness_gate(run)
+    if report_record.get("status") == "published":
+        package = (report_record.get("publication") or {}).get("decisionPackage") or {}
+        verify_bound_publication_pdf(
+            report_record, package.get("publicationPdf"),
+            required=package.get("schemaVersion") == "realytics-decision-package-manifest-v2",
+        )
+        return report_record
+
+    check_report_run_lineage(report_record, run)
+    pdf_proof = publication_pdf_proof(
+        report_repository, pdf_reference_store, tenant_id, report_record,
+    )
+    approval = run.get("approval") or {}
+    if approval.get("publicationPdf") != pdf_proof:
+        raise ReportPublicationConflict("현재 PDF 검증값으로 담당자 PF 승인을 다시 받아야 합니다.")
+    gate = readiness_with_pdf_proof(run, pdf_proof)
     if gate.get("pass") is not True:
         blocker_codes = [
             str(item.get("code"))
@@ -383,9 +411,9 @@ def publish_saved_report_use_case(
             "Project snapshot hash lineage does not match the approved report run"
         )
 
-    approval = run.get("approval") or {}
     decision_package = {
-        "schemaVersion": "realytics-decision-package-manifest-v1",
+        "schemaVersion": "realytics-decision-package-manifest-v2",
+        "publicationPdf": pdf_proof,
         "projectId": project_id,
         "projectSnapshotId": snapshot_id,
         "projectSnapshotSchemaVersion": snapshot.get("schemaVersion"),

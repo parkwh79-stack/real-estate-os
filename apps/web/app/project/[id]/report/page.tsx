@@ -38,6 +38,7 @@ import { SimilarCasesRagPanel } from "../../../../components/orchestration/simil
 import { TermAnnotationsPanel } from "../../../../components/orchestration/term-annotations-panel";
 import { ComparisonReportReview, type ComparisonReportSnapshot, type ReportCashFlowSnapshot, type ReportCalculationSnapshots, type ReportFinancingBasis, type ReportTimingBasis } from "../../../../components/feasibility/comparison-report-review";
 import type { ReportInputReconciliation } from "../../../../components/feasibility/report-input-reconciliation";
+import { PublicationPdfPanel, publicationRequestError, usePublicationPdf } from "./publication-pdf";
 
 interface ProjectResponse {
   project?: { name?: string; type?: string };
@@ -242,6 +243,7 @@ export default function ReportPreviewPage() {
   const [generating, setGenerating] = useState(false);
   const [selectingReport, setSelectingReport] = useState(false);
   const [publishing, setPublishing] = useState(false);
+  const [pdfRevision, setPdfRevision] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
@@ -271,6 +273,18 @@ export default function ReportPreviewPage() {
     boundRun?.approvalStatus ?? (boundRun?.approval ? "approved" : "not_requested"),
   );
   const selectedGate = boundRun?.artifacts?.approvalReadinessGate;
+  const publicationPdfEnabled = Boolean(
+    selectedReport?.run_id
+      && selectedReport.project_id === projectId
+      && report?.report_id === selectedReportId
+      && !report?.report?.cashFlowComparisonSnapshot
+      && !report?.report?.cashFlowCalculationSnapshot
+      && !report?.report?.calculationSnapshots,
+  );
+  const publicationPdf = usePublicationPdf(
+    projectId, publicationPdfEnabled && !selectingReport ? selectedReportId : null, pdfRevision, selectedReport?.status,
+  );
+  const selectedGatePass = publicationPdf.data?.approvalReadinessPass ?? selectedGate?.pass;
   const selectedReportEligibility = !selectedReport
     ? "unknown"
     : selectedReport.status === "published" || selectedReport.metadata?.report_eligible === true
@@ -282,9 +296,14 @@ export default function ReportPreviewPage() {
       && selectedReport.run_id
       && boundRun?.run_id === selectedReport.run_id
       && boundRunApproval === "approved"
-      && selectedGate?.pass === true,
+      && selectedGatePass === true
+      && publicationPdf.data?.status === "verified"
+      && publicationPdf.data.exportId
+      && publicationPdf.data.pdfSha256,
   );
-  const publishBlockReason = reportPublishBlockReason(selectedReport, boundRun, boundRunApproval, selectedGate);
+  const publishBlockReason = reportPublishBlockReason(
+    selectedReport, boundRun, boundRunApproval, selectedGate, selectedGatePass, publicationPdf.data?.status === "verified",
+  );
 
   const loadData = useCallback(async (preferredReportId?: string) => {
     setLoading(true);
@@ -329,6 +348,7 @@ export default function ReportPreviewPage() {
       setTemplates(loadedTemplates);
       setReports(loadedReports);
       setSelectedReportId(targetReport?.report_id ?? "");
+      setPdfRevision((current) => current + 1);
       setReport(selectedDetail ? generatedResponseFromSavedReport(selectedDetail) : null);
       setLatestRun(latestRunDetail);
       setBoundRun(selectedBoundRun);
@@ -371,7 +391,7 @@ export default function ReportPreviewPage() {
   }
 
   async function selectSavedReport(reportId: string) {
-    if (!reportId || reportId === selectedReportId) return;
+    if (!reportId || reportId === selectedReportId || loading || selectingReport || publishing) return;
     const metadata = reports.find((item) => item.report_id === reportId);
     if (!metadata) return;
     setSelectingReport(true);
@@ -383,6 +403,7 @@ export default function ReportPreviewPage() {
         metadata.run_id ? fetchOrchestrationRun(projectId, metadata.run_id) : Promise.resolve(null),
       ]);
       setSelectedReportId(reportId);
+      setPdfRevision((current) => current + 1);
       setReport(generatedResponseFromSavedReport(detail));
       setBoundRun(selectedBoundRun);
     } catch (err) {
@@ -393,7 +414,7 @@ export default function ReportPreviewPage() {
   }
 
   async function publishReport() {
-    if (!selectedReport || !canPublish) return;
+    if (!selectedReport || !canPublish || publishing || loading || selectingReport || publicationPdf.result?.action) return;
     setPublishing(true);
     setError(null);
     setMessage(null);
@@ -405,7 +426,7 @@ export default function ReportPreviewPage() {
           headers: { "Content-Type": "application/json", ...authHeaders("web") },
         },
       );
-      if (!response.ok) throw new Error(await responseError(response));
+      if (!response.ok) throw new Error(await publicationRequestError(response, "정식 보고서 발행"));
       const published = (await response.json()) as SavedReportMetadata;
       setMessage(`최종 보고서가 발행되었습니다. Report ID: ${published.report_id}`);
       await loadData(published.report_id);
@@ -437,16 +458,16 @@ export default function ReportPreviewPage() {
             <p className="text-sm font-semibold text-slate-500">프로젝트 #{projectId}</p>
             <h2 className="mt-1 text-3xl font-black tracking-tight text-slate-950 dark:text-white">PF 심사보고서</h2>
             <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-500">
-              분석용 초안 생성과 최종 발행은 서로 다른 단계입니다. 초안은 Deal State 근거를 보존하지만,
-              승인된 PF Review와 통과한 Approval Readiness Gate에 결합된 보고서만 최종 발행할 수 있습니다.
+              정식 발행에는 결합된 PF 심사의 독립 승인, 승인 준비도 통과, 내려받을 PDF의 검증이 필요합니다.
             </p>
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
+            aria-label="보고서 상태 새로고침"
             onClick={() => void loadData(selectedReportId || undefined)}
-            disabled={loading}
+            disabled={loading || publishing || selectingReport}
             className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
           >
             <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
@@ -464,6 +485,7 @@ export default function ReportPreviewPage() {
       </header>
 
       {error && <Notice tone="bad" message={error} />}
+      {error?.includes("다중요소 인증") ? <Link href="/settings" className="text-sm font-semibold text-blue-700 underline dark:text-blue-300">계정 보안 설정</Link> : null}
       {message && <Notice tone="good" message={message} />}
 
       <ComparisonReportReview projectId={projectId} reportId={report?.report_id} snapshot={report?.report?.cashFlowComparisonSnapshot}
@@ -499,7 +521,7 @@ export default function ReportPreviewPage() {
                   <select
                     value={selectedReportId}
                     onChange={(event) => void selectSavedReport(event.target.value)}
-                    disabled={selectingReport}
+                    disabled={selectingReport || publishing}
                     className="h-11 w-full rounded-lg border border-slate-200 bg-white px-3 pr-10 text-sm font-semibold text-slate-900 outline-none focus:border-slate-400 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                   >
                     {reports.map((item) => (
@@ -556,12 +578,12 @@ export default function ReportPreviewPage() {
                 <ExecutionStatusBadge status={normalizeExecutionStatus(boundRun?.status)} />
                 <ApprovalStatusBadge status={boundRunApproval} />
                 <ReportEligibilityBadge
-                  status={selectedReport.status === "published" ? "eligible" : selectedGate?.pass === true ? "analysis_only" : "blocked"}
+                  status={selectedReport.status === "published" ? "eligible" : selectedGatePass === true ? "analysis_only" : "blocked"}
                 />
               </div>
               <p className="mt-2 text-xs leading-5 text-slate-500">
-                Approval Readiness Gate: {selectedGate?.pass === true ? "통과" : "미통과"}
-                {typeof selectedGate?.summary?.blockingIssueCount === "number"
+                승인 준비도 {selectedGatePass === true ? "통과" : "미통과"}
+                {selectedGatePass !== true && typeof selectedGate?.summary?.blockingIssueCount === "number"
                   ? ` · 차단 ${selectedGate.summary.blockingIssueCount}건`
                   : ""}
               </p>
@@ -572,10 +594,15 @@ export default function ReportPreviewPage() {
             </div>
           )}
 
+          {publicationPdfEnabled ? <PublicationPdfPanel pdf={publicationPdf} disabled={loading || selectingReport || publishing} /> : null}
+          {selectedReport?.status === "draft" && publicationPdf.data?.status === "verified" && (boundRunApproval !== "approved" || selectedGatePass !== true)
+            ? <ProjectWorkspaceLink projectId={projectId} path="orchestration" className="mt-3 inline-block text-xs font-bold text-blue-700 hover:underline dark:text-blue-300">
+              PF 심사 승인 열기
+            </ProjectWorkspaceLink> : null}
           <button
             type="button"
             onClick={publishReport}
-            disabled={!canPublish || publishing || loading}
+            disabled={!canPublish || publishing || loading || selectingReport || Boolean(publicationPdf.result?.action)}
             className="mt-4 inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 text-sm font-bold text-white shadow-sm hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500 dark:disabled:bg-slate-800"
           >
             {publishing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
@@ -1017,23 +1044,26 @@ function reportPublishBlockReason(
   report: SavedReportMetadata | null,
   run: OrchestrationRun | null,
   approvalStatus: string,
-  gate?: ApprovalReadinessGate,
+  gate: ApprovalReadinessGate | undefined,
+  gatePass: boolean | undefined,
+  verifiedPdf: boolean,
 ) {
   if (!report) return "발행할 저장 보고서를 선택하세요.";
   if (report.status === "published") return "이미 최종 발행된 불변 보고서입니다.";
   if (report.status !== "draft") return `지원하지 않는 보고서 상태입니다: ${report.status ?? "unknown"}`;
   if (!report.run_id) return "수동 생성 초안은 PF Review에 결합되지 않아 최종 발행할 수 없습니다.";
-  if (!run || run.run_id !== report.run_id) return "결합된 PF Review 상세를 검증하지 못했습니다.";
-  if (approvalStatus !== "approved") return "결합된 PF Review의 독립 승인 완료가 필요합니다.";
-  if (gate?.pass !== true) {
+  if (!run || run.run_id !== report.run_id) return "결합된 PF 심사 상세를 검증하지 못했습니다.";
+  if (!verifiedPdf) return "발행할 PDF의 검증을 먼저 완료해 주세요.";
+  if (approvalStatus !== "approved") return "결합된 PF 심사의 독립 승인 완료가 필요합니다.";
+  if (gatePass !== true) {
     const blockers = gate?.blockers
-      ?.map((item) => item.code || item.message)
+      ?.map((item) => item.message || item.code)
       .filter(Boolean)
       .slice(0, 3)
       .join(", ");
     return blockers
-      ? `Approval Readiness Gate 차단 항목을 해소하세요: ${blockers}`
-      : "Approval Readiness Gate 통과가 필요합니다.";
+      ? `승인 준비도 차단 항목을 해소해 주세요. ${blockers}`
+      : "승인 준비도 통과가 필요합니다.";
   }
   return "서버 검증 후 최종 발행할 수 있습니다.";
 }

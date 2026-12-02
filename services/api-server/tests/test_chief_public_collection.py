@@ -172,12 +172,11 @@ def test_explicit_site_address_creates_only_transient_parcel_input(monkeypatch):
     def confirmed(pid, working, **kwargs):
         rows = canonical_project_parcel_rows(working)
         seen.extend(deepcopy(rows))
-        rows[0]["pnu"] = PNU
-        working["landLedger"]["parcels"][0]["pnu"] = PNU
+        working["land_acquisition"] = [{**rows[0], "pnu": PNU}]
         return {PNU}, {"key": "parcels", "label": "필지", "status": "checked", "message": "verified"}
     mock_public(monkeypatch, lambda self, parcels, **kw: response(PNU))
     monkeypatch.setattr(review, "_confirmed_parcels", confirmed)
     result = review.run_chief_preflight_review("collect-deal", data)
     assert seen[0]["addressFragment"] == data["land"]["address"]
-    assert result["resumeState"]["publicState"]["patch"]["landLedger"]["parcels"][0]["pnu"] == PNU
+    assert result["resumeState"]["publicState"]["patch"]["land_acquisition"][0]["pnu"] == PNU
     assert data == before

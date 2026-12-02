@@ -264,7 +264,7 @@ def test_orchestration_quality_check_visual_qa():
     assert "pdfStructureQA" in quality
     assert "pdfVisualQA" in quality
     
-    assert quality["pdfStructureQA"]["status"] in {"passed", "warnings", "failed"}
-    assert quality["pdfVisualQA"]["status"] == "baseline_created"
-    assert quality["pdfVisualQA"]["pages_compared"] == 0
+    assert quality["pdfStructureQA"]["status"] == "pending_saved_pdf"
+    assert quality["pdfVisualQA"]["status"] == "pending_saved_pdf"
+    assert "pages_compared" not in quality["pdfVisualQA"]
     assert quality["pass"] is False

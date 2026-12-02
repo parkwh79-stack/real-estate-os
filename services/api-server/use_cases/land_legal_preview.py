@@ -122,6 +122,32 @@ def _manual_parcel_row(pnu: str) -> dict[str, Any]:
     return {**row, "pnuResolution": {"status": "unresolved", "reason": reason}}
 
 
+def with_mined_representative_address(project_id: str, project: dict[str, Any]) -> dict[str, Any]:
+    """Preview a classified original's text address without saving or approving it."""
+    land = project.get("land")
+    land = land if isinstance(land, dict) else {}
+    if land.get("address") or canonical_project_parcel_rows(project):
+        return project
+
+    from use_cases.address_mining import mine_project_address
+
+    candidate = mine_project_address(project_id, project, representative_only=True)
+    if not candidate:
+        return project
+    address = candidate["address"]
+    provenance = candidate["provenance"]
+    return {**project, "land": {
+        **land,
+        "address": address,
+        "addressDocumentLocator": {
+            "sourceType": "document_page",
+            "sourceDocumentId": provenance["sourceDocumentId"],
+            "pageNumber": provenance["pageNumber"],
+            "reference": address,
+        },
+    }}
+
+
 def parcel_preview_batch(project_id: str, project: dict[str, Any], inputs: dict[str, Any]) -> ParcelPreviewBatch:
     rows = canonical_project_parcel_rows(project)
     land = project.get("land") or {}

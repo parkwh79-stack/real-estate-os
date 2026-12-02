@@ -269,7 +269,7 @@ def test_pf_review_orchestration_completes_and_saves_report(monkeypatch):
     AgentHandoffEnvelope.model_validate(run["handoffs"][0])
     AgentProgress.model_validate(run["agentProgress"]["marketability_analysis"])
     assert run["artifacts"]["qualityCheck"]["pass"] is False
-    assert run["artifacts"]["qualityCheck"]["pdfVisualQA"]["status"] == "baseline_created"
+    assert run["artifacts"]["qualityCheck"]["pdfVisualQA"]["status"] == "pending_saved_pdf"
     assert run["artifacts"]["qualityCheck"]["gateType"] == "report_completeness"
     assert run["artifacts"]["approvalReadinessGate"]["analysisType"] == "approval_readiness_gate"
     assert run["artifacts"]["approvalReadinessGate"]["gateType"] == "approval_readiness"
@@ -963,7 +963,7 @@ def test_pilot_input_package_template_runs_orchestration():
     assert run["status"] == "completed_with_warnings", run["errors"]
     assert len(run["steps"]) == len(PF_REVIEW_STEPS)
     assert run["artifacts"]["qualityCheck"]["pass"] is False
-    assert run["artifacts"]["qualityCheck"]["pdfVisualQA"]["status"] == "baseline_created"
+    assert run["artifacts"]["qualityCheck"]["pdfVisualQA"]["status"] == "pending_saved_pdf"
     assert run["artifacts"]["approvalReadinessGate"]["analysisType"] == "approval_readiness_gate"
     assert run["artifacts"]["creditReviewDecision"]["decision"] in {
         "approve",

@@ -44,34 +44,45 @@ The visual agent automatically scans every generated PDF document for layout ano
 *   **Approval Block Integrity:** Checks for the presence of the signature block (`결재` / `approval`) on the final page, raising a warning if it's missing or detached.
 *   **Empty Page Identification:** Counts block elements to detect stray blank pages or page-break policy failures.
 
-### 2. Pixel-Level Visual Regression
-The harness compares PDF pages with a reference independent of each execution's
-report ID. PF orchestration derives `baseline_id` from tenant, project and template;
-the current report ID identifies only the current result/difference directory.
+### 2. Saved PDF review and formal publication
 
-1. **Candidate capture:** The first run creates immutable images and a manifest
-   containing source report/PDF hash, image hashes, DPI and capture time. It returns
-   `baseline_created`, zero compared pages, and `baseline_reviewed=false`.
-2. **Explicit layout review:** A trusted local maintainer inspects every image,
-   then calls `VisualQAAgent.review_baseline(baseline_id, expected_manifest_hash=...,
-   reviewer=..., reason=...)`. This is an administrative Python operation, not an
-   API payload or automatic PF-run action. It records a separate immutable review
-   receipt bound to the manifest. An existing receipt is not overwritten; use a new
-   template revision for a replacement. This is layout review, not credit approval.
-3. **Comparison:** Later report IDs use the same reference. Matching an unreviewed
-   reference returns `baseline_unreviewed`. Only matching a reviewed, hash-valid
-   reference returns `passed`; orchestration also checks `baseline_reviewed=true`.
-   Added/removed pages and differences above 0.05% produce `regression_detected`.
-   Changed images, missing manifests or different DPI produce `baseline_invalid`.
-   Old images without a manifest cannot be silently promoted. Competing captures
-   cannot overwrite reference images; an incomplete capture requires inspection.
-4. **Difference artifacts:** `diff_page_*.png` contains the current changed page,
-   not a red-highlight overlay. Numeric/content changes and visible report metadata
-   can legitimately differ; this comparison does not mask them or auto-approve them.
+1. From an orchestration-bound report, select **발행용 PDF 준비**. The API renders
+   the existing stored report ID, version and sealed content. The candidate
+   becomes a protected export with its own ID, SHA-256 and A4 page count. A new
+   candidate without a matching reviewed reference shows **기준 검토 필요**.
+2. Download and inspect every page. The screen verifies the downloaded SHA-256
+   before enabling the review attestation. A verified human with project review
+   and report export permissions confirms the pages and records a reason. The
+   configured high-risk step-up policy applies. The server supplies reviewer
+   identity, time and scope.
+3. The reference receipt lives in create-only private object storage under
+   `report-publication/references/v1/`. It points to the saved source PDF and
+   includes the renderer revision and page hashes. Scope includes tenant,
+   project and applied template revision. Verification reads both the original
+   reviewed export and the current saved export, with the same values visible
+   after an API restart. The comparison normalizes the fixed report ID and
+   version fields only. Body text, individual digits, page dimensions and
+   raster content still affect the comparison. A changed layout needs its own
+   receipt. Storage errors or a missing or changed reference block approval.
+4. The existing PF approval route repeats business readiness checks and binds
+   the approved run to the checked PDF, its export ID and the reference receipt
+   hash. It compares the run again inside the PostgreSQL write transaction.
+   Publication repeats the evidence and PDF checks and binds the same proof to
+   the sealed decision package. The report transaction verifies its attached
+   file under lock. The official download serves those exact saved bytes and
+   supplies the SHA-256 response header. The approval and publication audit
+   entries document status separately from the PDF bytes.
+5. A published report uses its stored manifest when reopened or downloaded.
+   Earlier publication manifests retain their original contract. Existing
+   analysis drafts and non-final exports are available through their usual paths.
 
-No operational reference has been approved by this development change. Tests review
-only synthetic fixtures. Missing layout approval affects final report quality, not
-independent feasibility calculations or analysis-only comparison drafts.
+The browser print checklist and `VisualQAAgent.run_visual_regression` remain
+available for local layout development. The local fixture directory does not
+participate in the formal publication gate.
+
+The operational acceptance run requires a real reviewer and project evidence
+for all claims relied on for the final decision. A layout receipt is part of
+that process; approval decisions still use the existing maker-checker workflow.
 
 The PDF writer now uses the correctly named `HYGothic-Medium` CID font and a
 FontDescriptor. A raw UTF-16 text-operator check had not caught the previous Korean
@@ -87,16 +98,13 @@ The first line also reserves space for the Korean font ascender within the
 requested amounts for both cases from the frozen calculation used by Excel.
 This presentation leaves the sealed report body and the saved result unchanged.
 
-Before approving a production reference, connect the comparison to the saved
-report export and make the reference and its review receipt available across
-Cloud Run instances. The orchestration preview uses temporary report metadata.
-At 150 DPI a different UUID alone can exceed the current pixel threshold on
-otherwise identical content. Reference lookup by project and template is
-already stable. Comparison also needs to account for those variable header
-values while checking the body and page geometry.
+### 3. Automated validation
 
-### 3. Execution in Test Suite
-Automated regression tests are fully integrated into our testing suite under `tests/test_visual_regression.py` and are checked alongside compiler and structural assertions.
+The candidate tests cover A4 rendering, a changed report number/version, a
+single changed amount and attachment tampering. The reference store tests
+cover restarts, identical retries, concurrent writes and tenant isolation. The
+publication tests cover first capture, human review, a remaining business
+blocker, stale run write, final approval and identical downloaded bytes.
 
 ---
 

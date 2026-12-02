@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 from db.repositories.orchestration_repository import OrchestrationRepository
 from storage import upsert_risk_register_record
@@ -140,20 +140,43 @@ def approve_orchestration_run_by_id_use_case(
     approved_at: str,
     *,
     approver_id: str,
+    publication_pdf_verifier: Callable[[dict], dict] | None = None,
 ) -> Dict[str, Any]:
     """Find, approve, and persist an orchestration run through the repository."""
     run = orchestration_repository.get(project_id, run_id)
     if not run:
         raise LookupError("Orchestration run not found")
+    pdf_proof = None
+    pdf_error = None
+    if publication_pdf_verifier is not None:
+        from copy import deepcopy
+
+        from use_cases.report_pdf_publication import apply_verified_pdf_quality
+
+        # Keep a rejected attempt from mutating the stored run in the local lane.
+        current = run
+        run = deepcopy(current)
+        try:
+            pdf_proof = publication_pdf_verifier(run)
+            apply_verified_pdf_quality(run, pdf_proof)
+        except ValueError as exc:
+            pdf_error = str(exc)
+            run.setdefault("artifacts", {}).setdefault("qualityCheck", {})["pass"] = False
     refresh_approval_readiness_gate(run)
 
-    approved = approve_orchestration_run_use_case(
-        run,
-        input_data,
-        approved_at,
-        approver_id=approver_id,
-    )
-    orchestration_repository.save()
+    try:
+        approved = approve_orchestration_run_use_case(
+            run, input_data, approved_at, approver_id=approver_id,
+        )
+    except ValueError as exc:
+        if pdf_error and str(exc).startswith("Approval Readiness Gate"):
+            raise ValueError(f"{exc} {pdf_error}") from exc
+        raise
+    if pdf_proof is not None:
+        approved["approval"]["publicationPdf"] = pdf_proof
+        orchestration_repository.save_verified_approval(project_id, current, approved)
+    else:
+        orchestration_repository.save()
     return approved
 
 

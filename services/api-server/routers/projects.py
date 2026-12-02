@@ -27,9 +27,11 @@ from use_cases.land_legal_preview import (
     compact_review_hash,
     manual_pnu_preview_project,
     parcel_preview_batch,
+    with_mined_representative_address,
 )
 from datetime import datetime, timezone
 import base64
+from copy import deepcopy
 import tempfile
 import os
 import re
@@ -227,7 +229,12 @@ from use_cases.legal_review_projection import (
     persist_legal_pod_projections,
 )
 from use_cases.marketability_review import analyze_marketability_use_case
-from use_cases.orchestration_approval import approve_orchestration_run_by_id_use_case, review_orchestration_handoff_by_id_use_case, review_risk_register_row_by_id_use_case
+from use_cases.orchestration_approval import (
+    approve_orchestration_run_by_id_use_case,
+    refresh_approval_readiness_gate,
+    review_orchestration_handoff_by_id_use_case,
+    review_risk_register_row_by_id_use_case,
+)
 from use_cases.pf_review import run_and_save_pf_review_use_case, plan_orchestration_use_case, run_workflow_use_case
 from routers.project_jobs import build_project_jobs_router
 from routers.project_parser_v2 import build_project_parser_v2_router
@@ -276,6 +283,24 @@ from use_cases.report_generation import (
     export_saved_report_use_case,
     generate_and_save_pf_report_use_case,
     publish_saved_report_use_case,
+)
+from use_cases.report_pdf_candidate import verify_report_pdf_candidate
+from use_cases.report_pdf_publication import (
+    apply_verified_pdf_quality,
+    check_report_run_lineage,
+    prepare_publication_pdf,
+    publication_pdf_proof,
+    publication_pdf_state,
+    readiness_with_pdf_proof,
+    register_publication_pdf_reference,
+    run_for_report,
+    supports_publication_pdf,
+    verify_bound_publication_pdf,
+)
+from use_cases.report_pdf_reference_store import (
+    ReportPdfReferenceConflict,
+    ReportPdfReferenceStore,
+    ReportPdfReferenceUnavailable,
 )
 from use_cases.source_locator_completeness import run_source_locator_completeness_audit_use_case
 from use_cases.report_templates import (
@@ -5025,6 +5050,8 @@ def _preview_land_legal(
         if "parcelOffset" in batch_inputs or "parcelIndexes" in batch_inputs:
             raise HTTPException(status_code=400, detail="직접 입력한 PNU 목록 전체를 다시 확인하세요.")
         project = _manual_pnu_project(project_id, batch_inputs["pnus"])
+    else:
+        project = with_mined_representative_address(project_id, project)
     try:
         batch = parcel_preview_batch(project_id, project, batch_inputs)
     except StaleParcelPreview as exc:
@@ -5071,6 +5098,8 @@ def preview_project_parcel_map(project_id: str, request: Request, response: Resp
     manual = "pnus" in input_data
     if manual:
         project = _manual_pnu_project(project_id, input_data["pnus"])
+    else:
+        project = with_mined_representative_address(project_id, project)
     try:
         batch = parcel_preview_batch(project_id, project, {
             "parcelRevision": input_data.get("parcelRevision"),
@@ -5848,6 +5877,125 @@ def create_report_export(project_id: str, report_id: str, request: Request, inpu
     return report_repository(request).export_metadata(export_record)
 
 
+def _report_pdf_references() -> ReportPdfReferenceStore:
+    return ReportPdfReferenceStore(upload_archive_repository().object_storage)
+
+
+def _publication_pdf_tenant(request: Request) -> str:
+    tenant_id = tenant_id_from_request(request)
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail={"error": "tenant_required"})
+    return tenant_id
+
+
+def _get_pdf_report(repo, project_id: str, report_id: str) -> dict:
+    report = repo.get(project_id, report_id)
+    if report is None:
+        raise HTTPException(status_code=404, detail="보고서를 찾을 수 없습니다.")
+    return report
+
+
+def _pdf_status(request: Request, repo, references, tenant_id: str, report: dict) -> dict:
+    state = publication_pdf_state(repo, references, tenant_id, report)
+    if state["status"] == "verified":
+        run = run_for_report(orchestration_repository(request), report)
+        state["approvalReadinessPass"] = readiness_with_pdf_proof(run, state)["pass"] is True
+        if run.get("approvalStatus") == "approved":
+            proof = {key: value for key, value in state.items() if key not in {"status", "approvalReadinessPass"}}
+            if (run.get("approval") or {}).get("publicationPdf") != proof:
+                state["approvalReadinessPass"] = False
+                state["message"] = "현재 PDF 검증값으로 담당자가 PF 승인을 다시 완료해야 합니다."
+    return state
+
+
+@router.get("/{project_id}/reports/{report_id}/publication-pdf")
+def get_report_publication_pdf(project_id: str, report_id: str, request: Request):
+    project = authoritative_project(project_id, request)
+    authorize_request(request, "project:read")
+    enforce_project_tenant_scope(request, project)
+    tenant_id = _publication_pdf_tenant(request)
+    repo = report_repository(request)
+    try:
+        report = _get_pdf_report(repo, project_id, report_id)
+        return _pdf_status(request, repo, _report_pdf_references(), tenant_id, report)
+    except (ReportPublicationConflict, ReportPdfReferenceUnavailable, ReportPdfReferenceConflict) as exc:
+        return {"status": "unavailable", "message": str(exc)}
+
+
+@router.post("/{project_id}/reports/{report_id}/publication-pdf")
+def prepare_report_publication_pdf(project_id: str, report_id: str, request: Request):
+    project = authoritative_project(project_id, request)
+    authorization = authorize_request(request, "report:export")
+    enforce_project_tenant_scope(request, project)
+    tenant_id = _publication_pdf_tenant(request)
+    repo = report_repository(request)
+    references = _report_pdf_references()
+    try:
+        report = _get_pdf_report(repo, project_id, report_id)
+        if not supports_publication_pdf(report):
+            raise ReportPublicationConflict("정식 PF 실행에서 저장된 보고서에만 발행용 PDF를 준비할 수 있습니다.")
+        if report.get("status") != "published":
+            run = run_for_report(orchestration_repository(request), report)
+            prepare_publication_pdf(repo, report, run)
+        report = _get_pdf_report(repo, project_id, report_id)
+        state = _pdf_status(request, repo, references, tenant_id, report)
+    except ReportPdfReferenceUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    record_sensitive_project_event(
+        request, event_type="pf_report_pdf_prepared", project_id=project_id,
+        metadata={"reportId": report_id, "exportId": state.get("exportId"),
+                  "pdfSha256": state.get("pdfSha256"), "authorization": authorization.get("authorization")},
+    )
+    return state
+
+
+@router.post("/{project_id}/reports/{report_id}/publication-pdf/review")
+def review_report_publication_pdf(project_id: str, report_id: str, request: Request, input_data: Dict[str, Any]):
+    project = authoritative_project(project_id, request)
+    authorization = authorize_request(request, "project:review")
+    authorize_request(request, "report:export")
+    enforce_project_tenant_scope(request, project)
+    if not is_explicit_human_principal(authorization):
+        raise HTTPException(status_code=403, detail={"error": "human_reviewer_required"})
+    enforce_high_risk_step_up(authorization, action="pf_report_layout_review")
+    actor = verified_actor_id(authorization)
+    tenant_id = _publication_pdf_tenant(request)
+    if input_data.get("reviewedAllPages") is not True:
+        raise HTTPException(status_code=422, detail="발행용 PDF 전 페이지를 확인했다는 표시가 필요합니다.")
+    export_id = input_data.get("exportId")
+    pdf_sha256 = input_data.get("pdfSha256")
+    if not isinstance(export_id, str) or not export_id or not isinstance(pdf_sha256, str):
+        raise HTTPException(status_code=422, detail="검토한 PDF 내보내기 ID와 파일 검증값이 필요합니다.")
+    repo = report_repository(request)
+    references = _report_pdf_references()
+    try:
+        report = _get_pdf_report(repo, project_id, report_id)
+        if not supports_publication_pdf(report):
+            raise ReportPublicationConflict("정식 PF 실행의 발행용 PDF만 검토할 수 있습니다.")
+        run = run_for_report(orchestration_repository(request), report)
+        register_publication_pdf_reference(
+            references, tenant_id, report, run, export_id=export_id, pdf_sha256=pdf_sha256,
+            reviewer=actor, reviewed_at=now_iso(), reason=input_data.get("reason"),
+        )
+        state = _pdf_status(request, repo, references, tenant_id, report)
+    except ReportPdfReferenceUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    record_sensitive_project_event(
+        request, event_type="pf_report_pdf_reference_reviewed", project_id=project_id,
+        run_id=run.get("run_id"),
+        metadata={"reportId": report_id, "exportId": export_id, "pdfSha256": pdf_sha256,
+                  "referenceReceiptSha256": state.get("referenceReceiptSha256"),
+                  "authorization": authorization.get("authorization"), "identityAssurance": authorization.get("identityAssurance")},
+    )
+    return state
+
+
+
+
 @router.post("/{project_id}/reports/{report_id}/publish")
 def publish_report(project_id: str, report_id: str, request: Request):
     project = authoritative_project(project_id, request)
@@ -5857,7 +6005,9 @@ def publish_report(project_id: str, report_id: str, request: Request):
         authorization,
         action="pf_report_final_publish",
     )
-    actor_id = user_id_from_request(request)
+    if not is_explicit_human_principal(authorization):
+        raise HTTPException(status_code=403, detail={"error": "human_reviewer_required"})
+    actor_id = verified_actor_id(authorization)
     try:
         record = publish_saved_report_use_case(
             report_repository(request),
@@ -5867,7 +6017,11 @@ def publish_report(project_id: str, report_id: str, request: Request):
             report_id,
             published_by=actor_id,
             published_at=now_iso(),
+            pdf_reference_store=_report_pdf_references(),
+            tenant_id=_publication_pdf_tenant(request),
         )
+    except ReportPdfReferenceUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -5912,6 +6066,24 @@ def download_report_export(project_id: str, report_id: str, export_id: str, requ
     export_record = repo.get_export(record, export_id)
     if not export_record:
         raise HTTPException(status_code=404, detail="Report export not found")
+    pdf_sha256 = None
+    try:
+        package = ((record.get("publication") or {}).get("decisionPackage") or {})
+        proof = package.get("publicationPdf")
+        pinned = isinstance(proof, dict) and export_id == proof.get("exportId")
+        if (
+            record.get("status") == "published"
+            and package.get("schemaVersion") == "realytics-decision-package-manifest-v2"
+            and (pinned or export_record.get("format") == "pdf")
+        ):
+            official = verify_bound_publication_pdf(record, proof, required=True)
+            if export_id != official["export_id"]:
+                raise ReportPublicationConflict("발행 기록에 고정된 PDF를 선택하세요.")
+            pdf_sha256 = proof["pdfSha256"]
+        elif export_record.get("pdf_layout") is not None:
+            pdf_sha256 = verify_report_pdf_candidate(record, export_record)["pdfSha256"]
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="보고서 PDF와 발행 기록의 검증값을 확인할 수 없습니다.") from exc
     content = export_record.get("content", "")
     if export_record.get("content_encoding") == "base64":
         content = base64.b64decode(content)
@@ -5933,7 +6105,8 @@ def download_report_export(project_id: str, report_id: str, export_id: str, requ
         media_type=export_record.get("content_type", "text/plain; charset=utf-8"),
         headers={
             "Cache-Control": "private, no-store",
-            "Content-Disposition": f'attachment; filename="{export_record.get("file_name", "report-export.txt")}"'
+            "Content-Disposition": f'attachment; filename="{export_record.get("file_name", "report-export.txt")}"',
+            **({"X-Content-SHA256": pdf_sha256} if pdf_sha256 else {}),
         },
     )
 
@@ -7873,6 +8046,28 @@ def get_project_orchestration(project_id: str, run_id: str, request: Request):
     run = orchestration_repository(request).get(project_id, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Orchestration run not found")
+    report_id = ((run.get("artifacts") or {}).get("reportRecord") or {}).get("report_id")
+    tenant_id = tenant_id_from_request(request)
+    if report_id and tenant_id and run.get("workflow") == "pf-review":
+        run = deepcopy(run)
+        try:
+            repo = report_repository(request)
+            saved = repo.get(project_id, report_id)
+            if saved and saved.get("status") != "published" and supports_publication_pdf(saved):
+                check_report_run_lineage(saved, run)
+                state = publication_pdf_state(repo, _report_pdf_references(), tenant_id, saved)
+                if state.pop("status") == "verified":
+                    apply_verified_pdf_quality(run, state)
+                    run["publicationPdfApprovalCurrent"] = (run.get("approval") or {}).get("publicationPdf") == state
+                    refresh_approval_readiness_gate(run)
+                else:
+                    run["publicationPdfApprovalCurrent"] = False
+                    run["artifacts"].setdefault("qualityCheck", {})["pass"] = False
+                    refresh_approval_readiness_gate(run)
+        except (ReportPdfReferenceUnavailable, ValueError):
+            run["publicationPdfApprovalCurrent"] = False
+            run["artifacts"].setdefault("qualityCheck", {})["pass"] = False
+            refresh_approval_readiness_gate(run)
     return run
 
 
@@ -8251,6 +8446,20 @@ def approve_project_orchestration(
     approval_input["approved_by"] = actor_id
     approval_input.pop("approvedBy", None)
 
+    def verify_saved_pdf(run: dict) -> dict:
+        report_id = ((run.get("artifacts") or {}).get("reportRecord") or {}).get("report_id")
+        report_repo = report_repository(request)
+        saved = report_repo.get(project_id, report_id) if report_id else None
+        if not saved:
+            raise ReportPublicationConflict("이 실행의 저장 보고서에서 발행용 PDF를 준비하세요.")
+        check_report_run_lineage(saved, run)
+        if saved.get("status") == "published":
+            raise ReportPublicationConflict("이미 발행된 보고서는 승인 기록을 다시 작성할 수 없습니다.")
+        proof = publication_pdf_proof(report_repo, _report_pdf_references(), _publication_pdf_tenant(request), saved)
+        if not is_explicit_human_principal(authorization):
+            raise HTTPException(status_code=403, detail={"error": "human_reviewer_required"})
+        return proof
+
     try:
         result = approve_orchestration_run_by_id_use_case(
             orchestration_repository(request),
@@ -8259,6 +8468,7 @@ def approve_project_orchestration(
             approval_input,
             now_iso(),
             approver_id=actor_id,
+            publication_pdf_verifier=verify_saved_pdf,
         )
         record_sensitive_project_event(
             request,
@@ -8271,6 +8481,8 @@ def approve_project_orchestration(
             },
         )
         return result
+    except ReportPdfReferenceUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

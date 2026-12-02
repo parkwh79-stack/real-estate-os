@@ -758,8 +758,8 @@ def test_final_report_publication_rejects_the_pf_review_maker(
 
     monkeypatch.setattr(
         report_generation,
-        "refresh_approval_readiness_gate",
-        lambda _run: {"pass": True},
+        "publication_pdf_proof",
+        lambda *_args, **_kwargs: pytest.fail("The maker must be rejected before PDF review lookup"),
     )
 
     with pytest.raises(ValueError, match="Maker-checker violation"):

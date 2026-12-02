@@ -24,6 +24,7 @@ import {
 import { apiBase, authHeaders, getStoredAuthSession } from "../../../../lib/auth-client";
 import { OrchestrationToolbar } from "../../../../components/orchestration/orchestration-toolbar";
 import { ProjectWorkspaceLink } from "../../../../components/layout/project-workspace-link";
+import { publicationRequestError } from "../report/publication-pdf";
 
 interface RunSummary {
   run_id: string;
@@ -511,6 +512,7 @@ interface LandEvidenceList {
 }
 
 interface OrchestrationRun extends RunSummary {
+  publicationPdfApprovalCurrent?: boolean;
   steps: RunStep[];
   agentProgress?: Record<string, AgentProgress>;
   handoffs?: AgentHandoff[];
@@ -563,6 +565,7 @@ interface OrchestrationRun extends RunSummary {
       legalReviewStatus: string;
       missingArtifacts: string[];
       missingReportSections: string[];
+      pdfVisualQA?: { status?: string; baseline_reviewed?: boolean; pdf_sha256?: string; export_id?: string };
     };
     reportRecord?: {
       report_id: string;
@@ -1149,10 +1152,7 @@ export default function ProjectOrchestrationPage() {
           comment: approvalComment.trim(),
         }),
       });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(body.detail ?? "Unable to approve run.");
-      }
+      if (!res.ok) throw new Error(await publicationRequestError(res, "정식 PF 승인"));
       const approvedRun = (await res.json()) as OrchestrationRun;
       setSelectedRun(approvedRun);
       setRuns((prev) => prev.map((run) => (
@@ -1529,9 +1529,17 @@ export default function ProjectOrchestrationPage() {
       && !["approved", "waived", "resolved"].includes(risk.reviewStatus ?? risk.status ?? "open")
     )).length
   ), [selectedRun]);
+  const pdfVisual = selectedRun?.artifacts.qualityCheck?.pdfVisualQA;
+  const needsPdfReview = Boolean(
+    selectedRun?.artifacts.reportRecord && !(
+      pdfVisual?.status === "passed" && pdfVisual.baseline_reviewed
+        && pdfVisual.pdf_sha256 && pdfVisual.export_id
+    ),
+  );
   const canApprove = (
     (selectedRun?.status === "completed" || selectedRun?.status === "completed_with_warnings")
     && selectedRun?.artifacts.approvalReadinessGate?.pass === true
+    && !needsPdfReview
     && unresolvedHandoffCount === 0
     && unresolvedRiskCount === 0
   );
@@ -1668,7 +1676,10 @@ export default function ProjectOrchestrationPage() {
                   </section>
 
                   <ApprovalPanel
+                    projectId={projectId}
                     approval={selectedRun.approval}
+                    needsPdfReview={needsPdfReview}
+                    requiresUpdatedPdfApproval={selectedRun.publicationPdfApprovalCurrent === false}
                     approvalReadinessGate={selectedRun.artifacts.approvalReadinessGate}
                     canApprove={canApprove}
                     unresolvedHandoffCount={unresolvedHandoffCount}
@@ -3857,7 +3868,10 @@ function isUnresolvedRisk(risk: RiskRegisterRisk) {
 }
 
 function ApprovalPanel({
+  projectId,
   approval,
+  needsPdfReview,
+  requiresUpdatedPdfApproval,
   approvalReadinessGate,
   canApprove,
   unresolvedHandoffCount,
@@ -3868,7 +3882,10 @@ function ApprovalPanel({
   onApprovalCommentChange,
   onApprove,
 }: {
+  projectId: string;
   approval: RunSummary["approval"];
+  needsPdfReview: boolean;
+  requiresUpdatedPdfApproval: boolean;
   approvalReadinessGate?: ApprovalReadinessGate;
   canApprove: boolean;
   unresolvedHandoffCount: number;
@@ -3879,7 +3896,7 @@ function ApprovalPanel({
   onApprovalCommentChange: (value: string) => void;
   onApprove: () => void;
 }) {
-  if (approval) {
+  if (approval && !requiresUpdatedPdfApproval) {
     return (
       <section className="rounded-lg border border-emerald-200 bg-emerald-50 p-5 shadow-sm dark:border-emerald-900 dark:bg-emerald-950/20">
         <div className="flex items-center gap-2">
@@ -3901,6 +3918,17 @@ function ApprovalPanel({
         <UserCheck className="h-5 w-5 text-slate-700 dark:text-slate-200" />
         <h3 className="font-bold text-slate-950 dark:text-white">Run Approval</h3>
       </div>
+      {needsPdfReview ? (
+        <ProjectWorkspaceLink projectId={projectId} path="report" className="mt-3 inline-flex items-center gap-1 text-sm font-bold text-blue-700 hover:underline dark:text-blue-300">
+          보고서에서 발행용 PDF 검증
+          <ArrowRight className="h-4 w-4" />
+        </ProjectWorkspaceLink>
+      ) : null}
+      {requiresUpdatedPdfApproval ? (
+        <p className="mt-3 text-sm font-semibold text-amber-800 dark:text-amber-300">
+          현재 발행용 PDF를 기준으로 담당자의 PF 승인이 필요합니다.
+        </p>
+      ) : null}
       {!canApprove ? (
         <p className="mt-3 text-sm text-slate-500">
           {approvalReadinessGate?.pass === false
@@ -3929,7 +3957,7 @@ function ApprovalPanel({
             className="mt-5 inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {approving ? <Loader2 className="h-4 w-4 animate-spin" /> : <UserCheck className="h-4 w-4" />}
-            Approve
+            {requiresUpdatedPdfApproval ? "현재 PDF로 다시 승인" : "Approve"}
           </button>
           <p className="lg:col-span-2 text-xs font-semibold text-slate-500">
             승인자는 입력값이 아니라 현재 로그인 세션과 PostgreSQL membership으로 결정됩니다. 작성자와 동일한 사용자는 승인할 수 없습니다.

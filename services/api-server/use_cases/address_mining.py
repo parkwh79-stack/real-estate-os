@@ -25,18 +25,26 @@ _SIDO = (
 #   "대구광역시 달서구 본동 743"
 ADDRESS_RE = re.compile(
     rf"(?P<sido>{_SIDO})?\s*"
-    r"(?P<si>[가-힣]{1,8}[시군])\s*"
+    r"(?P<si>[가-힣]{1,8}[시군]|서울(?=\s*[가-힣]{1,6}구))\s*"
     r"(?P<gu>[가-힣]{1,6}구)?\s*"
-    r"(?P<dong>[가-힣]{1,10}(?:동|읍|면|리))\s*"
-    r"(?P<jibun>산?\s*\d+(?:-\d+)?)\s*(?:번지)?"
+    r"(?P<dong>[가-힣]{1,10}(?:동(?:[1-9]가)?|읍|면|리|[1-9]가))\s*"
+    r"(?P<jibun>산?\s*\d+(?:[ \t]*-[ \t]*\d+)?)\s*(?:번지)?"
 )
 
-_DOCUMENT_TYPES_TO_SCAN = {"business_plan", "basic_architectural_plan", "land_evidence", "land_ledger"}
+_REPRESENTATIVE_DOCUMENT_TYPES = {"business_plan", "basic_architectural_plan", "investment_committee_memo"}
+_DOCUMENT_TYPES_TO_SCAN = _REPRESENTATIVE_DOCUMENT_TYPES | {"land_evidence", "land_ledger"}
+_MAX_REPRESENTATIVE_DOCUMENTS = 3
 _MAX_PAGES = 8
 _MAX_CHARS = 40_000
 
 
 _SIDO_LIST = sorted(_SIDO.split("|"), key=len, reverse=True)
+_LOT_HYPHENS = str.maketrans("‐‑‒–−", "-----")
+_PROJECT_DONG_TITLE = re.compile(
+    r"^\s*(?P<dong>[가-힣]{2,8}(?:동(?:[1-9]가)?|[1-9]가))"
+    r"(?=\s*(?:$|(?:역세권|주상복합|복합개발|개발|신축|사업|PF)(?:\s|$)))",
+    re.IGNORECASE,
+)
 
 
 def normalize_address_match(match: re.Match) -> str:
@@ -54,7 +62,7 @@ def normalize_address_match(match: re.Match) -> str:
         si,
         match.group("gu"),
         match.group("dong"),
-        (match.group("jibun") or "").replace(" ", ""),
+        re.sub(r"\s+", "", match.group("jibun") or ""),
     ]
     return " ".join(p for p in parts if p)
 
@@ -63,7 +71,8 @@ def mine_addresses_from_text(text: str) -> List[Dict[str, str]]:
     """All distinct jibun addresses found in text, in order of appearance."""
     found: List[Dict[str, str]] = []
     seen: set[str] = set()
-    for match in ADDRESS_RE.finditer(text or ""):
+    original = text or ""
+    for match in ADDRESS_RE.finditer(original.translate(_LOT_HYPHENS)):
         normalized = normalize_address_match(match)
         # Require at least si+dong+jibun; skip degenerate fragments.
         if not (match.group("si") and match.group("dong") and match.group("jibun")):
@@ -71,7 +80,7 @@ def mine_addresses_from_text(text: str) -> List[Dict[str, str]]:
         if normalized in seen:
             continue
         seen.add(normalized)
-        found.append({"address": normalized, "excerpt": match.group(0).strip()[:120]})
+        found.append({"address": normalized, "excerpt": original[match.start():match.end()].strip()[:120]})
     return found
 
 
@@ -83,7 +92,7 @@ def _pdf_text(path: Path) -> str:
     except Exception:
         return ""
     try:
-        return "".join(page.get_text() for page in doc[:_MAX_PAGES])[:_MAX_CHARS]
+        return "\f".join(page.get_text() for page in doc[:_MAX_PAGES])[:_MAX_CHARS]
     finally:
         doc.close()
 
@@ -96,7 +105,7 @@ def _pdf_text_bytes(content: bytes) -> str:
     except Exception:
         return ""
     try:
-        return "".join(page.get_text() for page in doc[:_MAX_PAGES])[:_MAX_CHARS]
+        return "\f".join(page.get_text() for page in doc[:_MAX_PAGES])[:_MAX_CHARS]
     finally:
         doc.close()
 
@@ -107,17 +116,58 @@ def _default_archive_root() -> Path:
     return runtime_data_dir() / "uploads"
 
 
+def _project_dong_title(project_data: Dict[str, Any]) -> str:
+    project = project_data.get("project")
+    name = project.get("name") if isinstance(project, dict) else None
+    match = _PROJECT_DONG_TITLE.match(str(name or ""))
+    return match["dong"] if match else ""
+
+
+def _is_legacy_memo_pdf(name: str, doc: Dict[str, Any]) -> bool:
+    if doc.get("documentType") != "feasibility_workbook":
+        return False
+    from agents.document_classifier_agent import classify_document
+
+    return classify_document(name, detected_format="pdf")["documentType"] == "investment_committee_memo"
+
+
+def _representative_documents(
+    documents: List[Dict[str, Any]], title_dong: str, tenant_id: str | None,
+) -> List[Dict[str, Any]]:
+    selected = []
+    for doc in documents:
+        name = str(doc.get("originalFileName") or "")
+        if Path(name).suffix.lower() != ".pdf" or (tenant_id and doc.get("archiveTenantId") != tenant_id):
+            continue
+        if doc.get("documentType") in _REPRESENTATIVE_DOCUMENT_TYPES or _is_legacy_memo_pdf(name, doc):
+            selected.append(doc)
+    if len(selected) <= _MAX_REPRESENTATIVE_DOCUMENTS:
+        return selected
+    # When more files compete for the bounded scan, choose only documents
+    # whose own filenames mention the project's explicit neighborhood.
+    title_stem = title_dong.removesuffix("동")
+    if not title_stem:
+        return []
+    matching = [
+        doc for doc in selected
+        if title_stem in str(doc.get("originalFileName") or "")
+    ]
+    return matching if len(matching) <= _MAX_REPRESENTATIVE_DOCUMENTS else []
+
+
 def mine_project_address(
     project_id: str,
     project_data: Dict[str, Any],
     *,
     archive_root: Optional[Path] = None,
     upload_archive_repository=None,
+    representative_only: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Best jibun address mined from the project's archived documents.
 
     Returns {"address", "provenance": {"source", "documentFileName", "excerpt"}}
-    or None when nothing matches — never invents an address.
+    or None when nothing matches. A representative-only preview accepts
+    exactly one distinct address from bounded, classified original PDFs.
     """
     from db.repositories.request_project_repository import current_project_scope
     from storage import storage_backend
@@ -133,7 +183,12 @@ def mine_project_address(
 
         archive_repository = UploadArchiveRepository()
 
-    documents = list(project_data.get("source_documents") or [])
+    documents = [doc for doc in (project_data.get("source_documents") or []) if isinstance(doc, dict)]
+    title_dong = _project_dong_title(project_data) if representative_only else ""
+    if representative_only:
+        documents = _representative_documents(documents, title_dong, scope.tenant_id if normalized else None)
+        if not documents:
+            return None
     # Scan classified documents first (provenance-rich), then any leftover PDFs.
     scanned: set[str] = set()
     ordered: List[Dict[str, Any]] = [
@@ -177,20 +232,39 @@ def mine_project_address(
         if not text or source_identity in scanned:
             continue
         scanned.add(source_identity)
-        for hit in mine_addresses_from_text(text):
-            candidates.append(
-                {
+        for page_number, page_text in enumerate(text.split("\f"), start=1):
+            for hit in mine_addresses_from_text(page_text):
+                candidates.append({
                     "address": hit["address"],
                     "provenance": {
                         "source": "document_text",
+                        "sourceDocumentId": archive_id,
+                        "pageNumber": page_number,
                         "documentFileName": doc.get("originalFileName"),
                         "documentType": doc.get("documentType"),
                         "excerpt": hit["excerpt"],
                     },
-                }
-            )
-        if candidates:
-            break  # first document with addresses wins (usually the business plan)
+                })
+        if candidates and not representative_only:
+            break  # preserve the regular intake behavior
+
+    if representative_only:
+        def site_identity(address: str) -> str:
+            return re.sub(r"^서울(?:특별시|시)\s", "서울 ", address)
+
+        if title_dong:
+            candidates = [item for item in candidates if item["address"].rsplit(" ", 2)[-2] == title_dong]
+        classified_sites = {
+            site_identity(item["address"]) for item in candidates
+            if item["provenance"]["documentType"] in _REPRESENTATIVE_DOCUMENT_TYPES
+        }
+        # An older PDF mislabeled as Excel needs either a matching explicit
+        # project neighborhood or the same site in a correctly classified PDF.
+        candidates = [
+            item for item in candidates if title_dong or site_identity(item["address"]) in classified_sites
+        ]
+        unique = {site_identity(item["address"]) for item in candidates}
+        return candidates[0] if len(unique) == 1 else None
 
     if not candidates and root is not None and root.exists():
         # Fallback: any archived PDF not tracked in source_documents metadata.

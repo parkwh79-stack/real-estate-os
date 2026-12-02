@@ -153,6 +153,13 @@ class OrchestrationRepository:
             return persisted_run
         return self.orchestration_store.get(project_id, {}).get(run_id)
 
+    def save_verified_approval(self, project_id: str, expected: dict, approved: dict) -> None:
+        run_id = expected["run_id"]
+        if self.get(project_id, run_id) != expected:
+            raise ValueError("PF 실행 상태가 변경됐습니다. 현재 상태를 확인하고 다시 승인하세요.")
+        self.orchestration_store.setdefault(project_id, {})[run_id] = approved
+        self.persist()
+
     def save(self) -> None:
         self.persist()
 
@@ -372,18 +379,31 @@ class PostgresOrchestrationRepository:
             for project_id, run in records:
                 self._upsert_run(connection, project_id, run)
 
+    def save_verified_approval(self, project_id: str, expected: dict, approved: dict) -> None:
+        run_id = expected["run_id"]
+        with self._transaction(self.tenant_id) as connection:
+            current = self._get_in_transaction(connection, project_id, run_id, for_update=True)
+            if current != expected:
+                raise ValueError("PF 실행 상태가 변경됐습니다. 현재 상태를 확인하고 다시 승인하세요.")
+            self._upsert_run(connection, project_id, approved)
+        self.orchestration_store.setdefault(project_id, {})[run_id] = approved
+
     def _get_in_transaction(
         self,
         connection: Any,
         project_id: str,
         run_id: str,
+        *,
+        for_update: bool = False,
     ) -> Dict[str, Any] | None:
+        lock_clause = "FOR UPDATE" if for_update else ""
         row = connection.execute(
-            """
+            f"""
             SELECT project_id, run_id, status, started_at, completed_at,
                    payload_json
             FROM realytics.orchestrations
             WHERE tenant_id = %s AND project_id = %s AND run_id = %s
+            {lock_clause}
             """,
             (self.tenant_id, project_id, run_id),
         ).fetchone()

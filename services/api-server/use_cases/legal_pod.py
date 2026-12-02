@@ -24,7 +24,7 @@ from domains.feasibility.regulatory import build_preliminary_buildable_envelope
 from use_cases.development_process import get_development_process
 from use_cases.legal_intelligence import resolve_project_legal_context
 from use_cases.legal_law_monitor import compare_law_references
-from use_cases.land_legal_preview import PARCEL_BATCH_SIZE, ParcelPreviewBatch
+from use_cases.land_legal_preview import PARCEL_BATCH_SIZE, ParcelPreviewBatch, with_mined_representative_address
 from use_cases.parcel_pnu_resolution import (
     canonical_project_parcel_rows,
     parcel_lookup_address,
@@ -462,7 +462,11 @@ def _parcel_batch_result(
         row = {
             "parcelIndex": index,
             **({"requestedPnu": parcel["requestedPnu"]} if parcel.get("requestedPnu") else {}),
-            "parcelLabel": parcel.get("normalizedLotNumber") or parcel.get("lotNumber") or parcel.get("addressFragment") or parcel.get("requestedPnu"),
+            "parcelLabel": (
+                f"대표 주소 {parcel['lotNumber']}" if parcel.get("parcelScope") == "representative_address" and parcel.get("lotNumber")
+                else parcel.get("normalizedLotNumber") or parcel.get("lotNumber") or parcel.get("addressFragment") or parcel.get("requestedPnu")
+            ),
+            **({"parcelScope": "representative_address"} if parcel.get("parcelScope") == "representative_address" else {}),
             "address": parcel_lookup_address(parcel, address) or parcel.get("addressFragment"),
             "pnu": pnu if confirmed else None,
             "status": status,
@@ -519,6 +523,8 @@ def run_legal_pod_use_case(
     options = input_data or {}
     normalized_storage = storage_backend() == "postgres"
     land_enrichment = {"status": "not_requested", "diagnostics": []}
+    if not persist and not manual_pnu_preview and parcel_batch is None and options.get("autoEnrichLand", True):
+        project_data = with_mined_representative_address(project_id, project_data)
     # Chief's read-only collection projection already contains PNU-checked public
     # responses. Do not discard those in favour of the persisted-only query below.
     preview_pnus = {parcel_pnu(row) for row in _parcel_source_rows(project_data)}
@@ -533,6 +539,8 @@ def run_legal_pod_use_case(
         parcels = _parcel_source_rows(project_data)
         preview_resolution = None
         selected_indexes = set(parcel_batch.indexes) if parcel_batch else None
+        if not persist and selected_indexes is None and len(parcels) == 1 and parcels[0].get("parcelScope") == "representative_address":
+            selected_indexes = {1}
         if not persist and not manual_pnu_preview and vworld_configured() and any(
             not parcel_pnu(parcel)
             for index, parcel in enumerate(parcels, start=1)
@@ -647,6 +655,7 @@ def run_legal_pod_use_case(
         if not isinstance(review_data.get(field), dict):
             review_data[field] = {}
     review_parcels = _parcel_source_rows(review_data)
+    representative_only = any(row.get("parcelScope") == "representative_address" for row in review_parcels)
     for parcel in review_parcels:
         pnu = parcel_pnu(parcel)
         if pnu:
@@ -706,7 +715,7 @@ def run_legal_pod_use_case(
             "apiRowId": pnu,
         }
         parcel["landUsePlanning"] = parcel_land_use
-    if not review_data["regulation"].get("zoning"):
+    if not representative_only and not review_data["regulation"].get("zoning"):
         zones = []
         for record in [*land_use_records, *cadastral]:
             for zone in record.get("landUseZones") or ([record.get("zoning")] if record.get("zoning") else []):
@@ -730,11 +739,13 @@ def run_legal_pod_use_case(
             review_data["land"]["sourceLocator"] = {"sourceType": "excel_cell", "artifactKey": "landLedger.summary.totalAreaSqm"}
     if acquisition_status:
         review_data["land"]["acquisitionAreaRatio"] = acquisition_status.get("acquisitionAreaRatio")
-    if not review_data["land"].get("area_sqm") and cadastral and len(parcel_pnus) >= len(review_parcels):
+    if not representative_only and not review_data["land"].get("area_sqm") and cadastral and len(parcel_pnus) >= len(review_parcels):
         area_by_pnu = {item.get("pnu"): _number(item.get("areaSqm")) for item in reversed(cadastral)}
         if parcel_pnus and all((area_by_pnu.get(pnu) or 0) > 0 for pnu in parcel_pnus):
             review_data["land"]["area_sqm"] = sum(area_by_pnu[pnu] for pnu in parcel_pnus)
-    buildable_envelope = build_preliminary_buildable_envelope(
+    # A representative address can give parcel-level zoning, never the
+    # full acquisition area or the project's weighted development capacity.
+    buildable_envelope = None if representative_only else build_preliminary_buildable_envelope(
         review_data,
         declared_land_area_sqm=review_data["land"].get("area_sqm"),
     )

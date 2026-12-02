@@ -14,6 +14,11 @@ from xml.sax.saxutils import escape as xml_escape
 
 class ReportExportAgent:
     supported_formats = {"markdown", "json", "html", "pdf", "docx", "xlsx"}
+    _PDF_HEADER_V1 = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n"
+    _PDF_PUBLICATION_MARKER_V1 = b"% REALYTICS-PF-PUBLICATION-PDF-1\n"
+    _PDF_PUBLICATION_FIELD_WIDTH_V1 = 51
+    _PDF_PUBLICATION_FIELD_TAGS_V1 = (" % REALYTICS-REPORT-ID-1", " % REALYTICS-REPORT-VERSION-1")
+    _PDF_PUBLICATION_NOTICE = "결재 기록은 서버의 보고서 발행 내역에서 확인합니다."
     _PDF_PAGE_WIDTH = 595
     _PDF_PAGE_HEIGHT = 842
     _PDF_HORIZONTAL_MARGIN = 42
@@ -421,8 +426,18 @@ class ReportExportAgent:
             return cls.whole_number_text(value)
         return str(value)
 
-    def _render_pdf(self, report_record: Dict[str, Any]) -> bytes:
+    def _render_pdf(
+        self, report_record: Dict[str, Any], *, publication: bool = False,
+        page_limit: int | None = None,
+    ) -> bytes:
         lines = self._plain_report_lines(report_record)
+        if publication:
+            # Keep the two tagged fields in predictable positions even if
+            # the project's title occupies more than one line.
+            lines = [
+                *self._publication_identity_lines_v1(report_record["report_id"], report_record["version"]),
+                lines[0], *lines[3:], self._PDF_PUBLICATION_NOTICE,
+            ]
         # The CID font declares a full-em advance for every UCS-2 code unit.
         # Derive the line budget from the emitted PDF geometry.
         line_units = int(
@@ -456,6 +471,8 @@ class ReportExportAgent:
             page.append(line)
         if page or not pages:
             pages.append(page or [""])
+        if page_limit is not None and len(pages) > page_limit:
+            raise ValueError("발행 검토용 PDF의 페이지 한도를 넘었습니다.")
 
         objects: list[bytes] = [
             b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -465,8 +482,8 @@ class ReportExportAgent:
             b"<< /Type /FontDescriptor /FontName /HYGothic-Medium /Flags 6 /FontBBox [-6 -145 1003 880] /ItalicAngle 0 /Ascent 752 /Descent -142 /CapHeight 737 /StemV 58 >>",
         ]
         page_refs = []
-        for page_lines in pages:
-            content = self._pdf_page_stream(page_lines)
+        for index, page_lines in enumerate(pages):
+            content = self._pdf_page_stream(page_lines, publication_header=publication and index == 0)
             content_object_id = len(objects) + 1
             objects.append(
                 b"<< /Length " + str(len(content)).encode("ascii") + b" >>\nstream\n" + content + b"\nendstream"
@@ -480,7 +497,9 @@ class ReportExportAgent:
         objects[1] = f"<< /Type /Pages /Kids [{' '.join(page_refs)}] /Count {len(page_refs)} >>".encode("ascii")
 
         output = BytesIO()
-        output.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        output.write(self._PDF_HEADER_V1)
+        if publication:
+            output.write(self._PDF_PUBLICATION_MARKER_V1)
         offsets = [0]
         for index, obj in enumerate(objects, start=1):
             offsets.append(output.tell())
@@ -498,16 +517,45 @@ class ReportExportAgent:
         return output.getvalue()
 
     @classmethod
-    def _pdf_page_stream(cls, lines: list[str]) -> bytes:
+    def _pdf_page_stream(cls, lines: list[str], *, publication_header: bool = False) -> bytes:
         commands = ["BT", f"/F1 {cls._PDF_FONT_SIZE} Tf", "14 TL"]
         # Reserve room for the glyph ascent above the first baseline.
         y = cls._PDF_PAGE_HEIGHT - cls._PDF_HORIZONTAL_MARGIN - cls._PDF_FONT_SIZE
-        for line in lines:
-            encoded = line.encode("utf-16-be").hex().upper()
-            commands.append(f"1 0 0 1 {cls._PDF_HORIZONTAL_MARGIN} {y} Tm <{encoded}> Tj")
+        for index, line in enumerate(lines):
+            if publication_header and index < len(cls._PDF_PUBLICATION_FIELD_TAGS_V1):
+                text_operator = cls._publication_field_v1(line, cls._PDF_PUBLICATION_FIELD_TAGS_V1[index])
+            else:
+                text_operator = f"<{line.encode('utf-16-be').hex().upper()}> Tj"
+            commands.append(f"1 0 0 1 {cls._PDF_HORIZONTAL_MARGIN} {y} Tm {text_operator}")
             y -= 14
         commands.append("ET")
         return "\n".join(commands).encode("ascii")
+
+    @staticmethod
+    def _publication_identity_lines_v1(report_id: str, version: int | str) -> tuple[str, str]:
+        return f"Report ID: {report_id}", f"Version: {version}"
+
+    @classmethod
+    def _publication_field_v1(cls, line: str, tag: str) -> str:
+        encoded = line.ljust(cls._PDF_PUBLICATION_FIELD_WIDTH_V1).encode("utf-16-be").hex().upper()
+        return f"<{encoded}> Tj{tag}"
+
+    @classmethod
+    def _normalize_publication_pdf_v1(cls, pdf: bytes, report_id: str, version: int) -> bytes:
+        # Only these PDF writer comments mark metadata operators. Body text
+        # is hex-encoded, so an identical label in a section is still compared.
+        # Fixed-width operands keep stream lengths and cross-reference offsets.
+        for actual, reference, tag in zip(
+            cls._publication_identity_lines_v1(report_id, version),
+            cls._publication_identity_lines_v1("[reference]", "[reference]"),
+            cls._PDF_PUBLICATION_FIELD_TAGS_V1,
+        ):
+            source = (cls._publication_field_v1(actual, tag) + "\n").encode("ascii")
+            target = (cls._publication_field_v1(reference, tag) + "\n").encode("ascii")
+            if len(source) != len(target) or pdf.count(source) != 1:
+                raise ValueError("저장된 PDF에서 보고서 번호와 버전 위치를 확인할 수 없습니다.")
+            pdf = pdf.replace(source, target, 1)
+        return pdf
 
     def _render_docx(self, report_record: Dict[str, Any]) -> bytes:
         report = report_record.get("report") or {}
