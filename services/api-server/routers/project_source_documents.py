@@ -69,6 +69,33 @@ def _viewer_media_type(download: Dict[str, Any]) -> str:
     return "application/octet-stream"
 
 
+def require_view_range(
+    archive_repository,
+    view: Dict[str, Any],
+    start: int,
+    end: int,
+) -> bytes:
+    try:
+        return archive_repository.read_view_range(view, start, end)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Source document integrity changed during read",
+        ) from exc
+
+def require_full_view_content(archive_repository, view: Dict[str, Any]) -> bytes:
+    size = int(view.get("fileSizeBytes") or 0)
+    if size <= 0:
+        raise HTTPException(status_code=422, detail="Source document is empty")
+    content = require_view_range(archive_repository, view, 0, size - 1)
+    expected_hash = str(view.get("archiveId") or "").lower()
+    if hashlib.sha256(content).hexdigest() != expected_hash:
+        raise HTTPException(
+            status_code=409,
+            detail="Source document hash changed during read",
+        )
+    return content
+
 def build_project_source_documents_router(
     *,
     project_lookup: ProjectLookup,
@@ -129,33 +156,6 @@ def build_project_source_documents_router(
         if not view:
             raise HTTPException(status_code=404, detail="Source document not found")
         return authz, view, archive_repository
-
-    def require_view_range(
-        archive_repository,
-        view: Dict[str, Any],
-        start: int,
-        end: int,
-    ) -> bytes:
-        try:
-            return archive_repository.read_view_range(view, start, end)
-        except Exception as exc:
-            raise HTTPException(
-                status_code=409,
-                detail="Source document integrity changed during read",
-            ) from exc
-
-    def require_full_view_content(archive_repository, view: Dict[str, Any]) -> bytes:
-        size = int(view.get("fileSizeBytes") or 0)
-        if size <= 0:
-            raise HTTPException(status_code=422, detail="Source document is empty")
-        content = require_view_range(archive_repository, view, 0, size - 1)
-        expected_hash = str(view.get("archiveId") or "").lower()
-        if hashlib.sha256(content).hexdigest() != expected_hash:
-            raise HTTPException(
-                status_code=409,
-                detail="Source document hash changed during read",
-            )
-        return content
 
     def require_pdf_reading_source(project_id: str, archive_id: str, request: Request):
         authz, view, archive_repository = require_view(project_id, archive_id, request)

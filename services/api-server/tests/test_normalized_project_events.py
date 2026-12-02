@@ -1,6 +1,7 @@
 """Project writes must append scoped events without loading compatibility state."""
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 import json
 
@@ -12,6 +13,10 @@ import main
 import storage
 from routers import projects
 from db.repositories.activity_log_repository import PostgresActivityLogRepository
+from db.repositories.upload_archive_repository import UploadArchiveRepository
+from test_intake_workbook_mapping import workbook_bytes
+from test_source_document_viewer import _RangeOnlyStorage, _Scanner
+from use_cases.workbook_import_approval import feasibility_study_draft_hash
 from db.repositories.request_project_repository import project_request_scope
 from test_request_project_scope import Authority
 from use_cases.common import deep_merge
@@ -45,7 +50,7 @@ def normalized_events(monkeypatch):
         }}
 
     def authorize(request, permission):
-        assert permission in {"project:read", "project:analyze", "assumption:override", "project:review"}
+        assert permission in {"project:read", "project:analyze", "assumption:override", "project:review", "evidence:read"}
         if request.headers.get("x-test-deny"):
             raise HTTPException(status_code=403, detail="denied")
         return {**identity(request), "authorization": {"permission": permission}}
@@ -104,6 +109,101 @@ def test_workbook_candidate_and_review_input_save_reopen_with_normalized_events(
     assert json.loads(calls[-1][1][-2])["appliedFields"] == ["total_revenue"]
     assert authority.row["_meta"]["stateVersion"] == 3
     assert projects.PROJECTS_DB == {}
+
+
+@pytest.fixture
+def archive_workbook(normalized_events, monkeypatch):
+    authority, calls, client = normalized_events
+    storage = _RangeOnlyStorage()
+    archive = UploadArchiveRepository(object_storage=storage, malware_scanner=_Scanner())
+    content = workbook_bytes()
+    uploaded = archive.archive_upload(
+        "p", content, "origin.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        tenant_id="tenant-a",
+    )
+    source = {
+        **uploaded, "originalFileName": "origin.xlsx", "documentType": "feasibility_workbook",
+        "validationStatus": "parse_failed",
+    }
+    unrelated = {"archiveId": "9" * 64, "originalFileName": "permit.pdf"}
+    authority.row["source_documents"] = [source, unrelated]
+    authority.row["feasibility_input"] = {"total_cost": 13}
+    def refuse_archive_write(*_args, **_kwargs):
+        pytest.fail("Validation must not rewrite the archived original")
+    monkeypatch.setattr(archive, "archive_upload", refuse_archive_write)
+    monkeypatch.setattr(storage, "put", refuse_archive_write)
+    monkeypatch.setattr(projects, "upload_archive_repository", lambda: archive)
+    payload = {"archiveId": source["archiveId"], "expectedArchiveVersionId": "version-1"}
+    return authority, calls, client, source, unrelated, storage, payload
+
+
+def test_archived_workbook_validation_binds_candidate_without_reupload(archive_workbook, monkeypatch):
+    authority, calls, client, source, unrelated, storage, payload = archive_workbook
+    def validate(path):
+        assert storage.objects[source["archiveObjectKey"]] == Path(path).read_bytes()
+        return {"status": "needs_review", "templateSupport": {"status": "supported_review_mapping"}}
+    monkeypatch.setattr(projects, "validate_feasibility_workbook", validate)
+    monkeypatch.setattr(projects, "import_feasibility_study_from_workbook", lambda _path, *, project_id, source_document:
+                        {"project_id": project_id, "project_name": "원본 검토",
+                         "raw_import": {"sourceDocument": deepcopy(source_document)}})
+    response = client.post("/projects/p/feasibility-workbook/validate-archive", json=payload)
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "private, no-store"
+    result = response.json()
+    assert storage.range_calls == [(source["archiveObjectKey"], 0, source["fileSizeBytes"] - 1, "version-1", '"range-etag"')]
+    assert result["validation"]["sourceDocumentHash"] == payload["archiveId"]
+    assert result["upload"]["archiveVersionId"] == payload["expectedArchiveVersionId"]
+    server_binding = authority.row["source_documents"][0]
+    assert server_binding == {
+        **source, "validationStatus": "needs_review", "validation": result["validation"],
+        "feasibilityStudyV2DraftHash": feasibility_study_draft_hash(result["feasibilityStudyV2Draft"]),
+    }
+    assert authority.row["source_documents"][1] == unrelated
+    assert authority.row["feasibility_input"] == {"total_cost": 13}
+    assert "feasibilityStudyV2Draft" not in authority.row
+    assert "canonicalFeasibilityStudyV2" not in authority.row
+    assert [params[1] for _, params in calls] == ["archived_feasibility_workbook_validated"]
+    candidate = client.post("/projects/p/feasibility-workbook/import-candidate", json={
+        "feasibilityStudyV2Draft": result["feasibilityStudyV2Draft"],
+        "validation": result["validation"], "sourceDocument": result["upload"],
+    })
+    assert candidate.status_code == 200, candidate.text
+    assert candidate.json()["status"] == "candidate" and candidate.json()["authoritative"] is False
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("stale_version", 409), ("tampered_bytes", 409), ("unverified", 404), ("wrong_tenant", 404),
+    ("unauthorized", 403), ("unsupported", 422), ("concurrent_write", 409),
+])
+def test_archived_workbook_validation_does_not_write_on_failure(archive_workbook, monkeypatch, case, expected):
+    authority, calls, client, source, _, storage, payload = archive_workbook
+    headers = {}
+    if case == "stale_version":
+        payload["expectedArchiveVersionId"] = "older-generation"
+    elif case == "tampered_bytes":
+        data = storage.objects[source["archiveObjectKey"]]
+        storage.objects[source["archiveObjectKey"]] = data[:-1] + bytes([data[-1] ^ 1])
+    elif case == "unverified":
+        source["malwareScanStatus"] = "infected"
+    elif case == "wrong_tenant":
+        headers["x-test-tenant"] = "tenant-b"
+    elif case == "unauthorized":
+        headers["x-test-deny"] = "true"
+    elif case == "concurrent_write":
+        def validate_after_another_write(_path):
+            authority.row["_meta"]["stateVersion"] += 1
+            return {"status": "needs_review"}
+        monkeypatch.setattr(projects, "validate_feasibility_workbook", validate_after_another_write)
+        monkeypatch.setattr(projects, "import_feasibility_study_from_workbook", lambda *_args, **_kwargs: {"project_id": "p"})
+    response = client.post("/projects/p/feasibility-workbook/validate-archive", json=payload, headers=headers)
+    assert response.status_code == expected, response.text
+    assert authority.row["source_documents"][0] == source
+    assert authority.row["source_documents"][0]["validationStatus"] == "parse_failed"
+    assert "feasibilityStudyV2DraftHash" not in authority.row["source_documents"][0]
+    assert "feasibilityStudyV2Draft" not in authority.row
+    assert calls == []
+    if case in {"stale_version", "unverified", "wrong_tenant", "unauthorized"}:
+        assert storage.range_calls == []
 
 
 def test_parsed_fact_review_keeps_actor_history_and_normalized_event(normalized_events, monkeypatch):

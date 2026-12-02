@@ -238,7 +238,7 @@ from use_cases.orchestration_approval import (
 from use_cases.pf_review import run_and_save_pf_review_use_case, plan_orchestration_use_case, run_workflow_use_case
 from routers.project_jobs import build_project_jobs_router
 from routers.project_parser_v2 import build_project_parser_v2_router
-from routers.project_source_documents import build_project_source_documents_router
+from routers.project_source_documents import build_project_source_documents_router, require_full_view_content
 from use_cases.document_review_workspace import (
     build_document_review_workspace_read_model,
 )
@@ -312,6 +312,7 @@ from use_cases.report_templates import (
 from use_cases.source_documents import (
     archive_source_document_use_case,
     delete_project_upload_archive_use_case,
+    get_source_document_view_metadata_use_case,
     list_source_documents_use_case,
     save_source_document_metadata_use_case,
 )
@@ -1710,8 +1711,6 @@ async def parse_uploaded_land_ledger(project_id: str, file: UploadFile) -> Dict[
             os.remove(tmp_path)
 
 async def validate_uploaded_feasibility_workbook(project_id: str, file: UploadFile) -> Dict[str, Any]:
-    from parsing_platform.source_review_candidates import PROFILE_ID, PROFILE_VERSION
-
     suffix = os.path.splitext(file.filename or "")[1] or ".xlsx"
     uploaded_at = now_iso()
     content = await file.read()
@@ -1735,14 +1734,23 @@ async def validate_uploaded_feasibility_workbook(project_id: str, file: UploadFi
         **archive_meta,
     }
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(content)
-        tmp_path = tmp.name
-    try:
+    return _validate_feasibility_workbook_content(project_id, content, suffix, upload_meta)
+
+
+def _validate_feasibility_workbook_content(
+    project_id: str, content: bytes, suffix: str, upload_meta: Dict[str, Any],
+) -> Dict[str, Any]:
+    from parsing_platform.source_review_candidates import PROFILE_ID, PROFILE_VERSION
+
+    with tempfile.TemporaryDirectory() as directory:
+        tmp_path = os.path.join(directory, "source-workbook" + suffix)
+        with open(tmp_path, "wb") as temporary_workbook:
+            temporary_workbook.write(content)
         feasibility_study_v2_draft = None
         validation: Dict[str, Any] = {}
         try:
             validation = validate_feasibility_workbook(tmp_path)
+            validation["fileName"] = upload_meta.get("originalFileName")
             validation["sourceDocumentHash"] = upload_meta["originalFileHash"]
             upload_meta["validationStatus"] = validation.get("status")
             upload_meta["validation"] = validation
@@ -1760,9 +1768,10 @@ async def validate_uploaded_feasibility_workbook(project_id: str, file: UploadFi
             # to call a corrupt, quarantined or unsupported source successful.
             validation = {
                 **validation,
-                "status": "parse_failed", "fileName": file.filename,
+                "status": "parse_failed", "fileName": upload_meta.get("originalFileName"),
                 "error": str(exc), "errorCode": "workbook_read_or_import_failed",
             }
+        validation["fileName"] = upload_meta.get("originalFileName")
         validation["sourceDocumentHash"] = upload_meta["originalFileHash"]
         upload_meta["validationStatus"] = validation.get("status")
         upload_meta["validation"] = validation
@@ -1780,9 +1789,7 @@ async def validate_uploaded_feasibility_workbook(project_id: str, file: UploadFi
                 (validation.get("templateSupport") or {}).get("status") == "unsupported_layout" else {}),
             "note": "Workbook validation is read-only; a FeasibilityStudyV2 draft is returned for reviewer comparison before persisted import.",
         }
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+
 
 async def validate_uploaded_risk_report_workbook(project_id: str, file: UploadFile) -> Dict[str, Any]:
     suffix = os.path.splitext(file.filename or "")[1] or ".xlsx"
@@ -2849,6 +2856,104 @@ async def validate_project_feasibility_workbook(
     result = await validate_uploaded_feasibility_workbook(project_id, file)
     save_source_document_metadata_use_case(source_document_repository(), project_id, result["upload"])
     return result
+
+
+@router.post("/{project_id}/feasibility-workbook/validate-archive")
+def validate_archived_feasibility_workbook(project_id: str, request: Request, response: Response, input_data: Dict[str, Any]):
+    """Validate one pinned, already archived workbook and bind its review draft."""
+    from zipfile import BadZipFile
+    from parsing_platform.adapters import MAX_SOURCE_BYTES, inspect_office_container_safety
+
+    authz = authorize_request(request, "project:analyze")
+    authorize_request(request, "evidence:read")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    normalized_store = storage_backend() in {"postgres", "postgresql"}
+
+    archive_id = input_data.get("archiveId")
+    expected_version = input_data.get("expectedArchiveVersionId")
+    if not (
+        isinstance(archive_id, str) and re.fullmatch(r"[0-9a-f]{64}", archive_id)
+        and isinstance(expected_version, str) and 0 < len(expected_version) <= 256
+    ):
+        raise HTTPException(status_code=422, detail={"error": "archived_workbook_identity_required"})
+
+    sources = project_source_document_read_repository(project_id, project)
+    documents = list_source_documents_use_case(sources, project_id)
+    indexes = [index for index, document in enumerate(documents) if isinstance(document, dict)
+               and (document.get("archiveId") or document.get("originalFileHash")) == archive_id]
+    if not indexes:
+        raise HTTPException(status_code=404, detail={"error": "verified_workbook_source_not_found"})
+    if len(indexes) > 1:
+        raise HTTPException(status_code=409, detail={"error": "archived_workbook_identity_changed"})
+    archive_repository = upload_archive_repository()
+    view = get_source_document_view_metadata_use_case(sources, archive_repository, project_id, archive_id)
+    if view is None or (normalized_store and view.get("archiveTenantId") != tenant_id_from_request(request)):
+        raise HTTPException(status_code=404, detail={"error": "verified_workbook_source_not_found"})
+    if view.get("archiveId") != archive_id or view.get("archiveVersionId") != expected_version:
+        raise HTTPException(status_code=409, detail={"error": "archived_workbook_version_changed"})
+    source = view["document"]
+    if source.get("storageLifecycleStatus") != "active" or source.get("malwareScanStatus") != "clean":
+        raise HTTPException(status_code=404, detail={"error": "verified_workbook_source_not_found"})
+    if any(source.get(key) and source[key] != archive_id for key in ("archiveId", "originalFileHash", "sha256")):
+        raise HTTPException(status_code=409, detail={"error": "archived_workbook_identity_changed"})
+
+    filename = view["filename"]
+    suffix = os.path.splitext(filename)[1].lower()
+    if source.get("documentType") != "feasibility_workbook" or suffix not in {".xlsx", ".xlsm"}:
+        raise HTTPException(status_code=415, detail={"error": "archived_feasibility_workbook_required"})
+    if view["fileSizeBytes"] > MAX_SOURCE_BYTES:
+        raise HTTPException(status_code=413, detail={"error": "archived_workbook_size_limit"})
+    content = require_full_view_content(archive_repository, view)
+    _require_workbook_format("feasibility_workbook", filename, content[:1024])
+    try:
+        safe_container, _, _ = inspect_office_container_safety(content)
+    except (BadZipFile, OSError, ValueError):
+        safe_container = False
+    if not safe_container:
+        raise HTTPException(status_code=422, detail={"error": "unsafe_archived_workbook"})
+
+    draft_source = {
+        "archiveId": archive_id,
+        "originalFileHash": archive_id,
+        "originalFileName": filename,
+        "archiveVersionId": expected_version,
+    }
+    result = _validate_feasibility_workbook_content(project_id, content, suffix, draft_source)
+    validation = result["validation"]
+    if result["feasibilityStudyV2Draft"] is None or validation.get("status") not in {"passed", "needs_review"}:
+        raise HTTPException(status_code=422, detail={
+            "error": "archived_workbook_not_review_ready", "validationStatus": validation.get("status"),
+        })
+    # The validator only owns these metadata fields. Archive bytes, storage
+    # binding and other documents are retained as originally registered.
+    validated_source = {
+        **source, "validationStatus": validation["status"], "validation": validation,
+        "feasibilityStudyV2DraftHash": draft_source["feasibilityStudyV2DraftHash"],
+    }
+    documents[indexes[0]] = validated_source
+    patch = {"source_documents": documents}
+    try:
+        repository = project_repository(request)
+        if normalized_store:
+            updated = repository.update(
+                project_id, patch, expected_state_version=(project.get("_meta") or {}).get("stateVersion"),
+            )
+        else:
+            updated = repository.update(project_id, patch)
+    except ProjectVersionConflict as exc:
+        raise HTTPException(status_code=409, detail={"error": "archived_workbook_project_changed"}) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    record_sensitive_project_event(
+        request, event_type="archived_feasibility_workbook_validated", project_id=project_id,
+        metadata={
+            "archiveId": archive_id, "archiveVersionId": expected_version, "validationStatus": validation["status"],
+            "authorization": authz.get("authorization"),
+        },
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return {**result, "note": "보관 원본의 검증 결과를 기록했습니다. 검토 후보 저장과 승인은 별도입니다."}
 
 
 @router.post("/{project_id}/feasibility-workbook/extract")
