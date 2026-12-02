@@ -21,6 +21,9 @@ VWORLD_REGION_LAND_PRICE_CHANGE_URL = "https://api.vworld.kr/ned/data/getByRegio
 VWORLD_LAND_CHARACTERISTICS_URL = "https://api.vworld.kr/ned/data/getLandCharacteristics"
 
 
+_EUM_LAND_USE_TIMEOUT = 5.0
+
+
 class LandDataConnectorRouter:
     """Fetch parcel enrichment records from configured external connectors.
 
@@ -148,8 +151,13 @@ class LandDataConnectorRouter:
                 resolved_address = resolution.get("resolvedAddress") if isinstance(resolution, dict) else None
                 address = resolved_address or parcel.get("addressFragment")
                 if isinstance(address, str):
+                    # The EUM detail page has a separate bounded budget from
+                    # the 2-second VWorld API calls, even on the same preview.
+                    eum_timeout = _EUM_LAND_USE_TIMEOUT if deadline is None else max(
+                        0.01, min(_EUM_LAND_USE_TIMEOUT, deadline - monotonic()),
+                    )
                     preview = fetch("land_use_planning", lambda: {
-                        "record": fetch_land_use_preview(str(pnu), address, timeout=min(3.0, timeout())),
+                        "record": fetch_land_use_preview(str(pnu), address, timeout=eum_timeout),
                     })
                     if preview.get("record"):
                         land_use_record = {

@@ -27,6 +27,7 @@ SOFTWARE.
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from http.client import HTTPException
+import logging
 import re
 from time import monotonic
 from urllib.error import URLError
@@ -53,6 +54,7 @@ _ZONING = re.compile(
     r"농림|자연환경보전)지역"
 )
 _MEMBERSHIP = {"접합": "adjacent", "저촉": "overlapping"}
+_LOGGER = logging.getLogger(__name__)
 
 
 class _InvalidDetail(ValueError):
@@ -200,16 +202,26 @@ def fetch_land_use_preview(pnu: str, address: str, *, timeout: float) -> dict | 
     try:
         with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
             if response.status != 200 or response.headers.get_content_type() != "text/html":
+                _LOGGER.warning("EUM land-use preview unavailable code=CONTENT_TYPE")
                 return None
             while len(raw) <= _MAX_BYTES:
                 if monotonic() >= deadline:
+                    _LOGGER.warning("EUM land-use preview unavailable code=TIME_BUDGET")
                     return None
                 chunk = response.read1(min(65536, _MAX_BYTES + 1 - len(raw)))
                 if not chunk:
                     break
                 raw.extend(chunk)
             zones = _designations(bytes(raw), response.headers.get_content_charset(), pnu, identity)
-    except (URLError, OSError, ValueError, HTTPException):
+    except (URLError, OSError, HTTPException) as error:
+        # Never include request parameters, URLs or provider bodies in logs.
+        timeout_error = isinstance(error, TimeoutError) or (
+            isinstance(error, URLError) and isinstance(error.reason, TimeoutError)
+        )
+        _LOGGER.warning("EUM land-use preview unavailable code=%s", "TIMEOUT" if timeout_error else "TRANSPORT")
+        return None
+    except ValueError:
+        _LOGGER.warning("EUM land-use preview unavailable code=UNVERIFIED_DETAIL")
         return None
     if not zones:
         return None

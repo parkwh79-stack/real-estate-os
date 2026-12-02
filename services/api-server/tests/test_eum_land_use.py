@@ -100,11 +100,11 @@ def test_connector_eum_lookup_requires_opt_in_and_does_not_replace_configured_re
 
     monkeypatch.setattr(land_data_connectors, "fetch_land_use_preview", preview)
     parcel = {"pnu": PNU, "pnuResolution": {"resolvedAddress": ADDRESS}}
-    args = {"evidence_types": {"land_use_planning"}, "include_region_trends": False, "timeout_seconds": 8}
+    args = {"evidence_types": {"land_use_planning"}, "include_region_trends": False, "timeout_seconds": 2}
     assert router.fetch_records_for_parcels([parcel], **args)["landUsePlanningRecords"] == []
     assert not requested
     assert router.fetch_records_for_parcels([parcel], allow_eum_land_use=True, **args)["landUsePlanningRecords"] == [partial]
-    assert requested == [(PNU, ADDRESS, 3.0)]
+    assert requested == [(PNU, ADDRESS, 5.0)]
 
     authorized = {"pnu": PNU, "legalFar": 200}
     monkeypatch.setattr(router, "_fetch_land_use_planning_record", lambda *_a, **_k: {
