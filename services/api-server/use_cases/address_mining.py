@@ -9,6 +9,7 @@ and with provenance (which file, which excerpt) so the auto-supplement log can
 show exactly where the address came from. Nothing is guessed: no match → None.
 """
 
+import logging
 import re
 from pathlib import Path
 from time import monotonic
@@ -36,9 +37,11 @@ _REPRESENTATIVE_DOCUMENT_TYPES = {"business_plan", "basic_architectural_plan", "
 _DOCUMENT_TYPES_TO_SCAN = _REPRESENTATIVE_DOCUMENT_TYPES | {"land_evidence", "land_ledger"}
 _MAX_REPRESENTATIVE_DOCUMENTS = 3
 _MAX_REPRESENTATIVE_OCR_PAGES = 4
-_REPRESENTATIVE_OCR_TIMEOUT_SECONDS = 12.0
+_REPRESENTATIVE_OCR_TIMEOUT_SECONDS = 24.0
 _MAX_PAGES = 8
 _MAX_CHARS = 40_000
+
+_logger = logging.getLogger(__name__)
 
 
 _SIDO_LIST = sorted(_SIDO.split("|"), key=len, reverse=True)
@@ -217,6 +220,10 @@ def _mine_representative_ocr(
         if readings is None:
             # Do not choose a plausible hit when another selected read was
             # unavailable or timed out before it could expose a conflict.
+            _logger.warning(
+                "Representative address OCR incomplete sources=%d completed_pages=%d elapsed_ms=%.0f",
+                len(sources), _MAX_REPRESENTATIVE_OCR_PAGES - remaining_pages, (monotonic() - started) * 1000,
+            )
             return []
         remaining_pages -= len(readings)
         for number, text in readings:

@@ -168,7 +168,7 @@ def test_selected_cf_draft_cannot_be_published_through_either_repository(selecte
     for repo in (repository, postgres):
         with pytest.raises(ReportPublicationConflict):
             repo.publish(saved, published_by="checker", published_at="2026-10-15", decision_package={})
-    assert client.post(f"/projects/{pid}/reports/{rid}/publish").status_code in (400, 409)
+    assert client.post(f"/projects/{pid}/reports/{rid}/publish").status_code == 403
 
 
 def test_postgres_round_trip_keeps_selected_basis_and_tenant_boundary():

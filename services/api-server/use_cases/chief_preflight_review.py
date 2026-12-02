@@ -314,8 +314,9 @@ def _input_hash(pod_key: str, source: dict[str, Any], dependencies: list[str], s
 
 def _collect_public(
     project_id: str, source: dict[str, Any], previous: dict[str, Any] | None, *,
-    candidate_source: dict[str, Any], retry_failed: bool, deadline: float,
+    retry_failed: bool, deadline: float, candidate_source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    candidate_source = source if candidate_source is None else candidate_source
     identity = stable_digest({
         "parcels": canonical_project_parcel_rows(candidate_source), "land": candidate_source.get("land"),
         "type": (source.get("project") or {}).get("type"),
@@ -475,7 +476,7 @@ def run_chief_preflight_review(
     project_id: str, project_data: dict[str, Any], *, workflow_track: str | None = None,
     previous_state: dict[str, Any] | None = None, retry_failed: bool = False,
     allow_public_lookups: bool = True, max_rounds: int = 3, max_executions: int = 18,
-    time_budget_seconds: float = 20,
+    time_budget_seconds: float = 36,
 ) -> dict[str, Any]:
     """Review partial inputs with real Agents and reuse server-attested prior state."""
     started = monotonic()

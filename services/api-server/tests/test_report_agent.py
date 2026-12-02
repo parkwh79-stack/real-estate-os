@@ -232,11 +232,25 @@ def test_manual_report_remains_draft_and_cannot_be_finally_published():
     publication = client.post(
         f"/projects/{project_id}/reports/{report['report_id']}/publish"
     )
-    assert publication.status_code == 409
-    assert "orchestration-bound" in publication.json()["detail"]
+    assert publication.status_code == 403
+
+    from routers import projects
+
+    with pytest.raises(ValueError, match="orchestration-bound"):
+        publish_saved_report_use_case(
+            projects.report_repository(), object(), object(), str(project_id), report["report_id"],
+            published_by="checker", published_at="2026-12-02T00:00:00Z",
+        )
 
 
-def test_orchestration_bound_report_publication_is_hashed_and_idempotent(monkeypatch):
+def test_orchestration_bound_report_publication_is_hashed_and_idempotent(monkeypatch, tmp_path):
+    from db.object_storage import LocalObjectStorage
+    from use_cases.report_pdf_publication import (
+        prepare_publication_pdf, publication_pdf_proof, publication_pdf_state,
+        register_publication_pdf_reference,
+    )
+    from use_cases.report_pdf_reference_store import ReportPdfReferenceStore
+
     store = {}
     repository = ReportRepository(store, lambda: None)
     structured = ReportAgent().generate_structured_report(load_example())
@@ -251,15 +265,27 @@ def test_orchestration_bound_report_publication_is_hashed_and_idempotent(monkeyp
         "run_id": "run-1",
         "project_id": "project-1",
         "workflow": "pf-review",
+        "status": "completed",
         "approvalStatus": "approved",
         "approval": {
             "approved_by": "checker-1",
             "approved_at": "2026-07-24T00:00:00Z",
         },
         "artifacts": {
+            "phase11Report": {"report": structured, "report_markdown": markdown},
+            "reportRecord": repository.metadata(record),
             "projectSnapshot": {"snapshotId": "snapshot-run-1"},
         },
     }
+    references = ReportPdfReferenceStore(LocalObjectStorage(tmp_path / "references"))
+    prepare_publication_pdf(repository, record, run)
+    candidate = publication_pdf_state(repository, references, "tenant-1", record)
+    register_publication_pdf_reference(
+        references, "tenant-1", record, run,
+        export_id=candidate["exportId"], pdf_sha256=candidate["pdfSha256"],
+        reviewer="reviewer-1", reviewed_at="2026-07-24T00:00:00Z", reason="Synthetic layout review",
+    )
+    run["approval"]["publicationPdf"] = publication_pdf_proof(repository, references, "tenant-1", record)
     snapshot = {
         "schemaVersion": "realytics-project-snapshot-v1",
         "snapshotId": "snapshot-run-1",
@@ -284,8 +310,8 @@ def test_orchestration_bound_report_publication_is_hashed_and_idempotent(monkeyp
 
     monkeypatch.setattr(
         report_generation,
-        "refresh_approval_readiness_gate",
-        lambda _run: {
+        "readiness_with_pdf_proof",
+        lambda _run, _proof: {
             "schemaVersion": "realytics-approval-readiness-gate-v1",
             "gateType": "approval_readiness",
             "status": "ready_for_approval",
@@ -302,6 +328,8 @@ def test_orchestration_bound_report_publication_is_hashed_and_idempotent(monkeyp
         record["report_id"],
         published_by="publisher-1",
         published_at="2026-07-24T01:00:00Z",
+        pdf_reference_store=references,
+        tenant_id="tenant-1",
     )
     assert published["status"] == "published"
     assert published["metadata"]["report_eligible"] is True

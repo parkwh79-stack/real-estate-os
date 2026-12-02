@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -34,6 +35,8 @@ MAX_WORKER_RESPONSE_BYTES = 900_000
 MAX_WORKER_REQUEST_HEADER_BYTES = 16_384
 MAX_PAGE_TIMEOUT_SECONDS = 20.0
 _OCR_SLOTS = threading.BoundedSemaphore(1)
+
+_logger = logging.getLogger(__name__)
 
 
 class LocalPdfReadingError(ValueError):
@@ -290,14 +293,16 @@ def read_verified_scan_page_text(
     ):
         return None
     results = []
+    attempts = 0
     directory = None
+    started = monotonic()
     try:
         with fitz.open(stream=content, filetype="pdf") as pdf:
             if pdf.needs_pass:
-                return None
+                raise _OcrFailure("OCR_REQUEST_INVALID")
             for index in range(min(pdf.page_count, 8)):
                 if monotonic() >= deadline:
-                    return None
+                    raise _OcrFailure("OCR_TIMEOUT")
                 page = pdf[index]
                 if (_pixel_count(page, _SITE_ADDRESS_OCR_DPI) > MAX_OCR_PIXELS or not page.get_images()
                         or page.get_text("text").strip()):
@@ -306,18 +311,26 @@ def read_verified_scan_page_text(
                     directory = verified_tessdata_dir()
                 remaining = deadline - monotonic()
                 if remaining <= 0:
-                    return None
+                    raise _OcrFailure("OCR_TIMEOUT")
                 number = index + 1
+                attempts += 1
                 result = _run_ocr_page(
                     content, number, directory, min(remaining, MAX_PAGE_TIMEOUT_SECONDS), dpi=_SITE_ADDRESS_OCR_DPI,
                 )
                 reading = _validate_ocr_result(result, content=content, page_number=number, page=page)
                 if monotonic() >= deadline:
-                    return None
+                    raise _OcrFailure("OCR_TIMEOUT")
                 results.append((number, reading["text"]))
                 if len(results) >= max_pages:
                     break
-    except (OcrLanguageDataUnavailable, _OcrFailure, OSError, ValueError, RuntimeError):
+    except (OcrLanguageDataUnavailable, _OcrFailure, OSError, ValueError, RuntimeError) as exc:
+        code = exc.code if isinstance(exc, _OcrFailure) else "OCR_EXECUTION_FAILED"
+        if isinstance(exc, OcrLanguageDataUnavailable):
+            code = "OCR_LANGUAGE_DATA_UNAVAILABLE"
+        _logger.warning(
+            "Site address OCR failed code=%s attempted_pages=%d completed_pages=%d elapsed_ms=%.0f",
+            code, attempts, len(results), (monotonic() - started) * 1000,
+        )
         return None
     return results
 

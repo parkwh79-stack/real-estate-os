@@ -293,7 +293,7 @@ def test_verified_scan_only_first_two_pages_feed_detached_preview(monkeypatch):
 
     def isolated(verified, number, directory, timeout, *, dpi):
         assert verified == content
-        assert 0 < timeout <= 12.0 and dpi == 240
+        assert 0 < timeout <= local_pdf_reading.MAX_PAGE_TIMEOUT_SECONDS and dpi == 240
         calls.append(number)
         text = f"사업 위치: {CANONICAL_ADDRESS}" if number == 2 else "부속 자료"
         return {
@@ -326,7 +326,7 @@ def test_verified_scan_only_first_two_pages_feed_detached_preview(monkeypatch):
     }]
 
 
-def test_ocr_uses_one_deadline_and_four_slots_without_retaining_text(monkeypatch):
+def test_ocr_uses_one_deadline_and_four_slots_without_retaining_text(monkeypatch, caplog):
     from parsing_platform import local_pdf_reading
     from use_cases import address_mining
 
@@ -349,10 +349,13 @@ def test_ocr_uses_one_deadline_and_four_slots_without_retaining_text(monkeypatch
     assert candidates[0]["provenance"]["source"] == "document_ocr"
 
     def timeout_on_second(content, *, source_sha256, deadline, max_pages):
+        assert deadline == 124.0
         return [(2, CANONICAL_ADDRESS)] if source_sha256 == "a" * 64 else None
 
     monkeypatch.setattr(local_pdf_reading, "read_verified_scan_page_text", timeout_on_second)
     assert address_mining._mine_representative_ocr(sources) == []
+    assert "OCR incomplete sources=3 completed_pages=1 elapsed_ms=0" in caplog.text
+    assert CANONICAL_ADDRESS not in caplog.text
 
 
 def test_scan_reader_rejects_changed_hash_and_expired_budget_before_worker(monkeypatch):
@@ -370,6 +373,27 @@ def test_scan_reader_rejects_changed_hash_and_expired_budget_before_worker(monke
         content, source_sha256=sha256(content).hexdigest(), deadline=99.0, max_pages=1,
     ) is None
 
+
+
+def test_scan_reader_logs_timeout_with_page_counts_and_without_source_text(monkeypatch, caplog):
+    from hashlib import sha256
+
+    from parsing_platform import local_pdf_reading
+
+    content = scan_pdf()
+    monkeypatch.setattr(local_pdf_reading, "monotonic", lambda: 99.0)
+    monkeypatch.setattr(local_pdf_reading, "verified_tessdata_dir", lambda: Path("."))
+
+    def timeout(*args, **kwargs):
+        raise local_pdf_reading._OcrFailure("OCR_TIMEOUT")
+
+    monkeypatch.setattr(local_pdf_reading, "_run_ocr_page", timeout)
+    source_hash = sha256(content).hexdigest()
+    assert local_pdf_reading.read_verified_scan_page_text(
+        content, source_sha256=source_hash, deadline=100.0, max_pages=2,
+    ) is None
+    assert "code=OCR_TIMEOUT attempted_pages=1 completed_pages=0 elapsed_ms=0" in caplog.text
+    assert source_hash not in caplog.text
 
 
 def test_fully_scanned_sources_take_ocr_slots_before_image_appendices(monkeypatch):

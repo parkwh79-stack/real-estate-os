@@ -358,6 +358,31 @@ def publish_saved_report_use_case(
             "Maker-checker violation: the PF review requester cannot finally publish the same report"
         )
 
+    snapshot_meta = (run.get("artifacts") or {}).get("projectSnapshot") or {}
+    snapshot_id = str(snapshot_meta.get("snapshotId") or f"snapshot-{run_id}")
+    snapshot = project_snapshot_repository.get(project_id, snapshot_id)
+    if not snapshot:
+        raise ValueError("The immutable project review snapshot is unavailable")
+    if str(snapshot.get("runId") or "") != run_id:
+        raise ValueError("Project snapshot lineage does not match the report run")
+    if str(snapshot.get("projectId") or "") != project_id:
+        raise ValueError("Project snapshot lineage does not match the report project")
+
+    snapshot_hash = str(snapshot.get("snapshotHash") or "")
+    run_snapshot_hash = str(snapshot_meta.get("snapshotHash") or "")
+    if not snapshot_hash or not run_snapshot_hash:
+        raise ValueError(
+            "The project review snapshot is not hash-sealed; final publication is blocked"
+        )
+    if not verify_project_snapshot_hash(snapshot):
+        raise ValueError(
+            "The project review snapshot hash seal is invalid; final publication is blocked"
+        )
+    if snapshot_hash != run_snapshot_hash:
+        raise ValueError(
+            "Project snapshot hash lineage does not match the approved report run"
+        )
+
     if report_record.get("status") == "published":
         package = (report_record.get("publication") or {}).get("decisionPackage") or {}
         verify_bound_publication_pdf(
@@ -384,31 +409,6 @@ def publish_saved_report_use_case(
         raise ValueError(
             "Approval Readiness Gate must still pass at report publication time."
             + suffix
-        )
-
-    snapshot_meta = (run.get("artifacts") or {}).get("projectSnapshot") or {}
-    snapshot_id = str(snapshot_meta.get("snapshotId") or f"snapshot-{run_id}")
-    snapshot = project_snapshot_repository.get(project_id, snapshot_id)
-    if not snapshot:
-        raise ValueError("The immutable project review snapshot is unavailable")
-    if str(snapshot.get("runId") or "") != run_id:
-        raise ValueError("Project snapshot lineage does not match the report run")
-    if str(snapshot.get("projectId") or "") != project_id:
-        raise ValueError("Project snapshot lineage does not match the report project")
-
-    snapshot_hash = str(snapshot.get("snapshotHash") or "")
-    run_snapshot_hash = str(snapshot_meta.get("snapshotHash") or "")
-    if not snapshot_hash or not run_snapshot_hash:
-        raise ValueError(
-            "The project review snapshot is not hash-sealed; final publication is blocked"
-        )
-    if not verify_project_snapshot_hash(snapshot):
-        raise ValueError(
-            "The project review snapshot hash seal is invalid; final publication is blocked"
-        )
-    if snapshot_hash != run_snapshot_hash:
-        raise ValueError(
-            "Project snapshot hash lineage does not match the approved report run"
         )
 
     decision_package = {
