@@ -56,6 +56,14 @@ def test_all_document_parcels_reach_real_legal_and_downstream_agents_without_wri
         calls.append(pnu)
         return response(pnu)
     mock_public(monkeypatch, fetch)
+    preparations = []
+    real_prepare = review.with_mined_representative_address
+
+    def prepare(pid, data, *, ocr_deadline):
+        preparations.append(ocr_deadline)
+        return real_prepare(pid, data, ocr_deadline=ocr_deadline)
+
+    monkeypatch.setattr(review, "with_mined_representative_address", prepare)
     from use_cases import legal_pod
     def forbidden(*args, **kwargs):
         raise AssertionError("Preview cannot persist public responses or approvals")
@@ -63,6 +71,7 @@ def test_all_document_parcels_reach_real_legal_and_downstream_agents_without_wri
     monkeypatch.setattr(legal_pod, "upsert_legal_review_record", forbidden)
     first = review.run_chief_preflight_review("collect-deal", data)
     assert len(calls) == len(set(calls)) == 3
+    assert len(preparations) == 1  # Three parcels require more than one public collection round.
     assert data == before
     pods = first["resumeState"]["pods"]
     legal = pods["land_legal"]["result"]["legalPermitReview"]

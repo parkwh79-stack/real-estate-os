@@ -11,6 +11,7 @@ show exactly where the address came from. Nothing is guessed: no match → None.
 
 import re
 from pathlib import Path
+from time import monotonic
 from typing import Any, Dict, List, Optional
 
 _SIDO = (
@@ -34,6 +35,8 @@ ADDRESS_RE = re.compile(
 _REPRESENTATIVE_DOCUMENT_TYPES = {"business_plan", "basic_architectural_plan", "investment_committee_memo"}
 _DOCUMENT_TYPES_TO_SCAN = _REPRESENTATIVE_DOCUMENT_TYPES | {"land_evidence", "land_ledger"}
 _MAX_REPRESENTATIVE_DOCUMENTS = 3
+_MAX_REPRESENTATIVE_OCR_PAGES = 4
+_REPRESENTATIVE_OCR_TIMEOUT_SECONDS = 12.0
 _MAX_PAGES = 8
 _MAX_CHARS = 40_000
 
@@ -155,6 +158,72 @@ def _representative_documents(
     return matching if len(matching) <= _MAX_REPRESENTATIVE_DOCUMENTS else []
 
 
+def _address_candidates(
+    text: str, document: Dict[str, Any], archive_id: str, page_number: int, source: str,
+) -> List[Dict[str, Any]]:
+    return [
+        {
+            "address": hit["address"],
+            "provenance": {
+                "source": source,
+                "sourceDocumentId": archive_id,
+                "pageNumber": page_number,
+                "documentFileName": document.get("originalFileName"),
+                "documentType": document.get("documentType"),
+                "excerpt": hit["excerpt"],
+            },
+        }
+        for hit in mine_addresses_from_text(text)
+    ]
+
+
+def _site_identity(address: str) -> str:
+    return re.sub(r"^서울(?:특별시|시)\s", "서울 ", address)
+
+
+def _eligible_representative_addresses(
+    candidates: List[Dict[str, Any]], title_dong: str,
+) -> List[Dict[str, Any]]:
+    if title_dong:
+        return [item for item in candidates if item["address"].rsplit(" ", 2)[-2] == title_dong]
+    classified_sites = {
+        _site_identity(item["address"]) for item in candidates
+        if item["provenance"]["documentType"] in _REPRESENTATIVE_DOCUMENT_TYPES
+    }
+    # A PDF mislabeled as Excel needs the same site in a classified document
+    # unless the explicit project title already corroborates the neighborhood.
+    return [item for item in candidates if _site_identity(item["address"]) in classified_sites]
+
+
+def _mine_representative_ocr(
+    sources: list[tuple[Dict[str, Any], str, bytes]], *, request_deadline: float | None = None,
+) -> List[Dict[str, Any]]:
+    from parsing_platform.local_pdf_reading import read_verified_scan_page_text
+
+    started = monotonic()
+    deadline = started + _REPRESENTATIVE_OCR_TIMEOUT_SECONDS
+    if request_deadline is not None:
+        deadline = min(deadline, request_deadline)
+    if deadline <= started:
+        return []
+    remaining_pages = _MAX_REPRESENTATIVE_OCR_PAGES
+    candidates = []
+    for document, archive_id, content in sources:
+        if remaining_pages == 0:
+            break
+        readings = read_verified_scan_page_text(
+            content, source_sha256=archive_id, deadline=deadline, max_pages=min(remaining_pages, 2),
+        )
+        if readings is None:
+            # Do not choose a plausible hit when another selected read was
+            # unavailable or timed out before it could expose a conflict.
+            return []
+        remaining_pages -= len(readings)
+        for number, text in readings:
+            candidates.extend(_address_candidates(text, document, archive_id, number, "document_ocr"))
+    return candidates
+
+
 def mine_project_address(
     project_id: str,
     project_data: Dict[str, Any],
@@ -162,6 +231,8 @@ def mine_project_address(
     archive_root: Optional[Path] = None,
     upload_archive_repository=None,
     representative_only: bool = False,
+    allow_ocr: bool = False,
+    ocr_deadline: float | None = None,
 ) -> Optional[Dict[str, Any]]:
     """Best jibun address mined from the project's archived documents.
 
@@ -198,6 +269,8 @@ def mine_project_address(
     ] + [doc for doc in documents if str(doc.get("documentType") or "") not in _DOCUMENT_TYPES_TO_SCAN]
 
     candidates: List[Dict[str, Any]] = []
+    verified_ocr_sources: dict[str, tuple[Dict[str, Any], str, bytes]] = {}
+    native_text_sources: set[str] = set()
     for doc in ordered:
         if normalized and doc.get("archiveTenantId") != scope.tenant_id:
             continue
@@ -223,7 +296,16 @@ def mine_project_address(
                     text = _pdf_text(Path(resolved_path))
                 elif resolved.get("content") is not None:
                     source_identity = str(resolved.get("archiveObjectKey") or archive_id)
-                    text = _pdf_text_bytes(resolved["content"])
+                    content = resolved["content"]
+                    text = _pdf_text_bytes(content)
+                    if (
+                        representative_only and allow_ocr and isinstance(content, bytes)
+                        and re.fullmatch("[0-9a-f]{64}", archive_id)
+                        and resolved.get("archiveIntegrityStatus") == "verified"
+                    ):
+                        verified_ocr_sources.setdefault(source_identity, (doc, archive_id, content))
+                        if text.strip():
+                            native_text_sources.add(source_identity)
         if not text and root is not None:
             path = root / f"{archive_id}{suffix}"
             if path.exists():
@@ -233,37 +315,23 @@ def mine_project_address(
             continue
         scanned.add(source_identity)
         for page_number, page_text in enumerate(text.split("\f"), start=1):
-            for hit in mine_addresses_from_text(page_text):
-                candidates.append({
-                    "address": hit["address"],
-                    "provenance": {
-                        "source": "document_text",
-                        "sourceDocumentId": archive_id,
-                        "pageNumber": page_number,
-                        "documentFileName": doc.get("originalFileName"),
-                        "documentType": doc.get("documentType"),
-                        "excerpt": hit["excerpt"],
-                    },
-                })
+            candidates.extend(_address_candidates(page_text, doc, archive_id, page_number, "document_text"))
         if candidates and not representative_only:
             break  # preserve the regular intake behavior
 
     if representative_only:
-        def site_identity(address: str) -> str:
-            return re.sub(r"^서울(?:특별시|시)\s", "서울 ", address)
-
-        if title_dong:
-            candidates = [item for item in candidates if item["address"].rsplit(" ", 2)[-2] == title_dong]
-        classified_sites = {
-            site_identity(item["address"]) for item in candidates
-            if item["provenance"]["documentType"] in _REPRESENTATIVE_DOCUMENT_TYPES
-        }
-        # An older PDF mislabeled as Excel needs either a matching explicit
-        # project neighborhood or the same site in a correctly classified PDF.
-        candidates = [
-            item for item in candidates if title_dong or site_identity(item["address"]) in classified_sites
-        ]
-        unique = {site_identity(item["address"]) for item in candidates}
+        candidates = _eligible_representative_addresses(candidates, title_dong)
+        if not candidates and verified_ocr_sources:
+            # Reserve the cap for wholly scanned files before scanning
+            # image appendices within documents that have native text.
+            priority = sorted(verified_ocr_sources, key=native_text_sources.__contains__)
+            candidates = _eligible_representative_addresses(
+                _mine_representative_ocr(
+                    [verified_ocr_sources[key] for key in priority], request_deadline=ocr_deadline,
+                ),
+                title_dong,
+            )
+        unique = {_site_identity(item["address"]) for item in candidates}
         return candidates[0] if len(unique) == 1 else None
 
     if not candidates and root is not None and root.exists():

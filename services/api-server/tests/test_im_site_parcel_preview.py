@@ -1,4 +1,5 @@
 from copy import deepcopy
+from pathlib import Path
 
 import fitz
 import pytest
@@ -254,3 +255,162 @@ def test_intake_lookup_rejects_neighbors_and_never_uses_dong_centroid(monkeypatc
     ))
     verified = intake_finalize.resolve_address_to_parcel(ADDRESS)
     assert verified["status"] == "resolved" and verified["pnu"] == PNU
+
+
+
+def scan_pdf():
+    with fitz.open() as native, fitz.open() as scan:
+        original = native.new_page()
+        original.insert_text((40, 60), CANONICAL_ADDRESS, fontname="korea")
+        raster = original.get_pixmap().tobytes("png")
+        scan.new_page().insert_text((40, 60), "투자 검토 자료", fontname="korea")
+        for _ in range(3):
+            page = scan.new_page()
+            page.insert_image(page.rect, stream=raster)
+        return scan.tobytes()
+
+
+def test_verified_scan_only_first_two_pages_feed_detached_preview(monkeypatch):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from db.repositories import upload_archive_repository
+    from db.repositories.request_project_repository import project_request_scope
+    from parsing_platform import local_pdf_reading
+    from use_cases.address_mining import mine_project_address
+
+    content = scan_pdf()
+    digest = sha256(content).hexdigest()
+    calls = []
+
+    class AuthorizedArchive:
+        def resolve_download_metadata(self, project_id, document):
+            assert project_id == "scanned-im" and document["archiveId"] == digest
+            return {
+                "archiveTenantId": "tenant-a", "archiveBackend": "gcs",
+                "archiveIntegrityStatus": "verified", "content": content,
+            }
+
+    def isolated(verified, number, directory, timeout, *, dpi):
+        assert verified == content
+        assert 0 < timeout <= 12.0 and dpi == 240
+        calls.append(number)
+        text = f"사업 위치: {CANONICAL_ADDRESS}" if number == 2 else "부속 자료"
+        return {
+            "pageNumber": number, "fileSha256": digest,
+            "text": text, "textSha256": sha256(text.encode()).hexdigest(),
+            "blocks": [{"text": text, "bbox": [10, 10, 250, 25]}],
+        }
+
+    monkeypatch.setenv("REALYTICS_STORAGE_BACKEND", "postgres")
+    monkeypatch.setattr(upload_archive_repository, "UploadArchiveRepository", AuthorizedArchive)
+    monkeypatch.setattr(local_pdf_reading, "verified_tessdata_dir", lambda: Path("."))
+    monkeypatch.setattr(local_pdf_reading, "_run_ocr_page", isolated)
+    source = {
+        "project": {"id": "scanned-im", "name": "상봉동"},
+        "source_documents": [{
+            "archiveId": digest, "archiveTenantId": "tenant-a", "documentType": "business_plan",
+            "originalFileName": "상봉_합성스캔.pdf",
+        }],
+    }
+    with project_request_scope(lambda: SimpleNamespace(tenant_id="tenant-a")):
+        assert mine_project_address("scanned-im", source, representative_only=True) is None
+        assert not calls
+        projected = with_mined_representative_address("scanned-im", source)
+    assert calls == [2, 3]
+    assert "land" not in source
+    assert projected["land"]["address"] == CANONICAL_ADDRESS
+    assert canonical_project_parcel_rows(projected)[0]["parcelSourceLocators"] == [{
+        "sourceType": "document_page_ocr", "sourceDocumentId": digest, "pageNumber": 2,
+        "reference": CANONICAL_ADDRESS,
+    }]
+
+
+def test_ocr_uses_one_deadline_and_four_slots_without_retaining_text(monkeypatch):
+    from parsing_platform import local_pdf_reading
+    from use_cases import address_mining
+
+    monkeypatch.setattr(address_mining, "monotonic", lambda: 100.0)
+    calls = []
+
+    def reader(content, *, source_sha256, deadline, max_pages):
+        calls.append((source_sha256, deadline, max_pages))
+        if source_sha256 == "a" * 64:
+            return [(2, CANONICAL_ADDRESS), (4, "다른 내용")]
+        return [(1, "부속 자료"), (2, "다른 내용")]
+
+    monkeypatch.setattr(local_pdf_reading, "read_verified_scan_page_text", reader)
+    sources = [({"documentType": "business_plan"}, digit * 64, b"%PDF fake") for digit in "abc"]
+    candidates = address_mining._mine_representative_ocr(sources, request_deadline=105.0)
+    assert calls == [("a" * 64, 105.0, 2), ("b" * 64, 105.0, 2)]
+    assert [(candidate["address"], candidate["provenance"]["pageNumber"]) for candidate in candidates] == [
+        (CANONICAL_ADDRESS, 2),
+    ]
+    assert candidates[0]["provenance"]["source"] == "document_ocr"
+
+    def timeout_on_second(content, *, source_sha256, deadline, max_pages):
+        return [(2, CANONICAL_ADDRESS)] if source_sha256 == "a" * 64 else None
+
+    monkeypatch.setattr(local_pdf_reading, "read_verified_scan_page_text", timeout_on_second)
+    assert address_mining._mine_representative_ocr(sources) == []
+
+
+def test_scan_reader_rejects_changed_hash_and_expired_budget_before_worker(monkeypatch):
+    from hashlib import sha256
+
+    from parsing_platform import local_pdf_reading
+
+    content = scan_pdf()
+    monkeypatch.setattr(local_pdf_reading, "monotonic", lambda: 99.0)
+    monkeypatch.setattr(local_pdf_reading, "_run_ocr_page", lambda *a, **kw: pytest.fail("Unexpected OCR call"))
+    assert local_pdf_reading.read_verified_scan_page_text(
+        content, source_sha256="0" * 64, deadline=100.0, max_pages=1,
+    ) is None
+    assert local_pdf_reading.read_verified_scan_page_text(
+        content, source_sha256=sha256(content).hexdigest(), deadline=99.0, max_pages=1,
+    ) is None
+
+
+
+def test_fully_scanned_sources_take_ocr_slots_before_image_appendices(monkeypatch):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from db.repositories.request_project_repository import project_request_scope
+    from parsing_platform import local_pdf_reading
+    from use_cases import address_mining
+
+    content = [b"%PDF mixed", b"%PDF scan1", b"%PDF scan2"]
+    keys = [sha256(item).hexdigest() for item in content]
+    mixed, scan1, scan2 = keys
+    archive = dict(zip(keys, content))
+
+    class AuthorizedArchive:
+        def resolve_download_metadata(self, project_id, document):
+            return {
+                "archiveTenantId": "tenant-a", "archiveBackend": "gcs",
+                "archiveIntegrityStatus": "verified", "content": archive[document["archiveId"]],
+            }
+
+    consulted = []
+
+    def read(content, *, source_sha256, deadline, max_pages):
+        consulted.append(source_sha256)
+        assert max_pages == 2
+        return [(1, ""), (2, CANONICAL_ADDRESS if source_sha256 == scan2 else "")]
+
+    monkeypatch.setenv("REALYTICS_STORAGE_BACKEND", "postgres")
+    monkeypatch.setattr(address_mining, "_pdf_text_bytes", lambda source: "intro" if source == archive[mixed] else "")
+    monkeypatch.setattr(local_pdf_reading, "read_verified_scan_page_text", read)
+    project = {"source_documents": [
+        {"archiveId": key, "archiveTenantId": "tenant-a", "documentType": "business_plan", "originalFileName": f"{index}.pdf"}
+        for index, key in enumerate(keys)
+    ]}
+    with project_request_scope(lambda: SimpleNamespace(tenant_id="tenant-a")):
+        result = address_mining.mine_project_address(
+            "scanned-im", project, upload_archive_repository=AuthorizedArchive(),
+            representative_only=True, allow_ocr=True,
+        )
+    assert consulted == [scan1, scan2]
+    assert result["address"] == CANONICAL_ADDRESS
+    assert result["provenance"]["sourceDocumentId"] == scan2

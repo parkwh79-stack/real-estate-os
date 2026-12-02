@@ -314,9 +314,8 @@ def _input_hash(pod_key: str, source: dict[str, Any], dependencies: list[str], s
 
 def _collect_public(
     project_id: str, source: dict[str, Any], previous: dict[str, Any] | None, *,
-    retry_failed: bool, deadline: float,
+    candidate_source: dict[str, Any], retry_failed: bool, deadline: float,
 ) -> dict[str, Any]:
-    candidate_source = with_mined_representative_address(project_id, source)
     identity = stable_digest({
         "parcels": canonical_project_parcel_rows(candidate_source), "land": candidate_source.get("land"),
         "type": (source.get("project") or {}).get("type"),
@@ -509,14 +508,19 @@ def run_chief_preflight_review(
     stop = "fixed_point"
     public_state = None
     if allow_public_lookups and monotonic() < deadline:
+        # Deferred rounds share the same detached representative-address
+        # projection and the same bounded OCR attempt for this request.
+        candidate_source = with_mined_representative_address(project_id, source, ocr_deadline=deadline)
         public_state = _collect_public(
-            project_id, source, old.get("publicState"), retry_failed=retry_failed, deadline=deadline,
+            project_id, source, old.get("publicState"), candidate_source=candidate_source,
+            retry_failed=retry_failed, deadline=deadline,
         )
         while any(row["status"] == "deferred" for row in public_state["lookups"]) \
                 and public_state["attempts"] < 18 and monotonic() < deadline:
             previous_public = public_state
             public_state = _collect_public(
-                project_id, source, previous_public, retry_failed=False, deadline=deadline,
+                project_id, source, previous_public, candidate_source=candidate_source,
+                retry_failed=False, deadline=deadline,
             )
             if public_state["patch"] == previous_public["patch"] and public_state.get("landTasks") == previous_public.get("landTasks"):
                 break

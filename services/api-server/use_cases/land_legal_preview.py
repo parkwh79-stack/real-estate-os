@@ -122,7 +122,9 @@ def _manual_parcel_row(pnu: str) -> dict[str, Any]:
     return {**row, "pnuResolution": {"status": "unresolved", "reason": reason}}
 
 
-def with_mined_representative_address(project_id: str, project: dict[str, Any]) -> dict[str, Any]:
+def with_mined_representative_address(
+    project_id: str, project: dict[str, Any], *, ocr_deadline: float | None = None,
+) -> dict[str, Any]:
     """Preview a classified original's text address without saving or approving it."""
     land = project.get("land")
     land = land if isinstance(land, dict) else {}
@@ -131,7 +133,9 @@ def with_mined_representative_address(project_id: str, project: dict[str, Any]) 
 
     from use_cases.address_mining import mine_project_address
 
-    candidate = mine_project_address(project_id, project, representative_only=True)
+    candidate = mine_project_address(
+        project_id, project, representative_only=True, allow_ocr=True, ocr_deadline=ocr_deadline,
+    )
     if not candidate:
         return project
     address = candidate["address"]
@@ -140,7 +144,7 @@ def with_mined_representative_address(project_id: str, project: dict[str, Any]) 
         **land,
         "address": address,
         "addressDocumentLocator": {
-            "sourceType": "document_page",
+            "sourceType": "document_page_ocr" if provenance.get("source") == "document_ocr" else "document_page",
             "sourceDocumentId": provenance["sourceDocumentId"],
             "pageNumber": provenance["pageNumber"],
             "reference": address,

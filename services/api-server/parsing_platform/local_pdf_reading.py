@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+from time import monotonic
 from typing import Any, Sequence
 
 import fitz
@@ -25,6 +26,7 @@ SCHEMA_VERSION = "realytics-local-pdf-reading-v1"
 READER_POLICY_VERSION = "local-pdf-reading-300dpi-v1"
 MAX_SELECTED_PAGES = 3
 OCR_DPI = 300
+_SITE_ADDRESS_OCR_DPI = 240
 MAX_OCR_PIXELS = 12_000_000
 MAX_PAGE_TEXT_CHARS = 100_000
 MAX_PAGE_BLOCKS = 5_000
@@ -132,23 +134,34 @@ def _empty_page(page: fitz.Page, page_number: int, source_kind: str) -> dict[str
     }
 
 
-def _pixel_count(page: fitz.Page) -> int:
-    return math.ceil(page.rect.width * OCR_DPI / 72) * math.ceil(page.rect.height * OCR_DPI / 72)
+def _pixel_count(page: fitz.Page, dpi: int = OCR_DPI) -> int:
+    return math.ceil(page.rect.width * dpi / 72) * math.ceil(page.rect.height * dpi / 72)
 
 
-def _run_ocr_page(content: bytes, page_number: int, directory: Path, timeout_seconds: float) -> dict[str, Any]:
+def _run_ocr_page(
+    content: bytes, page_number: int, directory: Path, timeout_seconds: float, *, dpi: int = OCR_DPI,
+) -> dict[str, Any]:
     if not _OCR_SLOTS.acquire(blocking=False):
         raise _OcrFailure("OCR_BUSY")
     try:
-        return _run_isolated_ocr(content, page_number, directory, timeout_seconds)
+        if dpi == OCR_DPI:
+            return _run_isolated_ocr(content, page_number, directory, timeout_seconds)
+        return _run_isolated_ocr(content, page_number, directory, timeout_seconds, dpi=dpi)
     finally:
         _OCR_SLOTS.release()
 
 
-def _run_isolated_ocr(content: bytes, page_number: int, directory: Path, timeout_seconds: float) -> dict[str, Any]:
+def _run_isolated_ocr(
+    content: bytes, page_number: int, directory: Path, timeout_seconds: float, *, dpi: int = OCR_DPI,
+) -> dict[str, Any]:
     """The native OCR call runs only in a disposable process with a hard timeout."""
+    if type(dpi) is not int or dpi not in {OCR_DPI, _SITE_ADDRESS_OCR_DPI}:
+        raise _OcrFailure("OCR_REQUEST_INVALID")
     command = [sys.executable, "-B", "-m", "parsing_platform.local_pdf_reading", "--ocr-worker"]
-    header = json.dumps({"pageNumber": page_number, "tessdataDir": str(directory)}, separators=(",", ":")).encode("utf-8") + b"\n"
+    request = {"pageNumber": page_number, "tessdataDir": str(directory)}
+    if dpi == _SITE_ADDRESS_OCR_DPI:
+        request["dpi"] = dpi
+    header = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
     if len(header) > MAX_WORKER_REQUEST_HEADER_BYTES:
         raise _OcrFailure("OCR_REQUEST_INVALID")
     try:
@@ -259,6 +272,56 @@ def read_pdf_pages(
     }
 
 
+def read_verified_scan_page_text(
+    content: bytes, *, source_sha256: str, deadline: float, max_pages: int,
+) -> list[tuple[int, str]] | None:
+    """Inspect only the first eight pages and read up to two image-only pages.
+
+    This analysis-only path binds derived text to hash-verified original bytes
+    and the actual page. It does not assess OCR coverage, write a reading cache,
+    or return a text/financial authority record. None means the selected OCR
+    attempt could not finish, while an empty list means no eligible raster page.
+    """
+    if (
+        type(max_pages) is not int or not 1 <= max_pages <= 2
+        or not isinstance(content, bytes) or not 0 < len(content) <= MAX_SOURCE_BYTES
+        or not content.startswith(b"%PDF") or hashlib.sha256(content).hexdigest() != source_sha256
+        or monotonic() >= deadline
+    ):
+        return None
+    results = []
+    directory = None
+    try:
+        with fitz.open(stream=content, filetype="pdf") as pdf:
+            if pdf.needs_pass:
+                return None
+            for index in range(min(pdf.page_count, 8)):
+                if monotonic() >= deadline:
+                    return None
+                page = pdf[index]
+                if (_pixel_count(page, _SITE_ADDRESS_OCR_DPI) > MAX_OCR_PIXELS or not page.get_images()
+                        or page.get_text("text").strip()):
+                    continue
+                if directory is None:
+                    directory = verified_tessdata_dir()
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return None
+                number = index + 1
+                result = _run_ocr_page(
+                    content, number, directory, min(remaining, MAX_PAGE_TIMEOUT_SECONDS), dpi=_SITE_ADDRESS_OCR_DPI,
+                )
+                reading = _validate_ocr_result(result, content=content, page_number=number, page=page)
+                if monotonic() >= deadline:
+                    return None
+                results.append((number, reading["text"]))
+                if len(results) >= max_pages:
+                    break
+    except (OcrLanguageDataUnavailable, _OcrFailure, OSError, ValueError, RuntimeError):
+        return None
+    return results
+
+
 def _worker_main() -> int:
     """No original file writes, network requests, image response, or model calls."""
     try:
@@ -271,10 +334,15 @@ def _worker_main() -> int:
             raise _OcrFailure("OCR_REQUEST_INVALID")
         request = json.loads(header)
         if (
-            not isinstance(request, dict) or set(request) != {"pageNumber", "tessdataDir"}
+            not isinstance(request, dict) or set(request) not in (
+                {"pageNumber", "tessdataDir"}, {"pageNumber", "tessdataDir", "dpi"},
+            )
             or type(request["pageNumber"]) is not int or request["pageNumber"] < 1
             or not isinstance(request["tessdataDir"], str) or not request["tessdataDir"]
         ):
+            raise _OcrFailure("OCR_REQUEST_INVALID")
+        dpi = request.get("dpi", OCR_DPI)
+        if type(dpi) is not int or dpi not in {OCR_DPI, _SITE_ADDRESS_OCR_DPI}:
             raise _OcrFailure("OCR_REQUEST_INVALID")
         number = request["pageNumber"]
         try:
@@ -288,9 +356,9 @@ def _worker_main() -> int:
             if pdf.needs_pass or not 1 <= number <= pdf.page_count:
                 raise _OcrFailure("PDF_SOURCE_INVALID")
             page = pdf[number - 1]
-            if _pixel_count(page) > MAX_OCR_PIXELS:
+            if _pixel_count(page, dpi) > MAX_OCR_PIXELS:
                 raise _OcrFailure("OCR_PAGE_PIXEL_LIMIT_EXCEEDED")
-            textpage = page.get_textpage_ocr(language="kor+eng", dpi=OCR_DPI, full=True, tessdata=str(directory))
+            textpage = page.get_textpage_ocr(language="kor+eng", dpi=dpi, full=True, tessdata=str(directory))
             result = {"pageNumber": number, "fileSha256": hashlib.sha256(content).hexdigest(), **_page_content(page, textpage=textpage)}
         encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(encoded) > MAX_WORKER_RESPONSE_BYTES:

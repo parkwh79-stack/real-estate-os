@@ -162,7 +162,7 @@ def test_proposed_user_ai_grants_and_rls_in_rollback_only_isolated_schema(mode):
         conn.close()
 
 
-def test_pinned_publication_pdf_and_approval_cas_in_isolated_postgres(tmp_path):
+def test_pinned_publication_pdf_and_approval_cas_in_isolated_postgres(tmp_path, monkeypatch):
     from hashlib import sha256
     from base64 import b64decode
 
@@ -233,14 +233,18 @@ def test_pinned_publication_pdf_and_approval_cas_in_isolated_postgres(tmp_path):
         with pytest.raises(ValueError, match="변경"):
             runs.save_verified_approval(project_id, expected, approved)
 
-        snapshot = approved["artifacts"]["projectSnapshot"]
-        published = reports.publish(saved, published_by="checker", published_at=finished_at, decision_package={
-            "schemaVersion": "realytics-decision-package-manifest-v2",
-            "projectId": project_id, "orchestrationRunId": "run-pdf",
-            "projectSnapshotId": snapshot["snapshotId"], "projectSnapshotHash": snapshot["snapshotHash"],
-            "approvalStatus": "approved", "publicationPdf": proof,
-        })
+        # Exercise the production package builder and the database lineage
+        # trigger. This narrowly scoped fixture substitutes the business gate.
+        from use_cases import report_generation
+
+        monkeypatch.setattr(report_generation, "readiness_with_pdf_proof", lambda *_: {"pass": True})
+        published = report_generation.publish_saved_report_use_case(
+            reports, runs, snapshots, project_id, report_id,
+            published_by="checker", published_at=finished_at,
+            pdf_reference_store=references, tenant_id=tenant,
+        )
         assert published["status"] == "published"
+        assert published["publication"]["decisionPackage"]["approvedBy"] == "checker"
         reopened = reports.get(project_id, report_id)
         assert publication_pdf_state(reports, references, tenant, reopened)["status"] == "published"
         exported = reports.get_export(reopened, proof["exportId"])
