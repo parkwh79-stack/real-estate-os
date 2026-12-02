@@ -152,7 +152,8 @@ def build_feasibility_from_program(
     parcel_envelope = build_preliminary_buildable_envelope(project_data, declared_land_area_sqm=land_area)
     parcel_far = (parcel_envelope or {}).get("effectiveLegalFar")
     plan = project_data.get("architectural_plan") or {}
-    gfa = drawing["grossFloorAreaSqm"] if drawing else _num(plan.get("gross_floor_area_sqm"))
+    plan_gfa = _num(plan.get("gross_floor_area_sqm"))
+    gfa = drawing["grossFloorAreaSqm"] if drawing else plan_gfa
     applied_far = _num(options.get("applied_far")) or _num((project_data.get("regulation") or {}).get("applied_far"))
     if land_area and not applied_far and parcel_far:
         applied_far = parcel_far
@@ -236,6 +237,11 @@ def build_feasibility_from_program(
         }
         if drawing:
             construction_basis.update(revision=drawing["revision"], sourceLocator=drawing["sourceLocator"])
+            delta = to_decimal(gfa) - to_decimal(plan_gfa) if plan_gfa is not None else None
+            construction_basis["drawingComparison"] = {
+                "planGrossFloorAreaSqm": plan_gfa,
+                "drawingMinusPlanSqm": float(delta) if delta is not None else None,
+            }
         assumptions.append("시공 연면적과 ㎡당 단가를 곱한 공사비 추정입니다."
                            if gfa else "시공 연면적 미확인으로 면적 기반 공사비를 산정하지 않았습니다.")
     finance_cost = _num(options.get("finance_cost")) or 0.0

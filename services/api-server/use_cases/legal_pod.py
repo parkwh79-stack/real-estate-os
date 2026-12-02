@@ -20,12 +20,14 @@ from agents.legal_review_agent import LegalReviewAgent
 from integrations.korean_law_mcp import run_korean_law_mcp  # noqa: F401
 from integrations.land_data_connectors import LandDataConnectorRouter
 from integrations.vworld import vworld_configured
+from core.runtime_profile import is_hardened_environment
 from domains.feasibility.regulatory import build_preliminary_buildable_envelope
 from use_cases.development_process import get_development_process
 from use_cases.legal_intelligence import resolve_project_legal_context
 from use_cases.legal_law_monitor import compare_law_references
 from use_cases.land_legal_preview import PARCEL_BATCH_SIZE, ParcelPreviewBatch, with_mined_representative_address
 from use_cases.parcel_pnu_resolution import (
+    EUM_ADDRESS_MATCH,
     canonical_project_parcel_rows,
     parcel_lookup_address,
     parcel_pnu,
@@ -410,6 +412,10 @@ def _parcel_batch_result(
             )
         )
     }
+    address_identity_pnus = {
+        item["pnu"] for item in (enrichment.get("previewParcelResolution") or {}).get("results", [])
+        if item.get("method") == EUM_ADDRESS_MATCH and item.get("status") == "resolved"
+    }
     rows = []
     groups: dict[tuple[str, str | None], Dict[str, Any]] = {}
     for index in batch.indexes:
@@ -418,7 +424,7 @@ def _parcel_batch_result(
         resolution = parcel.get("pnuResolution") or {}
         reason = resolution.get("reason") if isinstance(resolution, dict) else None
         confirmed = bool(pnu) and (
-            pnu in verified_pnus or pnu in land_use_by_pnu
+            pnu in verified_pnus or pnu in land_use_by_pnu or pnu in address_identity_pnus
             or (
                 isinstance(resolution, dict) and resolution.get("lotVerification") == "verified"
                 and parcel.get("pnuMatchMethod") in {"pnu_construction", "address_geocode", "manual_pnu_exact"}
@@ -426,7 +432,7 @@ def _parcel_batch_result(
         )
         if confirmed:
             status = "confirmed"
-        elif reason == "conflicting_existing_pnu" or parcel.get("pnuCandidateCount", 0) not in (0, 1, None):
+        elif reason in {"conflicting_existing_pnu", "eum_ambiguous"} or parcel.get("pnuCandidateCount", 0) not in (0, 1, None):
             status = "ambiguous"
         elif reason:
             status = "failed"
@@ -455,6 +461,8 @@ def _parcel_batch_result(
                 locators.append(locator)
         if confirmed:
             pnu_locator = {"sourceType": "api_row", "apiRowId": pnu}
+            if pnu in address_identity_pnus:
+                pnu_locator.update(sourceUrl=resolution["sourceUrl"], sourceName=resolution["source"])
             if pnu_locator not in locators:
                 locators.append(pnu_locator)
         if planning_locator and planning_locator not in locators:
@@ -469,6 +477,7 @@ def _parcel_batch_result(
             **({"parcelScope": "representative_address"} if parcel.get("parcelScope") == "representative_address" else {}),
             "address": parcel_lookup_address(parcel, address) or parcel.get("addressFragment"),
             "pnu": pnu if confirmed else None,
+            **({"pnuEvidenceScope": "address_identity"} if pnu in address_identity_pnus else {}),
             "status": status,
             "reason": reason or planning_failure,
             "landUseStatus": "confirmed" if planning else "failed" if planning_failure else "not_queried",
@@ -541,7 +550,8 @@ def run_legal_pod_use_case(
         selected_indexes = set(parcel_batch.indexes) if parcel_batch else None
         if not persist and selected_indexes is None and len(parcels) == 1 and parcels[0].get("parcelScope") == "representative_address":
             selected_indexes = {1}
-        if not persist and not manual_pnu_preview and vworld_configured() and any(
+        allow_eum_address = not persist and not manual_pnu_preview and is_hardened_environment()
+        if not persist and not manual_pnu_preview and (vworld_configured() or allow_eum_address) and any(
             not parcel_pnu(parcel)
             for index, parcel in enumerate(parcels, start=1)
             if selected_indexes is None or index in selected_indexes
@@ -549,7 +559,8 @@ def run_legal_pod_use_case(
             project_data = deepcopy(project_data)
             preview_resolution, _ = resolve_parcel_rows(
                 project_data, str(project_id), limit=PARCEL_BATCH_SIZE, parcel_indexes=selected_indexes,
-                timeout_seconds=2.0 if parcel_batch else 8.0,
+                timeout_seconds=2.0 if parcel_batch or allow_eum_address else 8.0,
+                allow_eum_address=allow_eum_address,
             )
             parcels = _parcel_source_rows(project_data)
         if parcels:
@@ -587,6 +598,7 @@ def run_legal_pod_use_case(
                     parcels_to_fetch,
                     base_year=options.get("officialLandPriceBaseYear"),
                     **({} if persist else {"timeout_seconds": 2.0, "include_region_trends": False}),
+                    **({"allow_eum_land_use": True} if not persist and is_hardened_environment() else {}),
                 )
                 land_enrichment = _merge_land_enrichment(cached_enrichment, live_enrichment)
             else:

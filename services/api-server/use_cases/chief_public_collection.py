@@ -3,6 +3,7 @@ from copy import deepcopy
 from time import monotonic
 from typing import Any
 
+from core.runtime_profile import is_hardened_environment
 from integrations.land_data_connectors import LandDataConnectorRouter
 from use_cases.parcel_pnu_resolution import canonical_project_parcel_rows, parcel_pnu
 
@@ -45,6 +46,7 @@ def collect_land_evidence(
             response = router.fetch_records_for_parcels(
                 [{**parcel, "pnu": pnu}], evidence_types=needed, deadline=deadline,
                 include_region_trends=False, timeout_seconds=2.0,
+                **({"allow_eum_land_use": True} if is_hardened_environment() else {}),
             )
         except Exception:
             tasks.update({f"{pnu}:{kind}": "failed" for kind in needed})

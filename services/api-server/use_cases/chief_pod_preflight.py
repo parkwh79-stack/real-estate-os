@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from math import isfinite
 from typing import Any
 
+from core.runtime_profile import is_hardened_environment
 from integrations.market_data import MolitRtmsConnector, lawd_cd_from_pnu
 from integrations.vworld import CADASTRAL_LAYER, fetch_parcel_by_pnu, vworld_configured
 from schemas.orchestration import AgentHandoffEnvelope, MissingInputRegisterItem
@@ -14,7 +15,9 @@ from use_cases.chief_deal_orchestration import _agent_pods, _missing_inputs, _wo
 from use_cases.chief_pod_records import stable_digest
 from use_cases.chief_pod_work_orders import POD_EXECUTION_AGENTS
 from use_cases.market_comparables import ASSET_TYPE_MAP, fetch_project_market_comparables, recent_deal_yms
-from use_cases.parcel_pnu_resolution import canonical_project_parcel_rows, parcel_pnu, resolve_parcel_rows
+from use_cases.parcel_pnu_resolution import (
+    EUM_ADDRESS_MATCH, canonical_project_parcel_rows, parcel_pnu, resolve_parcel_rows,
+)
 from use_cases.pf_structure import build_pf_structure_input
 from use_cases.pod_execution_coordinator import PodExecutionCoordinator
 
@@ -129,6 +132,7 @@ def _verified_pnu_record(row: dict[str, Any]) -> bool:
 def _confirmed_parcels(
     project_id: str, data: dict[str, Any], *, allow_live: bool,
     cadastral_matches: list[dict[str, Any]] | None = None,
+    reviewed_pnus: frozenset[str] = frozenset(),
 ) -> tuple[set[str], dict[str, str]]:
     """Verify at most two registered parcel keys, never a nearby inferred site."""
     parcels = canonical_project_parcel_rows(data)
@@ -142,7 +146,7 @@ def _confirmed_parcels(
 
     def existing_verified(row: dict[str, Any]) -> bool:
         return (
-            parcel_pnu(row) in stored or (
+            parcel_pnu(row) in stored or parcel_pnu(row) in reviewed_pnus or (
                 row.get("pnuMatchMethod") in {"pnu_construction", "address_geocode"}
                 and _object(row.get("pnuResolution")).get("lotVerification") == "verified"
             )
@@ -155,7 +159,8 @@ def _confirmed_parcels(
     pending = [(index, row) for index, row in enumerate(candidates, start=1) if not parcel_pnu(row) or parcel_pnu(row) not in checked]
     if not pending:
         return checked, _public_status("parcels", label, "available", "기존에 확인한 PNU 근거를 사용했습니다.")
-    if not allow_live or not vworld_configured():
+    allow_eum_address = is_hardened_environment()
+    if not allow_live or not (vworld_configured() or allow_eum_address):
         return checked, _public_status("parcels", label, "unavailable", "공공 지적도 연결이 설정되지 않았습니다.")
 
     pending = pending[:MAX_LIVE_PARCELS]
@@ -185,10 +190,17 @@ def _confirmed_parcels(
                     **({"lotNumber": properties["jibun"]} if properties.get("jibun") else {}),
                 })
     if unresolved:
-        resolve_parcel_rows(data, project_id, limit=MAX_LIVE_PARCELS, parcel_indexes=unresolved, timeout_seconds=2.0)
+        lookup, _ = resolve_parcel_rows(
+            data, project_id, limit=MAX_LIVE_PARCELS, parcel_indexes=unresolved, timeout_seconds=2.0,
+            allow_eum_address=allow_eum_address,
+        )
+        address_matches = {
+            item["pnu"] for item in lookup["results"]
+            if item.get("method") == EUM_ADDRESS_MATCH and item.get("status") == "resolved"
+        }
         for index, row in enumerate(canonical_project_parcel_rows(data), start=1):
-            if index in unresolved and parcel_pnu(row) and existing_verified(row):
-                pnu = parcel_pnu(row)
+            pnu = parcel_pnu(row)
+            if index in unresolved and pnu and (pnu in address_matches or existing_verified(row)):
                 checked.add(pnu)
                 new_matches.add(pnu)
     if not checked and not exact and not unresolved:
@@ -217,6 +229,7 @@ def _pnu_source_locators(
                 "sourceType": "pnu_resolution",
                 "sourceName": resolution.get("source") or "저장된 PNU 확인 정보",
                 "reference": pnu,
+                **({"sourceUrl": resolution["sourceUrl"]} if resolution.get("sourceUrl") else {}),
             }]
         locators.extend(locator for locator in found if locator not in locators)
     return locators
@@ -301,7 +314,8 @@ def _financing_check(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_chief_pod_preflight(
-    project_id: str, project_data: dict[str, Any], *, workflow_track: str | None = None, allow_public_lookups: bool = True,
+    project_id: str, project_data: dict[str, Any], *, workflow_track: str | None = None,
+    allow_public_lookups: bool = True, reviewed_pnus: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Run independent input checks once in the track DAG. Only in-memory evidence is exchanged."""
     data = deepcopy(project_data)
@@ -332,6 +346,7 @@ def run_chief_pod_preflight(
             live_records = []
             confirmed, lookup = _confirmed_parcels(
                 project_id, data, allow_live=allow_public_lookups, cadastral_matches=live_records,
+                reviewed_pnus=reviewed_pnus,
             )
             public_lookups.append(lookup)
             land = _object(data.get("land"))

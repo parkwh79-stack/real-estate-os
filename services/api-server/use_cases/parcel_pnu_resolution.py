@@ -17,9 +17,15 @@ from typing import Any, Callable, Dict, List, Optional
 
 # Re-exported for callers that treat this module as the parcel-resolution API.
 from use_cases.intake_finalize import resolve_address_to_parcel  # noqa: F401
+from integrations.eum_address import lookup_jibun_pnu
 
 MAX_ADDRESS_CHARS = 2048
 MAX_ADDRESS_TOKEN_CHARS = 128
+EUM_ADDRESS_MATCH = "eum_jibun_exact"
+_EUM_ADDRESS_RETRY_REASONS = {
+    "error", "geocode_failed", "lookup_failed", "not_found", "parcel_unresolved",
+    "skipped", "vworld_not_configured",
+}
 
 
 def _address_prefix(land_address: str) -> str:
@@ -431,6 +437,7 @@ def resolve_parcel_rows(
     limit: int = 30,
     parcel_indexes: set[int] | None = None,
     timeout_seconds: float = 8.0,
+    allow_eum_address: bool = False,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Resolve a PNU + 공시지가 for every parcel that lacks one (up to ``limit``).
 
@@ -443,6 +450,10 @@ def resolve_parcel_rows(
     Legacy fallback: when a caller injects only ``resolver`` (address→parcel), or
     when the 법정동코드 cannot be determined, the per-address resolver is used with
     the lot-match guard.
+
+    Indexed read-only callers may use official EUM address search to identify
+    a lot when the configured provider cannot return a cadastral result.
+    That match supplies identification only.
 
     Mutates the supplied parcel dicts and returns the summary and changed data.
     The caller may supply a detached project copy for an unsaved preview.
@@ -545,75 +556,84 @@ def resolve_parcel_rows(
             continue
         # A same-named dong in another municipality is a different jurisdiction.
         same_locality = _locality_tokens(address) == _locality_tokens(prefix)
+        constructed = None
         if not legacy_mode and legal_dong_code and same_locality:
             from integrations.vworld import build_pnu
 
             constructed = build_pnu(legal_dong_code, _parcel_lot(head))
-            if constructed:
-                attempted += 1
-                changed = True
-                looked_up = pnu_lookup(constructed)
-                if head is representative:
-                    looked_up = {**looked_up, "cadastralAddress": looked_up.get("cadastralAddress") or looked_up.get("addressFragment")}
-                lookup_status = looked_up.get("status")
-                if (
-                    lookup_status == "resolved"
-                    and str(looked_up.get("pnu") or "").strip() == constructed
-                    and not parcel_address_lookup_mismatch(head, address, looked_up)
-                ):
-                    patch = _verified_pnu_patch(
-                        looked_up, method="pnu_construction",
-                        source="VWorld 지적도 PNU 직접조회 (법정동코드+지번)",
-                        now=now, constructedPnu=constructed, resolvedAddress=address,
-                    )
-                    _apply(group, patch)
-                    resolved_count += 1
-                    results.append({
-                        "parcel": label, "status": "resolved", "pnu": patch["pnu"],
-                        "officialLandPricePerSqm": looked_up.get("officialLandPricePerSqm"),
-                        "method": "pnu_construction",
-                    })
-                else:
-                    # The 지번 does not exist in the current cadastre (commonly
-                    # merged/renumbered in redevelopment). Honest, not fabricated.
-                    reason = {
-                        "not_found": "not_in_current_cadastre",
-                        "resolved": "pnu_lookup_mismatch",
-                    }.get(lookup_status, lookup_status or "lookup_failed")
-                    _apply(group, {"pnuResolution": {"status": "unresolved", "constructedPnu": constructed, "reason": reason, "attemptedAt": now}})
-                    results.append({"parcel": label, "status": "unresolved", "constructedPnu": constructed, "reason": reason, "method": "pnu_construction"})
-                continue
-            # build_pnu failed (malformed 지번) → fall through to address resolver.
 
-        # --- Fallback: address geocode → point → parcel (with lot-match guard) ----
         attempted += 1
-        resolved = resolver(address)
-        if head is representative:
-            resolved = {**resolved, "cadastralAddress": resolved.get("cadastralAddress") or resolved.get("addressFragment")}
-        # Geocoders can silently fall back to dong-level coordinates and return a
-        # NEIGHBORING parcel — attaching a wrong PNU to lender data is fabrication.
-        # Check both the PNU-encoded lot and the reported cadastral lot.
         changed = True
-        reason = parcel_address_lookup_mismatch(head, address, resolved)
-        if not reason and same_locality and legal_dong_code and str(resolved["pnu"]).strip()[:10] != legal_dong_code:
-            reason = "locality_mismatch"
-        if reason:
-            _apply(group, {"pnuResolution": {"status": "unresolved", "attemptedAddress": address, "reason": reason, "attemptedAt": now}})
-            results.append({"parcel": label, "status": "unresolved", "address": address, "reason": reason})
+        # An indexed preview may use public addressing. Both branches retain
+        # the cadastral mismatch and authoritative "not in cadastre" guards.
+        if constructed:
+            resolved = pnu_lookup(constructed)
+            method = "pnu_construction"
+            source = "VWorld 지적도 PNU 직접조회 (법정동코드+지번)"
+            lookup_meta = {"constructedPnu": constructed}
         else:
-            patch = _verified_pnu_patch(
-                resolved, method="address_geocode", source="VWorld 연속지적도 (공공 API)",
-                now=now, resolvedAddress=address,
-            )
-            _apply(group, patch)
-            resolved_count += 1
-            results.append({
-                "parcel": label,
-                "status": "resolved",
-                "address": address,
-                "pnu": patch["pnu"],
-                "officialLandPricePerSqm": resolved.get("officialLandPricePerSqm"),
-            })
+            resolved = resolver(address)
+            method = "address_geocode"
+            source = "VWorld 연속지적도 (공공 API)"
+            lookup_meta = {"address": address}
+        if head is representative:
+            resolved = {
+                **resolved, "cadastralAddress": resolved.get("cadastralAddress") or resolved.get("addressFragment"),
+            }
+        reason = parcel_address_lookup_mismatch(head, address, resolved)
+        if constructed:
+            if resolved.get("status") == "not_found":
+                reason = "not_in_current_cadastre"
+            elif resolved.get("status") == "resolved" and (reason or str(resolved.get("pnu") or "").strip() != constructed):
+                reason = "pnu_lookup_mismatch"
+        elif not reason and same_locality and legal_dong_code and str(resolved["pnu"]).strip()[:10] != legal_dong_code:
+            reason = "locality_mismatch"
+
+        resolution_meta = {"constructedPnu": constructed} if constructed else {}
+        if allow_eum_address and parcel_indexes is not None and reason in _EUM_ADDRESS_RETRY_REASONS:
+            # Only a complete canonical lot address is eligible for this
+            # query. Do not send a free-text project label or document text.
+            identity = representative_jibun_address(address)
+            if identity:
+                public_match, public_status = lookup_jibun_pnu(identity[0], timeout=min(timeout_seconds, 2.0))
+                if public_match:
+                    returned = {
+                        "status": "resolved", "pnu": public_match["pnu"], "lotNumber": public_match["lotNumber"],
+                        "cadastralAddress": public_match["address"],
+                    }
+                    conflicting_pnu = constructed and public_match["pnu"] != constructed
+                    if conflicting_pnu or parcel_address_lookup_mismatch(head, identity[0], returned):
+                        reason = "pnu_lookup_mismatch"
+                    else:
+                        resolved, reason = returned, None
+                        method = EUM_ADDRESS_MATCH
+                        source = "국토교통부 토지이음 주소 검색"
+                        resolution_meta = {"sourceUrl": public_match["sourceUrl"], "sourceScope": "address_identity"}
+                        lookup_meta = {"address": identity[0]}
+                else:
+                    reason = f"eum_{public_status}"
+
+        if reason:
+            failure_meta = {"constructedPnu": constructed} if constructed else {"attemptedAddress": address}
+            _apply(group, {"pnuResolution": {
+                "status": "unresolved", **failure_meta, "reason": reason, "attemptedAt": now,
+            }})
+            results.append({"parcel": label, **lookup_meta, "status": "unresolved", "reason": reason,
+                            **({"method": method} if constructed else {})})
+            continue
+
+        patch = _verified_pnu_patch(
+            resolved, method=method, source=source, now=now, resolvedAddress=address, **resolution_meta,
+        )
+        _apply(group, patch)
+        resolved_count += 1
+        results.append({
+            "parcel": label,
+            **({"address": lookup_meta["address"]} if "address" in lookup_meta else {}),
+            "status": "resolved", "pnu": patch["pnu"],
+            "officialLandPricePerSqm": resolved.get("officialLandPricePerSqm"),
+            **({"method": method} if method != "address_geocode" else {}),
+        })
 
     updates = {
         key: project[key]

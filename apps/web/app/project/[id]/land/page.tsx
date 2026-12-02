@@ -70,6 +70,7 @@ type PreviewParcelRow = {
   address?: string;
   pnu?: string | null;
   status: "confirmed" | "ambiguous" | "not_queried" | "failed";
+  pnuEvidenceScope?: "address_identity";
   landUseStatus: "confirmed" | "not_queried" | "failed";
   zoning?: string | null;
   districtUnitPlan?: string | null;
@@ -911,7 +912,11 @@ function ParcelPreviewResults({ projectId, session, batch, mapUrl, storedPnus, m
               <li key={row.parcelIndex} className="flex flex-wrap items-start justify-between gap-2 p-3">
                 <div className="min-w-0 space-y-1 text-xs leading-5 text-re-secondary">
                   <p className="break-words text-sm font-bold text-re-text">{displayText(row.address ?? row.parcelLabel, `필지 ${row.parcelIndex}`)}</p>
-                  <p>{PNU_PREVIEW_LABEL[row.status]}{pnu ? ` · ${pnu}` : ""} · {LAND_USE_PREVIEW_LABEL[row.landUseStatus]}</p>
+                  <p>{row.pnuEvidenceScope === "address_identity" ? "토지이음 주소로 PNU 확인" : PNU_PREVIEW_LABEL[row.status]}{pnu ? ` · ${pnu}` : ""} · {LAND_USE_PREVIEW_LABEL[row.landUseStatus]}</p>
+                  {pnu && row.pnuEvidenceScope === "address_identity" ? (
+                    <a href={`https://www.eum.go.kr/web/ar/lu/luLandDet.jsp?isNoScr=script&mode=search&pnu=${pnu}`}
+                      target="_blank" rel="noreferrer" className="font-medium text-re-action underline">토지이음 공식 열람</a>
+                  ) : null}
                   {row.landUseStatus === "confirmed" ? (
                     <p className="break-words">용도지역 {displayText(row.zoning, "미확인")} · 지구단위계획 {displayText(row.districtUnitPlan, "미확인")} · 출처 {sourceName}</p>
                   ) : null}

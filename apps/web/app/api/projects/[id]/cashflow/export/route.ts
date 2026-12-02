@@ -413,6 +413,13 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
       area.addRow(["공사비 추정", construction.grossFloorAreaSqm, construction.unitPriceKrw, construction.amountKrw,
         construction.revision ?? "기존 건축계획 입력", construction.sourceLocator?.fileName ?? null,
         construction.sourceLocator?.location ?? null, construction.sourceLocator?.archiveId ?? null]);
+      const comparison = construction.drawingComparison;
+      if (comparison) {
+        area.addRow(["기존 건축계획 연면적", comparison.planGrossFloorAreaSqm, null, null, "구성 당시 프로젝트 입력"]);
+        const difference = comparison.drawingMinusPlanSqm;
+        const meaning = difference == null ? "비교 기준 미확인" : difference > 0 ? "도면이 큼" : difference < 0 ? "도면이 작음" : "일치";
+        area.addRow(["도면 − 기존 계획 면적", difference, null, null, meaning]);
+      }
     }
     for (const column of [2, 3, 4, 9]) area.getColumn(column).numFmt = "#,##0";
     area.getColumn(8).width = 32;

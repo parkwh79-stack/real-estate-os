@@ -10,6 +10,7 @@ from time import monotonic
 from collections.abc import Callable
 from typing import Any, Dict, List, Optional
 
+from integrations.eum_land_use import fetch_land_use_preview
 from integrations.vworld import fetch_parcel_by_pnu
 
 
@@ -24,7 +25,8 @@ class LandDataConnectorRouter:
     """Fetch parcel enrichment records from configured external connectors.
 
     The router is intentionally conservative. It only calls a connector when an
-    API key is configured (or an approved URL template is supplied), and every
+    API key is configured or an approved URL template is supplied. Current
+    EUM designation previews are an explicit read-only exception. Every
     returned record carries source metadata. Missing connector configuration is
     reported as a diagnostic instead of silently manufacturing official data.
     """
@@ -44,6 +46,7 @@ class LandDataConnectorRouter:
         timeout_seconds: float = 8.0,
         evidence_types: set[str] | None = None,
         deadline: float | None = None,
+        allow_eum_land_use: bool = False,
     ) -> Dict[str, Any]:
         supported = {"cadastral", "land_use_planning", "building_use", "land_characteristics",
                      "official_land_price", "region_land_price_trend"}
@@ -139,6 +142,33 @@ class LandDataConnectorRouter:
                 cadastral_record=cadastral_record.get("record"),
                 timeout_seconds=timeout(),
             ))
+            if (allow_eum_land_use and not land_use_record.get("record")
+                    and (evidence_types is None or "land_use_planning" in evidence_types)):
+                resolution = parcel.get("pnuResolution")
+                resolved_address = resolution.get("resolvedAddress") if isinstance(resolution, dict) else None
+                address = resolved_address or parcel.get("addressFragment")
+                if isinstance(address, str):
+                    preview = fetch("land_use_planning", lambda: {
+                        "record": fetch_land_use_preview(str(pnu), address, timeout=min(3.0, timeout())),
+                    })
+                    if preview.get("record"):
+                        land_use_record = {
+                            "record": preview["record"],
+                            "diagnostics": [_diagnostic(
+                                connector="land_use_planning",
+                                status="partial_fetched",
+                                message="토지이음에서 일치 필지의 현재 지정 정보를 확인했습니다. 고시 원문과 규제 상한은 별도 확인이 필요합니다.",
+                                parcel=parcel,
+                                url=preview["record"]["sourceUrlOrEvidenceId"],
+                            )],
+                        }
+                    else:
+                        land_use_record["diagnostics"].extend(preview.get("diagnostics") or [_diagnostic(
+                            connector="land_use_planning",
+                            status="fetch_failed",
+                            message="토지이음 공개 열람에서 주소와 PNU가 일치하는 지정 정보를 확인하지 못했습니다.",
+                            parcel=parcel,
+                        )])
             if land_use_record.get("record"):
                 land_use_planning_records.append(land_use_record["record"])
             diagnostics.extend(land_use_record["diagnostics"])

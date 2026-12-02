@@ -93,6 +93,68 @@ def test_representative_im_site_reaches_legal_preview_without_creating_a_ledger(
     assert not result.get("buildableEnvelope")
 
 
+@pytest.mark.parametrize("dong_code", [None, DONG_CODE])
+def test_eum_restores_read_only_preview_and_preflight_on_vworld_outage(project, monkeypatch, dong_code):
+    from use_cases import chief_pod_preflight, parcel_pnu_resolution
+
+    setup_public_preview(monkeypatch, {})
+    monkeypatch.setattr(legal_pod, "is_hardened_environment", lambda: True)
+    monkeypatch.setattr(chief_pod_preflight, "is_hardened_environment", lambda: True)
+    monkeypatch.setattr(vworld, "resolve_legal_dong_code", lambda *a, **kw: dong_code)
+    monkeypatch.setattr(vworld, "fetch_parcel_by_pnu", lambda *a, **kw: (None, {"status": "error"}))
+    monkeypatch.setattr(intake_finalize, "vworld_configured", lambda _: True)
+    monkeypatch.setattr(intake_finalize, "geocode_address", lambda *a, **kw: (None, {"status": "error"}))
+    source_url = f"https://www.eum.go.kr/web/ar/lu/luLandDet.jsp?isNoScr=script&mode=search&pnu={PNU}"
+    queried = []
+
+    def public_address(address, *, timeout):
+        queried.append(address)
+        assert timeout <= 2.0
+        return {"pnu": PNU, "address": CADASTRAL_ADDRESS, "lotNumber": "123-45", "sourceUrl": source_url}, "resolved"
+
+    def planning_unavailable(self, parcels, **options):
+        assert options["allow_eum_land_use"] and parcels[0]["pnu"] == PNU
+        return {"diagnostics": [{"pnu": PNU, "connector": "land_use_planning", "status": "fetch_failed"}]}
+
+    monkeypatch.setattr(LandDataConnectorRouter, "fetch_records_for_parcels", planning_unavailable)
+    monkeypatch.setattr(parcel_pnu_resolution, "lookup_jibun_pnu", public_address)
+    starting = deepcopy(project)
+    batch = parcel_preview_batch("synthetic-im", project, {})
+    preview = legal_pod.run_legal_pod_use_case("synthetic-im", project, persist=False, parcel_batch=batch)
+    row = preview["parcelBatch"]["rows"][0]
+    assert (row["pnu"], row["pnuEvidenceScope"], row["status"]) == (PNU, "address_identity", "confirmed")
+    assert row["landUseStatus"] == "failed" and row["zoning"] is None
+    assert LOCATOR in row["sourceLocators"]
+    assert any(item.get("sourceUrl") == source_url for item in row["sourceLocators"])
+    assert not preview.get("buildableEnvelope")
+
+    projection = deepcopy(project)
+    confirmed, lookup = chief_pod_preflight._confirmed_parcels("synthetic-im", projection, allow_live=True)
+    assert confirmed == {PNU} and lookup["status"] == "checked"
+    # The in-memory receipt should preserve identity when zoning cannot be checked.
+    refreshed, _ = chief_pod_preflight._confirmed_parcels(
+        "synthetic-im", projection, allow_live=False, reviewed_pnus=frozenset(confirmed),
+    )
+    assert refreshed == confirmed
+    assert queried == [CANONICAL_ADDRESS, CANONICAL_ADDRESS]
+    assert project == starting
+
+
+def test_vworld_explicit_cadastral_conflict_does_not_become_eum_match(project, monkeypatch):
+    from use_cases import parcel_pnu_resolution
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An authoritative vacant or mismatched result cannot be replaced by fallback")
+
+    monkeypatch.setattr(parcel_pnu_resolution, "lookup_jibun_pnu", unexpected)
+    summary, _ = resolve_parcel_rows(
+        project, "synthetic-im", parcel_indexes={1}, allow_eum_address=True,
+        dong_code_resolver=lambda address: DONG_CODE, pnu_lookup=lambda pnu: {"status": "not_found"},
+    )
+    assert summary["resolvedCount"] == 0
+    assert summary["results"][0]["reason"] == "not_in_current_cadastre"
+
+
 @pytest.mark.parametrize("response", [
     {"pnu": PNU[:-1] + "6", "jibun": "123-46", "addr": CADASTRAL_ADDRESS[:-1] + "6"},
     {"pnu": PNU, "jibun": "123-45", "addr": "서울특별시 광진구 상봉동 123-45"},

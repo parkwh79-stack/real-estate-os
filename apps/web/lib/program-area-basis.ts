@@ -34,6 +34,10 @@ export type ProgramAreaBasis = {
     amountKrw: number | null;
     revision?: string | null;
     sourceLocator?: AreaSourceLocator | null;
+    drawingComparison?: {
+      planGrossFloorAreaSqm: number | null;
+      drawingMinusPlanSqm: number | null;
+    };
   };
 };
 

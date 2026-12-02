@@ -73,6 +73,8 @@ export function ProgramAreaBasisPanel({ basis, projectId, saved }: {
   const { land, construction } = basis;
   if (!land && !construction) return null;
   const source = construction?.sourceLocator;
+  const comparison = construction?.drawingComparison;
+  const difference = comparison?.drawingMinusPlanSqm;
   return <details className="rounded-lg border border-slate-200 bg-white p-4 text-sm" open>
     <summary className="cursor-pointer font-bold">{saved ? "저장된 계산의 면적 근거" : "사업수지 구성의 면적 근거"}</summary>
     <dl className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -85,6 +87,13 @@ export function ProgramAreaBasisPanel({ basis, projectId, saved }: {
             {source.fileName ?? "보관 도면"}
           </Link>{" · "}{construction.revision} · {source.location}
         </dd> : construction.grossFloorAreaSqm ? <dd className="text-slate-600">기존 건축계획 입력 · 도면 판본 미연결</dd> : null}
+        {comparison ? <dd className="mt-2 text-slate-600">
+          기존 건축계획 연면적 {format(comparison.planGrossFloorAreaSqm, "㎡")}
+          {difference === 0 ? " · 도면 면적과 일치" : null}
+          {difference != null && difference !== 0 ? <span className="block text-amber-800">
+            도면이 {Math.abs(difference) < 1 ? "1㎡ 미만" : format(Math.abs(difference), "㎡")} {difference > 0 ? "큼" : "작음"}. 판본과 면적 범위를 확인하세요.
+          </span> : null}
+        </dd> : null}
       </div> : null}
     </dl>
     {land?.parcels?.length ? <div className="mt-3 overflow-x-auto">

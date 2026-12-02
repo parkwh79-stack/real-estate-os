@@ -11,7 +11,8 @@ test("보관 도면으로 구성한 면적을 같은 저장 현금흐름에서 �
       { parcelIndex: 2, pnu: "1111010100100020000", excluded: true, ledgerAreaSqm: 100, includedAreaSqm: null, estimatedCostKrw: null },
     ] },
     construction: { kind: "drawing", grossFloorAreaSqm: drawing.grossFloorAreaSqm, revision: drawing.revision,
-      amountKrw: 1_800_500_000, sourceLocator: { archiveId, fileName: "사업 도면.pdf", location: drawing.location } },
+      amountKrw: 1_800_500_000, sourceLocator: { archiveId, fileName: "사업 도면.pdf", location: drawing.location },
+      drawingComparison: { planGrossFloorAreaSqm: 1_900.5, drawingMinusPlanSqm: -100 } },
   };
   const revenueBasis = {
     status: "estimated", amountKrw: 3_000_000_000, collectionBasis: "estimated_product_schedule",
@@ -56,6 +57,8 @@ test("보관 도면으로 구성한 면적을 같은 저장 현금흐름에서 �
   await page.reload();
   await expect(page.getByRole("link", { name: "사업 도면.pdf" })).toHaveAttribute("href", "/project/" + projectId + "/documents/review?archiveId=" + archiveId);
   await expect(page.getByText(/R2 · A-10 면적표/)).toBeVisible();
+  await expect(page.getByText(/기존 건축계획 연면적 1,901㎡/)).toBeVisible();
+  await expect(page.getByText(/도면이 100㎡ 작음/)).toBeVisible();
   await page.getByText("저장된 계산의 상품별 수입 근거", { exact: true }).click();
   const product = page.getByRole("row", { name: /84㎡ 일반분양/ });
   await expect(product).toContainText("3,000,000,000");

@@ -102,6 +102,8 @@ def test_program_area_drawing_uses_project_archive_and_survives_reopen(normalize
     assert prior.status_code == 200, prior.text
     preview = prior.json()
     assert preview["applied"] is False
+    comparison_basis = {"planGrossFloorAreaSqm": 1500, "drawingMinusPlanSqm": 300.5}
+    assert preview["programBreakdown"]["programAreaBasis"]["construction"]["drawingComparison"] == comparison_basis
     assert authority.row["feasibility_input"] == {"total_revenue": 3_000_000_000}
 
     applied = client.post(endpoint, json={"apply": True, "drawing": drawing, "options": {"construction_cost_per_sqm": 1_000_000}})
@@ -119,6 +121,7 @@ def test_program_area_drawing_uses_project_archive_and_survives_reopen(normalize
     basis = reopened["inputSnapshot"]["programAreaBasis"]
     assert basis["land"]["parcels"][1]["excluded"]
     assert basis["construction"]["revision"] == "R2"
+    assert basis["construction"]["drawingComparison"] == comparison_basis
     assert basis["construction"]["sourceLocator"] == {
         "archiveId": archive, "fileName": "건축 도면.pdf", "location": "A-10 면적표",
     }
@@ -134,6 +137,8 @@ def test_program_area_drawing_uses_project_archive_and_survives_reopen(normalize
     comparison = compare_cash_flow_runs(original, latest)
     assert original["inputSnapshot"]["programAreaBasis"]["construction"]["revision"] == "R2"
     assert latest["inputSnapshot"]["programAreaBasis"]["construction"]["revision"] == "R3"
+    assert original["inputSnapshot"]["programAreaBasis"]["construction"]["drawingComparison"] == comparison_basis
+    assert latest["inputSnapshot"]["programAreaBasis"]["construction"]["drawingComparison"]["drawingMinusPlanSqm"] == 250
     assert any(row["label"] == "토지·시공 면적 근거" for row in comparison["inputChanges"])
     assert next(row["delta"] for row in comparison["metrics"] if row["key"] == "totalProjectCost") == -50_500_000
 

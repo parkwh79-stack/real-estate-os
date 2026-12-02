@@ -123,4 +123,28 @@ def test_estimate_uses_drawing_not_regulatory_capacity_for_construction():
     drawing = {"grossFloorAreaSqm": 900.5, "revision": "R2", "sourceLocator": {"archiveId": "a" * 64, "location": "A-10"}}
     result = build_feasibility_from_program(project, options={"construction_cost_per_sqm": 1_000_000}, drawing=drawing)
     assert result["feasibilityInput"]["construction_cost"] == 900_500_000
-    assert result["programAreaBasis"]["construction"]["sourceLocator"] == drawing["sourceLocator"]
+    basis = result["programAreaBasis"]["construction"]
+    assert basis["sourceLocator"] == drawing["sourceLocator"]
+    assert basis["drawingComparison"] == {
+        "planGrossFloorAreaSqm": 211969,
+        "drawingMinusPlanSqm": -211068.5,
+    }
+    assert project["architectural_plan"]["gross_floor_area_sqm"] == 211969
+
+
+def test_drawing_comparison_does_not_infer_a_baseline_from_parcel_capacity():
+    project = {
+        "landLedger": {"parcels": [{"pnu": "1111010100100010000", "areaSqm": 500, "legalFar": 200}]},
+        "land": {"area_sqm": 500},
+    }
+    drawing = {"grossFloorAreaSqm": 1000, "revision": "R1", "sourceLocator": {"location": "A-10"}}
+    no_plan = build_feasibility_from_program(project, drawing=drawing)
+    assert no_plan["buildableEnvelope"]["farCountedGfaCapacitySqm"] == 1000
+    assert no_plan["programAreaBasis"]["construction"]["drawingComparison"] == {
+        "planGrossFloorAreaSqm": None,
+        "drawingMinusPlanSqm": None,
+    }
+    project["architectural_plan"] = {"gross_floor_area_sqm": "1,000"}
+    with_plan = build_feasibility_from_program(project, drawing=drawing)
+    assert with_plan["programAreaBasis"]["construction"]["drawingComparison"]["drawingMinusPlanSqm"] == 0
+    assert with_plan["feasibilityInput"]["construction_cost"] == no_plan["feasibilityInput"]["construction_cost"]

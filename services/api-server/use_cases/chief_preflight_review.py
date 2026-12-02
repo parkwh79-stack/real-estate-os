@@ -318,6 +318,7 @@ def _collect_public(
 ) -> dict[str, Any]:
     candidate_source = source if candidate_source is None else candidate_source
     identity = stable_digest({
+        "lookupContract": "parcel_address_sources_v2",
         "parcels": canonical_project_parcel_rows(candidate_source), "land": candidate_source.get("land"),
         "type": (source.get("project") or {}).get("type"),
         "market": source.get("market"), "landEvidence": source.get("landEvidence"),
@@ -332,6 +333,7 @@ def _collect_public(
     cadastral_matches = []
     checked, lookup = _confirmed_parcels(
         project_id, working, allow_live=True, cadastral_matches=cadastral_matches,
+        reviewed_pnus=frozenset(old.get("reviewedPnus") or []),
     )
     lookup["podKey"] = "land_legal"
     lookups = [lookup]
@@ -390,7 +392,7 @@ def _collect_public(
              if key in working and working.get(key) != source.get(key)}
     failed_now = any(row["status"] == "failed" for row in lookups)
     return {"inputHash": identity, "patch": patch, "lookups": lookups, "attempts": attempted + 1,
-            "landTasks": land_tasks,
+            "landTasks": land_tasks, "reviewedPnus": sorted(checked),
             "failureAttempts": int(old.get("failureAttempts") or 0) + 1 if failed_now else 0}
 
 
@@ -607,7 +609,10 @@ def run_chief_preflight_review(
                 queue.append({"podKey": target, "round": round_index + 1})
 
     _settle_collection_orders(work_state["workOrders"], public_state)
-    final = run_chief_pod_preflight(project_id, effective_source, workflow_track=track, allow_public_lookups=False)
+    final = run_chief_pod_preflight(
+        project_id, effective_source, workflow_track=track, allow_public_lookups=False,
+        reviewed_pnus=frozenset((public_state or {}).get("reviewedPnus") or []),
+    )
     if public_state:
         final["publicLookups"] = public_state["lookups"]
     deferred_public = [lookup for lookup in (public_state or {}).get("lookups") or []

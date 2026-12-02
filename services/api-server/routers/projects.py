@@ -257,6 +257,7 @@ from use_cases.covenant_monitoring import (
 )
 from use_cases.portfolio_monitoring import build_portfolio_monitoring
 from use_cases.map_intelligence import build_project_map_intelligence, project_map_parcels, resolve_and_attach_geometry
+from core.runtime_profile import is_hardened_environment
 from integrations.vworld import fetch_parcel_geometry_by_pnu, vworld_configured, vworld_status
 from agents.document_classifier_agent import (
     classify_document, intake_processing_types, read_intake_pdf_sample, sniff_intake_format,
@@ -5113,11 +5114,15 @@ def preview_project_parcel_map(project_id: str, request: Request, response: Resp
     index = batch.indexes[0]
     row = canonical_project_parcel_rows(project)[index - 1]
     pnu = parcel_pnu(row)
-    if not pnu and not manual and vworld_configured():
+    allow_eum_address = is_hardened_environment()
+    if not pnu and not manual and (vworld_configured() or allow_eum_address):
         from copy import deepcopy
 
         preview_project = deepcopy(project)
-        resolve_parcel_rows(preview_project, project_id, limit=1, parcel_indexes={index}, timeout_seconds=2.0)
+        resolve_parcel_rows(
+            preview_project, project_id, limit=1, parcel_indexes={index}, timeout_seconds=2.0,
+            allow_eum_address=allow_eum_address,
+        )
         row = canonical_project_parcel_rows(preview_project)[index - 1]
         pnu = parcel_pnu(row)
     if not pnu or pnu != input_data.get("pnu"):

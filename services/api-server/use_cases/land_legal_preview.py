@@ -201,13 +201,13 @@ def compact_land_legal_preview(result: dict[str, Any]) -> dict[str, Any]:
     compact["parcelBatch"] = {
         "parcelRevision": batch["parcelRevision"],
         "rows": [
-            _fields(row, "parcelIndex", "status", "landUseStatus", "pnu", "zoning", "districtUnitPlan")
+            _fields(row, "parcelIndex", "status", "landUseStatus", "pnu", "pnuEvidenceScope", "zoning", "districtUnitPlan")
             for row in rows.values()
         ],
     }
     compact["parcels"] = [
         {
-            **_fields(row, "parcelIndex", "parcelLabel", "pnu", "zoning", "districtUnitPlan"),
+            **_fields(row, "parcelIndex", "parcelLabel", "pnu", "pnuEvidenceScope", "zoning", "districtUnitPlan"),
             "sourceLocator": _fields(row.get("landUseSourceLocator") or {}, *PREVIEW_LOCATOR_KEYS),
             "sourceLocators": [
                 _fields(locator, *PREVIEW_LOCATOR_KEYS)
