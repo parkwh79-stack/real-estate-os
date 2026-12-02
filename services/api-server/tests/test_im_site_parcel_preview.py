@@ -293,7 +293,7 @@ def test_verified_scan_only_first_two_pages_feed_detached_preview(monkeypatch):
 
     def isolated(verified, number, directory, timeout, *, dpi):
         assert verified == content
-        assert 0 < timeout <= local_pdf_reading.MAX_PAGE_TIMEOUT_SECONDS and dpi == 240
+        assert 0 < timeout <= local_pdf_reading.MAX_PAGE_TIMEOUT_SECONDS and dpi == 220
         calls.append(number)
         text = f"사업 위치: {CANONICAL_ADDRESS}" if number == 2 else "부속 자료"
         return {
@@ -349,7 +349,7 @@ def test_ocr_uses_one_deadline_and_four_slots_without_retaining_text(monkeypatch
     assert candidates[0]["provenance"]["source"] == "document_ocr"
 
     def timeout_on_second(content, *, source_sha256, deadline, max_pages):
-        assert deadline == 124.0
+        assert deadline == 140.0
         return [(2, CANONICAL_ADDRESS)] if source_sha256 == "a" * 64 else None
 
     monkeypatch.setattr(local_pdf_reading, "read_verified_scan_page_text", timeout_on_second)

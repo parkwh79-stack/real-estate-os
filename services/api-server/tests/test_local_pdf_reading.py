@@ -211,7 +211,42 @@ def test_ocr_subprocess_uses_only_static_arguments_and_frames_data_on_stdin(monk
     directory = Path("models with spaces; --untrusted-option")
     content = b"%PDF-1.7\nunchanged source"
     assert reading._run_isolated_ocr(content, 2, directory, 1.0) == {"pageNumber": 2}
-    assert requests == [({"pageNumber": 2, "tessdataDir": str(directory)}, content, 1.0)]
+    assert reading._run_isolated_ocr(content, 2, directory, 1.0, dpi=220) == {"pageNumber": 2}
+    assert requests == [
+        ({"pageNumber": 2, "tessdataDir": str(directory)}, content, 1.0),
+        ({"pageNumber": 2, "tessdataDir": str(directory), "dpi": 220}, content, 1.0),
+    ]
+
+
+@pytest.mark.parametrize(("requested_dpi", "expected_dpi", "expected_language"), [
+    (None, 300, "kor+eng"),
+    (220, 220, "kor"),
+])
+def test_ocr_worker_selects_only_profile_language_and_dpi(
+    monkeypatch, language_data, requested_dpi, expected_dpi, expected_language,
+):
+    import io
+    from types import SimpleNamespace
+
+    def read_page(page, *, language, dpi, full, tessdata):
+        assert (dpi, language) == (expected_dpi, expected_language)
+        assert full and Path(tessdata) == language_data.resolve()
+        return page.get_textpage()
+
+    monkeypatch.setattr(fitz.Page, "get_textpage_ocr", read_page)
+    request = {"pageNumber": 1, "tessdataDir": str(language_data)}
+    if requested_dpi is not None:
+        request["dpi"] = requested_dpi
+    content = _pdf("native")
+    worker_input = json.dumps(request).encode("utf-8") + b"\n" + content
+    output = io.BytesIO()
+    monkeypatch.setattr(reading, "sys", SimpleNamespace(
+        platform="worker-contract-test",
+        stdin=SimpleNamespace(buffer=io.BytesIO(worker_input)),
+        stdout=SimpleNamespace(buffer=output),
+    ))
+    assert reading._worker_main() == 0
+    assert json.loads(output.getvalue())["fileSha256"] == hashlib.sha256(content).hexdigest()
 
 
 def test_ocr_worker_rejects_unbounded_or_malformed_stdin_before_loading_models(monkeypatch):
@@ -223,7 +258,9 @@ def test_ocr_worker_rejects_unbounded_or_malformed_stdin_before_loading_models(m
 
     monkeypatch.setattr(reading, "verified_tessdata_dir", reject_models)
     for request in (b"x" * (reading.MAX_WORKER_REQUEST_HEADER_BYTES + 1),
-                    b'{"pageNumber":"--eval","tessdataDir":"models"}\n%PDF'):
+                    b'{"pageNumber":"--eval","tessdataDir":"models"}\n%PDF',
+                    b'{"pageNumber":1,"tessdataDir":"models","dpi":240}\n%PDF',
+                    b'{"pageNumber":1,"tessdataDir":"models","language":"eng"}\n%PDF'):
         output = io.BytesIO()
         monkeypatch.setattr(reading, "sys", SimpleNamespace(
             platform="worker-contract-test",

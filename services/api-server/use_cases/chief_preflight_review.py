@@ -476,7 +476,7 @@ def run_chief_preflight_review(
     project_id: str, project_data: dict[str, Any], *, workflow_track: str | None = None,
     previous_state: dict[str, Any] | None = None, retry_failed: bool = False,
     allow_public_lookups: bool = True, max_rounds: int = 3, max_executions: int = 18,
-    time_budget_seconds: float = 36,
+    time_budget_seconds: float = 52,
 ) -> dict[str, Any]:
     """Review partial inputs with real Agents and reuse server-attested prior state."""
     started = monotonic()

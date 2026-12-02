@@ -27,7 +27,7 @@ SCHEMA_VERSION = "realytics-local-pdf-reading-v1"
 READER_POLICY_VERSION = "local-pdf-reading-300dpi-v1"
 MAX_SELECTED_PAGES = 3
 OCR_DPI = 300
-_SITE_ADDRESS_OCR_DPI = 240
+_SITE_ADDRESS_OCR_DPI = 220
 MAX_OCR_PIXELS = 12_000_000
 MAX_PAGE_TEXT_CHARS = 100_000
 MAX_PAGE_BLOCKS = 5_000
@@ -371,7 +371,8 @@ def _worker_main() -> int:
             page = pdf[number - 1]
             if _pixel_count(page, dpi) > MAX_OCR_PIXELS:
                 raise _OcrFailure("OCR_PAGE_PIXEL_LIMIT_EXCEEDED")
-            textpage = page.get_textpage_ocr(language="kor+eng", dpi=dpi, full=True, tessdata=str(directory))
+            language = "kor" if dpi == _SITE_ADDRESS_OCR_DPI else "kor+eng"
+            textpage = page.get_textpage_ocr(language=language, dpi=dpi, full=True, tessdata=str(directory))
             result = {"pageNumber": number, "fileSha256": hashlib.sha256(content).hexdigest(), **_page_content(page, textpage=textpage)}
         encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(encoded) > MAX_WORKER_RESPONSE_BYTES:
