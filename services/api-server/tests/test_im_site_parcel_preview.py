@@ -438,3 +438,13 @@ def test_fully_scanned_sources_take_ocr_slots_before_image_appendices(monkeypatc
     assert consulted == [scan1, scan2]
     assert result["address"] == CANONICAL_ADDRESS
     assert result["provenance"]["sourceDocumentId"] == scan2
+
+
+def test_ocr_address_mining_rejects_split_and_incomplete_lot_numbers():
+    from use_cases.address_mining import mine_addresses_from_text
+
+    for text in ("서울특별시 중랑구 상봉동 1  2", "서울특별시 중랑구 상봉동 107 -",
+                 "서울특별시 중랑구 상봉동 107-6 2"):
+        assert mine_addresses_from_text(text, from_ocr=True) == []
+    hits = mine_addresses_from_text("서울특별시 중랑구 상봉동 107-6\n2. 사업 개요", from_ocr=True)
+    assert [hit["address"] for hit in hits] == ["서울특별시 중랑구 상봉동 107-6"]

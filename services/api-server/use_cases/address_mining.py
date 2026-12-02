@@ -73,12 +73,17 @@ def normalize_address_match(match: re.Match) -> str:
     return " ".join(p for p in parts if p)
 
 
-def mine_addresses_from_text(text: str) -> List[Dict[str, str]]:
+def mine_addresses_from_text(text: str, *, from_ocr: bool = False) -> List[Dict[str, str]]:
     """All distinct jibun addresses found in text, in order of appearance."""
     found: List[Dict[str, str]] = []
     seen: set[str] = set()
     original = text or ""
-    for match in ADDRESS_RE.finditer(original.translate(_LOT_HYPHENS)):
+    scan_text = original.translate(_LOT_HYPHENS)
+    for match in ADDRESS_RE.finditer(scan_text):
+        # OCR can split a lot number (e.g. "1  2") or omit part of a
+        # hyphenated sub-lot. Never query a truncated prefix as its own lot.
+        if from_ocr and re.match(r"[ \t]*[-0-9]", scan_text[match.end("jibun"):]):
+            continue
         normalized = normalize_address_match(match)
         # Require at least si+dong+jibun; skip degenerate fragments.
         if not (match.group("si") and match.group("dong") and match.group("jibun")):
@@ -176,7 +181,7 @@ def _address_candidates(
                 "excerpt": hit["excerpt"],
             },
         }
-        for hit in mine_addresses_from_text(text)
+        for hit in mine_addresses_from_text(text, from_ocr=source == "document_ocr")
     ]
 
 
