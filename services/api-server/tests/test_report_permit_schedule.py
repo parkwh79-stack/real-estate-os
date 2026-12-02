@@ -1,5 +1,8 @@
 from copy import deepcopy
 from io import BytesIO
+import re
+
+import fitz
 
 from openpyxl import load_workbook
 import pytest
@@ -123,6 +126,17 @@ def test_permit_excel_preserves_requested_amounts_for_pending_inflows(permit_rep
     assert exported.status_code == 200, exported.text
     downloaded = client.get(f"{report_path}/exports/{exported.json()['export_id']}/download")
     assert downloaded.status_code == 200, downloaded.text
+    resumed = client.get(report_path).json()
+    assert "기준일 이후 예정 PF 인출" not in resumed["report"]["sections"]["permitScheduleComparison"]
+    assert "기준일 이후 예정 PF 인출" in resumed["report_display_markdown"]
+    pdf_exported = client.post(f"{report_path}/exports", json={"format": "pdf"})
+    assert pdf_exported.status_code == 200, pdf_exported.text
+    pdf = client.get(f"{report_path}/exports/{pdf_exported.json()['export_id']}/download")
+    assert pdf.status_code == 200, pdf.text
+    with fitz.open(stream=pdf.content, filetype="pdf") as document:
+        text = re.sub(r"\s+", "", "".join(page.get_text() for page in document))
+    assert text.count("예정인출일:2024-03-07일정:고정요청액(원):1,234상태:기준일이후/미계산") == 2
+    assert "예정인출일:2024-03-06일정:연동요청액(원):36,500" in text
     workbook = load_workbook(BytesIO(downloaded.content), read_only=True)
     try:
         rows = list(workbook["04_PF 인출 판단"].values)[1:]

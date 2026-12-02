@@ -8,7 +8,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from use_cases.cash_flow_comparison import content_hash
-from use_cases.report_permit_schedule import PERMIT_SCHEDULE_NOTE, PERMIT_SUMMARY_FIELDS
+from use_cases.report_permit_schedule import PERMIT_SCHEDULE_NOTE, PERMIT_SUMMARY_FIELDS, planned_operating_draws
 
 
 _XLSX_INTEGER_LIMIT = 10**15
@@ -215,26 +215,20 @@ def _write_draws(workbook, review, snapshot):
         ("검토안", "트랜치", "인출일", "인허가 연동", "요청액 (원)", "인출액 (원)", "판단", "조건 검토", "문서 · 근거 위치"),
         (14, 26, 16, 15, 23, 23, 25, 48, 64),
     )
-    selected = snapshot["permitScheduleSelection"]["operatingDraws"]
-    planned_amounts = {
-        (tranche["trancheId"], draw["date"]): draw["amount"]
-        for tranche in snapshot["assumptions"]["tranches"]
-        for draw in tranche["draws"]
-    }
-    shifted = {(item["trancheId"], item["baselineDate"]): item for item in review["movedDraws"]}
+    planned = planned_operating_draws(review, snapshot)
     bindings = {
         (item["trancheId"], item["drawDate"]): item
         for item in (snapshot.get("drawConditionReview") or {}).get("bindings", [])
     }
     for case, label in _CASES:
         decisions = {(item["trancheId"], item["date"]): item for item in review[case]["draws"]}
-        for item in selected:
+        for item in planned:
             tranche = item["trancheId"]
-            baseline_date = item["drawDate"]
-            move = shifted.get((tranche, baseline_date))
-            actual_date = move["revisedDate"] if move and case == "revised" else baseline_date
+            baseline_date = item["baselineDate"]
+            actual_date = item["revisedDate"] if case == "revised" else baseline_date
             decision = decisions.get((tranche, actual_date), {})
             if actual_date > review["asOfDate"]:
+                decision = {}
                 judgement = "기준일 이후 · 미계산"
             elif not decision:
                 judgement = "인출 결과 없음"
@@ -244,8 +238,8 @@ def _write_draws(workbook, review, snapshot):
                 judgement = "인출 반영"
             evidence = _draw_evidence(bindings.get((tranche, baseline_date), {}))
             row = _row(sheet, (
-                label, tranche, actual_date, "연동" if move else "고정",
-                decision.get("requested", planned_amounts.get((tranche, baseline_date))),
+                label, tranche, actual_date, "연동" if item["shifted"] else "고정",
+                decision.get("requested", item["requested"]),
                 decision.get("drawn"),
                 judgement, _condition_text(decision), evidence,
             ))

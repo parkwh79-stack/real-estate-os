@@ -15,6 +15,7 @@ from xml.sax.saxutils import escape as xml_escape
 class ReportExportAgent:
     supported_formats = {"markdown", "json", "html", "pdf", "docx", "xlsx"}
     _PDF_PAGE_WIDTH = 595
+    _PDF_PAGE_HEIGHT = 842
     _PDF_HORIZONTAL_MARGIN = 42
     _PDF_FONT_SIZE = 10
     _PDF_CID_WIDTH = 1000
@@ -218,6 +219,13 @@ class ReportExportAgent:
                     and isinstance(value, dict) else (meta, value) for meta, value in rows]
         permit_schedule = (report.get("sections") or {}).get("permitScheduleComparison")
         if permit_schedule:
+            permit_run = (report.get("calculationSnapshots") or {}).get("permit_schedule")
+            if permit_run:
+                from use_cases.report_permit_schedule import pending_operating_draws_section
+
+                pending = pending_operating_draws_section(permit_run)
+                if pending:
+                    permit_schedule = {**permit_schedule, "기준일 이후 예정 PF 인출": pending}
             rows.append(({"index": "부록", "key": "permitScheduleComparison", "title": "인허가 지연과 자금 부족 비교"},
                          permit_schedule))
         reconciliation = report.get("calculationReconciliation")
@@ -415,9 +423,8 @@ class ReportExportAgent:
 
     def _render_pdf(self, report_record: Dict[str, Any]) -> bytes:
         lines = self._plain_report_lines(report_record)
-        # The CID font declares /DW only: each UTF-16 code unit advances a full
-        # em, including Latin letters and spaces. Character-count width=86
-        # overflowed A4; derive the line budget from the emitted PDF geometry.
+        # The CID font declares a full-em advance for every UCS-2 code unit.
+        # Derive the line budget from the emitted PDF geometry.
         line_units = int(
             (self._PDF_PAGE_WIDTH - 2 * self._PDF_HORIZONTAL_MARGIN)
             / (self._PDF_FONT_SIZE * self._PDF_CID_WIDTH / 1000)
@@ -425,20 +432,17 @@ class ReportExportAgent:
         wrapped_lines: list[str] = []
         for line in lines:
             for paragraph in line.splitlines() or [""]:
-                for wrapped in textwrap.wrap(paragraph, width=line_units, replace_whitespace=False) or [""]:
-                    # A non-BMP character occupies two UTF-16 units. Preserve
-                    # its surrogate pair in one text operator when wrapping.
-                    chunk = ""
-                    used_units = 0
-                    for character in wrapped:
-                        units = len(character.encode("utf-16-be")) // 2
-                        if used_units + units > line_units:
-                            wrapped_lines.append(chunk)
-                            chunk = ""
-                            used_units = 0
-                        chunk += character
-                        used_units += units
-                    wrapped_lines.append(chunk)
+                # UCS-2 cannot encode supplementary characters. Surrogate
+                # pairs garble following text in readers, and the CMap omits
+                # the won sign and multiplication X. Keep the original report
+                # values and substitute legible text only for PDF rendering.
+                display_text = "".join(
+                    f"[U+{ord(character):04X}]"
+                    if ord(character) > 0xFFFF or character == "✕"
+                    else character
+                    for character in paragraph.replace("₩", "KRW ").replace("·", "/")
+                )
+                wrapped_lines.extend(textwrap.wrap(display_text, width=line_units, replace_whitespace=False) or [""])
 
         page_line_count = 50
         headings = {f"{meta.get('index', '')}. {meta.get('title', '')}"
@@ -469,7 +473,7 @@ class ReportExportAgent:
             )
             page_object_id = len(objects) + 1
             objects.append(
-                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {self._PDF_PAGE_WIDTH} 842] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_object_id} 0 R >>".encode("ascii")
+                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {self._PDF_PAGE_WIDTH} {self._PDF_PAGE_HEIGHT}] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_object_id} 0 R >>".encode("ascii")
             )
             page_refs.append(f"{page_object_id} 0 R")
 
@@ -496,7 +500,8 @@ class ReportExportAgent:
     @classmethod
     def _pdf_page_stream(cls, lines: list[str]) -> bytes:
         commands = ["BT", f"/F1 {cls._PDF_FONT_SIZE} Tf", "14 TL"]
-        y = 802
+        # Reserve room for the glyph ascent above the first baseline.
+        y = cls._PDF_PAGE_HEIGHT - cls._PDF_HORIZONTAL_MARGIN - cls._PDF_FONT_SIZE
         for line in lines:
             encoded = line.encode("utf-16-be").hex().upper()
             commands.append(f"1 0 0 1 {cls._PDF_HORIZONTAL_MARGIN} {y} Tm <{encoded}> Tj")

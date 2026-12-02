@@ -22,6 +22,7 @@ def test_pdf_renderer_reads_korean_text_and_values_instead_of_fallback_glyphs():
         for page in document:
             for x0, y0, x1, y1, *_ in page.get_text("blocks"):
                 assert x0 >= 34 and x1 <= page.rect.width - 34
+                assert y0 >= 34 and y1 <= page.rect.height - 34
             assert page.get_pixmap().width > 0
 
 
@@ -48,7 +49,6 @@ def _pdf_text_lines(pdf: bytes) -> list[str]:
     "월별 검토 계산은 비회전 대출과 만기 일시상환만 지원합니다. "
     "자기자본 투입과 이자 자본화 및 연체가산은 검토 대상에 포함하지 않습니다.",
     "원본 검증값: sha256:" + "0123456789abcdef" * 12,
-    "검토 이유: " + "𠮷지명🏢" * 25,
     "검토 이유:\t금융조건 미확인\n두 번째 줄: " + "원본 확인\t" * 20,
 ])
 def test_pdf_wraps_long_review_text_and_source_hash_inside_page_without_loss(text):
@@ -58,6 +58,26 @@ def test_pdf_wraps_long_review_text_and_source_hash_inside_page_without_loss(tex
 
     # Ignore only line-wrap whitespace; every substantive character must survive.
     assert re.sub(r"\s+", "", text) in re.sub(r"\s+", "", "".join(lines))
+
+
+def test_pdf_preserves_text_after_unsupported_cid_characters():
+    text = "필지 𠮷 지명, 🏢 사업지, ₩12,345원, ✕ 추가 검토 · 완료"
+    record = {
+        "title": "검토 초안",
+        "report": {
+            "sectionOrder": [{"key": "review", "title": "검토 근거", "index": 1}],
+            "sections": {"review": text},
+        },
+    }
+    agent = ReportExportAgent()
+    pdf = b64decode(agent.export(record, "pdf")["content"])
+
+    with fitz.open(stream=pdf, filetype="pdf") as document:
+        rendered = re.sub(r"\s+", "", "".join(page.get_text() for page in document))
+        expected = "필지 [U+20BB7] 지명, [U+1F3E2] 사업지, KRW 12,345원, [U+2715] 추가 검토 / 완료"
+        assert re.sub(r"\s+", "", expected) in rendered
+    assert text in agent.export(record, "markdown")["content"]
+    assert text in json.loads(agent.export(record, "json")["content"])["report"]["sections"]["review"]
 
 
 def test_pdf_preserves_all_long_review_lines_across_page_breaks():

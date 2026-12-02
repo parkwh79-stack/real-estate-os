@@ -69,6 +69,43 @@ def valid_permit_schedule_run(run: dict) -> bool:
     return True
 
 
+def planned_operating_draws(review: dict, snapshot: dict) -> list[dict]:
+    requested = {
+        (tranche["trancheId"], draw["date"]): draw["amount"]
+        for tranche in snapshot["assumptions"]["tranches"]
+        for draw in tranche["draws"]
+    }
+    shifted = {
+        (row["trancheId"], row["baselineDate"]): row["revisedDate"]
+        for row in review["movedDraws"]
+    }
+    rows = []
+    for selected in snapshot["permitScheduleSelection"]["operatingDraws"]:
+        tranche = selected["trancheId"]
+        baseline_date = selected["drawDate"]
+        key = (tranche, baseline_date)
+        rows.append({
+            "trancheId": tranche,
+            "baselineDate": baseline_date,
+            "revisedDate": shifted.get(key, baseline_date),
+            "shifted": key in shifted,
+            "requested": requested.get(key),
+        })
+    return rows
+
+
+def pending_operating_draws_section(run: dict) -> list[dict]:
+    review = run["resultSnapshot"]["permitScheduleReview"]
+    planned = planned_operating_draws(review, run["inputSnapshot"])
+    return [
+        {"검토안": label, "트랜치": row["trancheId"], "예정 인출일": row[date_key],
+         "일정": "연동" if row["shifted"] else "고정", "요청액(원)": row["requested"],
+         "상태": "기준일 이후 · 미계산"}
+        for label, date_key in (("기준안", "baselineDate"), ("지연안", "revisedDate"))
+        for row in planned if row[date_key] > review["asOfDate"]
+    ]
+
+
 def permit_schedule_section(run: dict) -> dict:
     source = run["inputSnapshot"]
     review = run["resultSnapshot"]["permitScheduleReview"]

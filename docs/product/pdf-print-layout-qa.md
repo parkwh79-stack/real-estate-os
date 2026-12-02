@@ -1,6 +1,6 @@
 # PDF Print Layout QA
 
-Updated: 2026-10-14
+Updated: 2026-12-02
 
 ## Scope
 
@@ -77,6 +77,23 @@ The PDF writer now uses the correctly named `HYGothic-Medium` CID font and a
 FontDescriptor. A raw UTF-16 text-operator check had not caught the previous Korean
 glyph fallback; regression coverage now also extracts and renders text with PyMuPDF.
 The actual-source six-page comparison draft was visually checked after the fix.
+The UCS-2 writer uses a code-point label such as [U+20BB7] for supplementary
+characters and the unmapped multiplication X. It renders the won sign as KRW
+and the middle-dot separator as a slash for consistent display.
+These PDF display substitutions preserve following text and amounts across
+readers. The saved report and other export formats retain the source characters.
+The first line also reserves space for the Korean font ascender within the
+34 pt printable boundary. The permit-delay appendix derives pending dates and
+requested amounts for both cases from the frozen calculation used by Excel.
+This presentation leaves the sealed report body and the saved result unchanged.
+
+Before approving a production reference, connect the comparison to the saved
+report export and make the reference and its review receipt available across
+Cloud Run instances. The orchestration preview uses temporary report metadata.
+At 150 DPI a different UUID alone can exceed the current pixel threshold on
+otherwise identical content. Reference lookup by project and template is
+already stable. Comparison also needs to account for those variable header
+values while checking the body and page geometry.
 
 ### 3. Execution in Test Suite
 Automated regression tests are fully integrated into our testing suite under `tests/test_visual_regression.py` and are checked alongside compiler and structural assertions.
