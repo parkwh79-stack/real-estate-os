@@ -181,7 +181,7 @@ test("an earlier PF approval can be renewed once the saved report PDF is verifie
     await route.fulfill({ json: response });
   });
   await page.goto(`/project/${projectId}/orchestration`, { waitUntil: "domcontentloaded" });
-  await expect(page.getByRole("link", { name: "보고서에서 발행용 PDF 검증" })).toHaveAttribute("href", `/project/${projectId}/report`, { timeout: 60_000 });
+  await expect(page.getByRole("link", { name: "보고서에서 발행용 PDF 검증" })).toHaveAttribute("href", `/project/${projectId}/report?reportId=saved-pf-report`, { timeout: 60_000 });
   await expect(page.getByRole("button", { name: "현재 PDF로 다시 승인" })).toHaveCount(0);
 
   verified = true;
@@ -191,4 +191,103 @@ test("an earlier PF approval can be renewed once the saved report PDF is verifie
   await expect(page.getByRole("link", { name: "보고서에서 발행용 PDF 검증" })).toHaveCount(0);
   await renew.click();
   await expect(page.getByRole("heading", { name: "Run Approved", exact: true })).toBeVisible();
+});
+
+
+test("the publication links keep the linked versions when a newer run and report exist", async ({ page }) => {
+  test.setTimeout(90_000);
+  const projectId = "publication-exact-selection";
+  const [oldRun, newRun] = ["linked-run", "newer-run"];
+  const [oldReport, newReport] = ["linked-report", "newer-report"];
+  const reportPath = "/project/" + projectId + "/report";
+  const runPath = "/project/" + projectId + "/orchestration";
+  const reportUrl = reportPath + "?reportId=" + oldReport + "&track=pf";
+  const runUrl = runPath + "?runId=" + oldRun + "&track=pf";
+  const openedReports: string[] = [];
+  let verified = false;
+  const metadata = [
+    { project_id: projectId, run_id: newRun, report_id: newReport, status: "draft", version: 2 },
+    { project_id: projectId, run_id: oldRun, report_id: oldReport, status: "draft", version: 1 },
+  ];
+
+  function run(runId: string) {
+    const older = runId === oldRun;
+    return {
+      run_id: runId, status: "completed_with_warnings", workflow: "PF review " + runId,
+      started_at: older ? "2026-12-01T01:00:00Z" : "2026-12-02T01:00:00Z",
+      step_count: 27, steps: [], errors: [], approvalStatus: "not_requested",
+      artifacts: {
+        reportRecord: { report_id: older ? oldReport : newReport, metadata: { complete: true, section_count: 20 } },
+        approvalReadinessGate: {
+          pass: false, status: "not_ready",
+          summary: { blockingIssueCount: 1, warningCount: 0, unresolvedHandoffReviewCount: 0, unresolvedRiskReviewCount: 0 },
+          gates: [], blockers: [], warnings: [], requiredActions: [],
+        },
+      },
+    };
+  }
+
+  await page.route("**/api/backend/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    let body: unknown = {};
+    if (path.endsWith("/auth/me")) body = {
+      authenticated: true,
+      user: { userId: "reviewer", role: "reviewer", status: "active", tenantId: "synthetic" },
+      session: { userId: "reviewer", tenantId: "synthetic" },
+      permissions: ["project:read", "project:review", "report:export"],
+    };
+    else if (path.endsWith("/workspace/context")) body = { projectId, projectMemory: { projectName: "발행 검증" }, pageData: {} };
+    else if (path.endsWith("/report-templates")) body = { templates: [] };
+    else if (path.endsWith("/deal-state-records")) body = { records: [] };
+    else if (path.endsWith("/cash-flow/comparison")) body = { availableRuns: [], comparisonHash: "a".repeat(64), selection: null };
+    else if (path.endsWith("/orchestrations")) body = [run(newRun), run(oldRun)];
+    else if (path.endsWith("/orchestrations/" + oldRun)) body = run(oldRun);
+    else if (path.endsWith("/orchestrations/" + newRun)) body = run(newRun);
+    else if (path.endsWith("/reports")) body = metadata;
+    else if (path.endsWith("/reports/" + oldReport + "/publication-pdf")) {
+      body = { status: verified ? "verified" : "reference_required", exportId: "linked-pdf", pdfSha256: "a".repeat(64), pageCount: 1 };
+    } else if (path.includes("/reports/")) {
+      const reportId = path.split("/").at(-1);
+      openedReports.push(reportId ?? "");
+      body = { ...metadata.find((row) => row.report_id === reportId), report: { title: reportId, sectionOrder: [], sections: {} } };
+    } else if (path.endsWith("/market-evidence") || path.endsWith("/snapshots")) body = [];
+    expect(request.method()).toBe("GET");
+    await route.fulfill({ json: body });
+  });
+
+  await page.goto(runUrl, { waitUntil: "domcontentloaded" });
+  const linkedRunHeading = page.getByRole("heading", { name: oldRun, exact: true });
+  await expect(linkedRunHeading).toBeVisible({ timeout: 60_000 });
+  const pdf = page.getByRole("link", { name: "보고서에서 발행용 PDF 검증" });
+  await expect(pdf).toHaveAttribute("href", reportUrl);
+  await pdf.click();
+  const version = page.getByLabel("검토할 보고서 버전");
+  await expect(version).toHaveValue(oldReport, { timeout: 60_000 });
+  verified = true;
+  await page.getByRole("button", { name: "PDF 상태 새로고침" }).click();
+  const approval = page.getByRole("link", { name: "PF 심사 승인 열기" });
+  await expect(approval).toHaveAttribute("href", runUrl);
+  await approval.click();
+  await expect(linkedRunHeading).toBeVisible({ timeout: 60_000 });
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(linkedRunHeading).toBeVisible();
+
+  await page.goto(reportPath + "?reportId=unavailable", { waitUntil: "domcontentloaded" });
+  await expect(page.getByText(/지정된 보고서를 열 수 없습니다/)).toBeVisible({ timeout: 60_000 });
+  await expect(version).toHaveValue("");
+  await expect(page.getByRole("button", { name: "최종 발행", exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "보고서 상태 새로고침" }).click();
+  await expect(page.getByText(/지정된 보고서를 열 수 없습니다/)).toBeVisible();
+  await expect(version).toHaveValue("");
+  await version.selectOption(oldReport);
+  await expect(version).toHaveValue(oldReport);
+
+  await page.goto(runPath + "?runId=unavailable", { waitUntil: "domcontentloaded" });
+  await expect(page.getByText(/지정된 PF 심사 실행을 열 수 없습니다/)).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText(/Select a run from the left/)).toBeVisible();
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(page.getByText(/지정된 PF 심사 실행을 열 수 없습니다/)).toBeVisible();
+  expect(openedReports).not.toContain(newReport);
+  expect(openedReports).not.toContain("unavailable");
 });

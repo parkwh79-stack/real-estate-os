@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useSearchParams } from "next/navigation";
 import {
   AlertCircle,
   ArrowLeft,
@@ -24,6 +24,8 @@ import {
   normalizeExecutionStatus,
 } from "../../../../components/ui/primitives";
 import { apiBase, authHeaders } from "../../../../lib/auth-client";
+import { isWorkflowTrack } from "../../../../lib/workflow-track";
+import { projectWorkspaceHref } from "../../../../lib/project-navigation";
 import { ProjectWorkspaceLink } from "../../../../components/layout/project-workspace-link";
 import {
   fetchDealStateRecordGroups,
@@ -226,10 +228,20 @@ type ReportSectionRow = {
 
 const EMPTY_GROUPS: DealStateGroups = { metrics: [], risks: [], evidence: [], assumptions: [] };
 
-export default function ReportPreviewPage() {
+export default function ReportPage() {
   const params = useParams<{ id: string }>();
-  const projectId = String(params.id);
+  const search = useSearchParams();
+  const requestedReportId = search.get("reportId");
+  const track = search.get("track");
+  return <ReportPreviewPage key={JSON.stringify([params.id, requestedReportId])} projectId={params.id}
+    requestedReportId={requestedReportId} track={isWorkflowTrack(track) ? track : undefined} />;
+}
 
+function ReportPreviewPage({ projectId, requestedReportId, track }: {
+  projectId: string;
+  requestedReportId: string | null;
+  track?: string;
+}) {
   const [project, setProject] = useState<ProjectResponse | null>(null);
   const [templates, setTemplates] = useState<ReportTemplate[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState("");
@@ -305,9 +317,14 @@ export default function ReportPreviewPage() {
     selectedReport, boundRun, boundRunApproval, selectedGate, selectedGatePass, publicationPdf.data?.status === "verified",
   );
 
-  const loadData = useCallback(async (preferredReportId?: string) => {
+  const loadData = useCallback(async (preferredReportId = requestedReportId ?? undefined) => {
     setLoading(true);
     setError(null);
+    if (preferredReportId !== undefined) {
+      setSelectedReportId("");
+      setReport(null);
+      setBoundRun(null);
+    }
     try {
       const [projectRes, templateRes, reportsRes, runsRes, recordGroups] = await Promise.all([
         fetch(`${apiBase}/projects/${projectId}`, { cache: "no-store", headers: authHeaders("web") }),
@@ -330,7 +347,13 @@ export default function ReportPreviewPage() {
       };
       const loadedRuns = Array.isArray(runBody) ? runBody : runBody.runs ?? runBody.orchestrations ?? [];
       const latestRunSummary = sortRuns(loadedRuns)[0];
-      const targetReport = loadedReports.find((item) => item.report_id === preferredReportId) ?? loadedReports[0] ?? null;
+      const targetReport = preferredReportId === undefined
+        ? loadedReports[0]
+        : loadedReports.find((item) => item.report_id === preferredReportId);
+      setReports(loadedReports);
+      if (preferredReportId !== undefined && !targetReport) {
+        setError("지정된 보고서를 열 수 없습니다. 저장 보고서 목록에서 검토할 버전을 선택하세요.");
+      }
 
       const latestRunDetail = latestRunSummary
         ? await fetchOrchestrationRun(projectId, latestRunSummary.run_id)
@@ -346,7 +369,6 @@ export default function ReportPreviewPage() {
 
       setProject((await projectRes.json()) as ProjectResponse);
       setTemplates(loadedTemplates);
-      setReports(loadedReports);
       setSelectedReportId(targetReport?.report_id ?? "");
       setPdfRevision((current) => current + 1);
       setReport(selectedDetail ? generatedResponseFromSavedReport(selectedDetail) : null);
@@ -359,7 +381,7 @@ export default function ReportPreviewPage() {
     } finally {
       setLoading(false);
     }
-  }, [projectId]);
+  }, [projectId, requestedReportId]);
 
   useEffect(() => {
     void loadData();
@@ -524,6 +546,7 @@ export default function ReportPreviewPage() {
                     disabled={selectingReport || publishing}
                     className="h-11 w-full rounded-lg border border-slate-200 bg-white px-3 pr-10 text-sm font-semibold text-slate-900 outline-none focus:border-slate-400 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                   >
+                    {!selectedReportId ? <option value="" disabled>보고서 버전 선택</option> : null}
                     {reports.map((item) => (
                       <option key={item.report_id} value={item.report_id}>
                         v{item.version ?? "-"} · {item.status === "published" ? "최종 발행" : "분석용 초안"} · {formatDateTime(item.created_at)}
@@ -595,10 +618,12 @@ export default function ReportPreviewPage() {
           )}
 
           {publicationPdfEnabled ? <PublicationPdfPanel pdf={publicationPdf} disabled={loading || selectingReport || publishing} /> : null}
-          {selectedReport?.status === "draft" && publicationPdf.data?.status === "verified" && (boundRunApproval !== "approved" || selectedGatePass !== true)
-            ? <ProjectWorkspaceLink projectId={projectId} path="orchestration" className="mt-3 inline-block text-xs font-bold text-blue-700 hover:underline dark:text-blue-300">
-              PF 심사 승인 열기
-            </ProjectWorkspaceLink> : null}
+          {selectedReport?.status === "draft" && selectedReport.run_id && publicationPdf.data?.status === "verified"
+            && (boundRunApproval !== "approved" || selectedGatePass !== true)
+            ? <Link href={{ pathname: projectWorkspaceHref(projectId, "orchestration"), query: { runId: selectedReport.run_id, ...(track ? { track } : {}) } }}
+                className="mt-3 inline-block text-xs font-bold text-blue-700 hover:underline dark:text-blue-300">
+                PF 심사 승인 열기
+              </Link> : null}
           <button
             type="button"
             onClick={publishReport}

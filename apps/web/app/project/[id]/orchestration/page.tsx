@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import { useParams } from "next/navigation";
+import Link from "next/link";
+import { useParams, useSearchParams } from "next/navigation";
 import {
   AlertCircle,
   ArrowLeft,
@@ -24,6 +25,8 @@ import {
 import { apiBase, authHeaders, getStoredAuthSession } from "../../../../lib/auth-client";
 import { OrchestrationToolbar } from "../../../../components/orchestration/orchestration-toolbar";
 import { ProjectWorkspaceLink } from "../../../../components/layout/project-workspace-link";
+import { isWorkflowTrack } from "../../../../lib/workflow-track";
+import { projectWorkspaceHref } from "../../../../lib/project-navigation";
 import { publicationRequestError } from "../report/publication-pdf";
 
 interface RunSummary {
@@ -923,9 +926,20 @@ function rateOrUndefined(value: string) {
   return parsed > 1 ? parsed / 100 : parsed;
 }
 
-export default function ProjectOrchestrationPage() {
+export default function OrchestrationPage() {
   const params = useParams<{ id: string }>();
-  const projectId = params.id;
+  const search = useSearchParams();
+  const requestedRunId = search.get("runId");
+  const track = search.get("track");
+  return <ProjectOrchestrationPage key={JSON.stringify([params.id, requestedRunId])} projectId={params.id}
+    requestedRunId={requestedRunId} track={isWorkflowTrack(track) ? track : undefined} />;
+}
+
+function ProjectOrchestrationPage({ projectId, requestedRunId, track }: {
+  projectId: string;
+  requestedRunId: string | null;
+  track?: string;
+}) {
   const [project, setProject] = useState<ProjectResponse>({});
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [selectedRun, setSelectedRun] = useState<OrchestrationRun | null>(null);
@@ -1067,8 +1081,9 @@ export default function ProjectOrchestrationPage() {
     ]);
   }, [loadAssumptionOverrides, loadLandEvidence, loadMarketEvidence, loadRestructuringCures, loadRunDetail]);
 
-  const loadRuns = useCallback(async (preferredRunId?: string) => {
+  const loadRuns = useCallback(async (preferredRunId = requestedRunId ?? undefined) => {
     setError(null);
+    if (preferredRunId !== undefined) setSelectedRun(null);
     const [projectRes, runsRes] = await Promise.all([
       fetch(`${apiBase}/projects/${projectId}`, { cache: "no-store", headers: authHeaders("web") }),
       fetch(`${apiBase}/projects/${projectId}/orchestrations`, { cache: "no-store", headers: authHeaders("web") }),
@@ -1082,13 +1097,16 @@ export default function ProjectOrchestrationPage() {
     setProject(projectData);
     setRuns(runData);
 
-    const targetRun = preferredRunId
-      ? runData.find((run) => run.run_id === preferredRunId)
-      : [...runData].sort((a, b) => b.started_at.localeCompare(a.started_at))[0];
+    const targetRun = preferredRunId === undefined
+      ? [...runData].sort((a, b) => b.started_at.localeCompare(a.started_at))[0]
+      : runData.find((run) => run.run_id === preferredRunId);
 
     if (targetRun) {
       await selectRun(targetRun.run_id);
     } else {
+      if (preferredRunId !== undefined) {
+        setError("지정된 PF 심사 실행을 열 수 없습니다. 실행 이력에서 검토할 실행을 선택하세요.");
+      }
       setSelectedRun(null);
       setMarketEvidence([]);
       await Promise.all([
@@ -1098,7 +1116,15 @@ export default function ProjectOrchestrationPage() {
       ]);
     }
     await loadSnapshots(targetRun ? `snapshot-${targetRun.run_id}` : undefined);
-  }, [loadAssumptionOverrides, loadLandEvidence, loadRestructuringCures, loadSnapshots, projectId, selectRun]);
+  }, [loadAssumptionOverrides, loadLandEvidence, loadRestructuringCures, loadSnapshots, projectId, requestedRunId, selectRun]);
+
+  function refreshSelectedRun() {
+    if (loading || approving) return;
+    setLoading(true);
+    void loadRuns(selectedRun?.run_id)
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : "PF 심사 실행을 불러오지 못했습니다."))
+      .finally(() => setLoading(false));
+  }
 
   useEffect(() => {
     let active = true;
@@ -1575,7 +1601,8 @@ export default function ProjectOrchestrationPage() {
         <div className="flex gap-2">
           <button
             type="button"
-            onClick={() => void loadRuns(selectedRun?.run_id)}
+            onClick={refreshSelectedRun}
+            disabled={loading || approving}
             className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
           >
             <RefreshCw className="h-4 w-4" />
@@ -1595,7 +1622,7 @@ export default function ProjectOrchestrationPage() {
 
       <OrchestrationToolbar
         projectId={projectId}
-        onRefresh={() => void loadRuns(selectedRun?.run_id)}
+        onRefresh={refreshSelectedRun}
       />
 
       {error ? (
@@ -1677,6 +1704,8 @@ export default function ProjectOrchestrationPage() {
 
                   <ApprovalPanel
                     projectId={projectId}
+                    reportId={selectedRun.artifacts.reportRecord?.report_id}
+                    track={track}
                     approval={selectedRun.approval}
                     needsPdfReview={needsPdfReview}
                     requiresUpdatedPdfApproval={selectedRun.publicationPdfApprovalCurrent === false}
@@ -3869,6 +3898,8 @@ function isUnresolvedRisk(risk: RiskRegisterRisk) {
 
 function ApprovalPanel({
   projectId,
+  reportId,
+  track,
   approval,
   needsPdfReview,
   requiresUpdatedPdfApproval,
@@ -3883,6 +3914,8 @@ function ApprovalPanel({
   onApprove,
 }: {
   projectId: string;
+  reportId?: string;
+  track?: string;
   approval: RunSummary["approval"];
   needsPdfReview: boolean;
   requiresUpdatedPdfApproval: boolean;
@@ -3918,11 +3951,12 @@ function ApprovalPanel({
         <UserCheck className="h-5 w-5 text-slate-700 dark:text-slate-200" />
         <h3 className="font-bold text-slate-950 dark:text-white">Run Approval</h3>
       </div>
-      {needsPdfReview ? (
-        <ProjectWorkspaceLink projectId={projectId} path="report" className="mt-3 inline-flex items-center gap-1 text-sm font-bold text-blue-700 hover:underline dark:text-blue-300">
+      {needsPdfReview && reportId ? (
+        <Link href={{ pathname: projectWorkspaceHref(projectId, "report"), query: { reportId, ...(track ? { track } : {}) } }}
+          className="mt-3 inline-flex items-center gap-1 text-sm font-bold text-blue-700 hover:underline dark:text-blue-300">
           보고서에서 발행용 PDF 검증
           <ArrowRight className="h-4 w-4" />
-        </ProjectWorkspaceLink>
+        </Link>
       ) : null}
       {requiresUpdatedPdfApproval ? (
         <p className="mt-3 text-sm font-semibold text-amber-800 dark:text-amber-300">

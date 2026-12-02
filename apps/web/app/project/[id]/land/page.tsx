@@ -70,7 +70,9 @@ type PreviewParcelRow = {
   address?: string;
   pnu?: string | null;
   status: "confirmed" | "ambiguous" | "not_queried" | "failed";
+  parcelScope?: "representative_address";
   pnuEvidenceScope?: "address_identity";
+  sourceLocators?: Array<{ pageNumber?: number }>;
   landUseStatus: "confirmed" | "not_queried" | "failed";
   zoning?: string | null;
   districtUnitPlan?: string | null;
@@ -259,6 +261,8 @@ export default function LandAnalysisPage() {
   const [manualPnuError, setManualPnuError] = useState<string | null>(null);
   const [visibleParcelLimit, setVisibleParcelLimit] = useState(120);
   const pendingPreview = useRef<AbortController | null>(null);
+  const previewAttempted = useRef(false);
+  const focusPreviewResult = useRef(false);
   const [selectedParcelKey, setSelectedParcelKey] = useState<string | null>(null);
   const activeProject = useRef(projectId);
   const reviewDirty = useRef(false);
@@ -267,6 +271,7 @@ export default function LandAnalysisPage() {
   const previewHeading = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
+    if (activeProject.current !== projectId) previewAttempted.current = false;
     activeProject.current = projectId;
     reviewDirty.current = false;
     setContext(null);
@@ -276,6 +281,8 @@ export default function LandAnalysisPage() {
     setMessage(null);
     setError(null);
     setLegalPreview(null);
+    setManualPnuText("");
+    setManualPnuError(null);
     setSelectedParcelKey(null);
     setVisibleParcelLimit(120);
     return () => pendingPreview.current?.abort();
@@ -335,7 +342,7 @@ export default function LandAnalysisPage() {
 
   const hasPreview = Boolean(preview);
   useEffect(() => {
-    if (hasPreview) previewHeading.current?.focus();
+    if (hasPreview && focusPreviewResult.current) previewHeading.current?.focus();
   }, [hasPreview]);
 
   async function saveReview() {
@@ -371,6 +378,10 @@ export default function LandAnalysisPage() {
     pnuValidation.parcelCount,
     hasParcelList ? parcels.length : pageData.landLedger && !Object.keys(landLedger).length ? 0 : null,
   );
+  const hasPreviewSource = (confirmedCount(
+    activeContext?.pageData?.sourceDocumentSummary?.count, activeContext?.projectMemory?.sourceDocumentCount,
+  ) ?? 0) > 0 || (typeof land.address === "string" && Boolean(land.address.trim()));
+  const automaticPreviewEligible = parcelCount === 0 && hasPreviewSource;
   const pnuCount = ledgerUnavailable ? null : confirmedCount(
     pnuValidation.pnuCount, summary.pnuCount, hasParcelList ? parcels.filter(parcelPnu).length : null,
   );
@@ -388,7 +399,9 @@ export default function LandAnalysisPage() {
     ? "retry" : parcelCount === 0 ? "upload" : (missingPnuCount ?? 0) > 0 ? "pnu" : "preview";
   const nextAction = {
     retry: "저장된 필지와 PNU 상태를 다시 불러오세요.",
-    upload: "토지조서를 추가하거나 PNU로 필지 검토를 시작하세요.",
+    upload: hasPreviewSource
+      ? "보관 자료에서 대표 필지를 확인합니다. 전체 사업 부지는 토지조서를 추가해 확인하세요."
+      : "토지조서를 추가하거나 PNU로 필지 검토를 시작하세요.",
     pnu: `PNU를 확인할 필지가 ${formatCount(missingPnuCount, "필지")} 있습니다.`,
     preview: "필지별 증빙을 확인하고 용도와 인허가 조건을 미리 검토하세요.",
   }[primaryAction];
@@ -420,7 +433,9 @@ export default function LandAnalysisPage() {
     }
   }
 
-  async function runLandPod(request: PreviewRequest = {}, continueAll = !request.parcelIndexes) {
+  const runLandPod = useCallback(async (request: PreviewRequest = {}, continueAll = !request.parcelIndexes, focusResult = true) => {
+    previewAttempted.current = true;
+    focusPreviewResult.current = focusResult;
     pendingPreview.current?.abort();
     const controller = new AbortController();
     pendingPreview.current = controller;
@@ -467,7 +482,12 @@ export default function LandAnalysisPage() {
         if (activeProject.current === projectId) setRunning(null);
       }
     }
-  }
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!automaticPreviewEligible || loading || loadError || running || previewAttempted.current) return;
+    void runLandPod({}, false, false);
+  }, [automaticPreviewEligible, loading, loadError, running, runLandPod]);
 
   function submitManualPnus() {
     const pnus = [...new Set(manualPnuText.trim().split(/[\s,]+/).filter(Boolean))];
@@ -536,7 +556,8 @@ export default function LandAnalysisPage() {
                 ) : null}
                 <button type="button" onClick={() => void runLandPod()} disabled={running !== null || loading} className={actionClass(primaryAction === "preview" || primaryAction === "pnu")}>
                   {running === "pod" ? <Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" /> : <FileSearch className="h-4 w-4" aria-hidden="true" />}
-                  {running === "pod" ? "필지·인허가 조회 중…" : "토지·인허가 미리보기"}
+                  {running === "pod" ? "필지·인허가 조회 중…"
+                    : automaticPreviewEligible && (error || preview) ? "필지 미리보기 다시 조회" : "토지·인허가 미리보기"}
                 </button>
                 {running === "pod" && !preview ? (
                   <button type="button" onClick={pauseLandPod} className={actionClass(false)}>필지 조회 중지</button>
@@ -544,14 +565,66 @@ export default function LandAnalysisPage() {
               </div>
             </div>
             <dl className="grid grid-cols-2 gap-x-4 gap-y-3 border-t border-re-border bg-re-subtle px-4 py-3 sm:flex sm:flex-wrap sm:gap-x-8 sm:px-5">
-              <SummaryItem label="토지조서 필지" value={parcelCount === 0 ? "등록 자료 없음" : formatCount(parcelCount, "필지")} />
-              <SummaryItem label="PNU 확보" value={pnuLabel} />
-              <SummaryItem label="토지 증빙" value={landEvidenceUnavailable ? "조회 불가" : formatCount(evidenceCount)} />
+              <SummaryItem label="원장에 저장된 필지" value={parcelCount === 0 ? "등록 자료 없음" : formatCount(parcelCount, "필지")} />
+              <SummaryItem label="저장된 PNU" value={pnuLabel} />
+              <SummaryItem label="저장된 토지 증빙" value={landEvidenceUnavailable ? "조회 불가" : formatCount(evidenceCount)} />
             </dl>
           </section>
 
+          <Panel title="토지·인허가 검토" titleRef={previewHeading}>
+            {running === "pod" && !preview ? (
+              <p role="status" className="mb-3 text-sm text-re-secondary">필지와 공공 토지이용 정보를 확인하는 중입니다.</p>
+            ) : null}
+            {preview ? (
+              <p className="mb-3 text-sm text-re-secondary">
+                {preview.request.pnus
+                  ? "직접 입력한 PNU로 만든 임시 토지조서입니다. 계약금액과 등기 정보는 별도 근거가 필요합니다."
+                  : "화면 전용 예비 검토입니다. 예비 검토에서 확인한 필지는 위의 저장된 원장과 별도로 표시됩니다."}
+              </p>
+            ) : running !== "pod" ? (
+              <p className="mb-3 text-sm text-re-secondary">{automaticPreviewEligible && error
+                ? "미리보기를 완료하지 못했습니다. 다시 조회하거나 PNU를 직접 입력하세요."
+                : "미리보기에서 필지와 용도지역을 확인하고, 인허가 근거를 살펴볼 수 있습니다."}</p>
+            ) : null}
+            {previewBatch?.totalParcels === 0 ? (
+              <p role="status" className="mb-3 rounded-re-control border border-re-border bg-re-subtle p-3 text-sm text-re-secondary">
+                보관 자료와 사업 주소에서 일치하는 필지를 찾지 못했습니다. 지번이 적힌 자료를 추가하거나 PNU를 직접 입력하세요.
+              </p>
+            ) : null}
+            {previewSession && previewBatch && previewBatch.totalParcels > 0 ? (
+              <ParcelPreviewResults projectId={projectId} session={previewSession} batch={previewBatch} mapUrl={mapUrl}
+                storedPnus={new Set(parcels.map(parcelPnu).filter((pnu): pnu is string => Boolean(pnu)))}
+                manualPnus={preview?.request.pnus}
+                busy={running !== null || loading} onRequest={(request) => void runLandPod(request)}
+                onPause={running === "pod" ? pauseLandPod : undefined}
+                onRefreshBatch={supersededBatch && preview ? () => void runLandPod({ ...preview.request, parcelRevision: previewBatch.parcelRevision }, false) : undefined}
+                onSelectBatch={(active) => setLegalPreview((current) => current ? { ...current, active } : null)} />
+            ) : null}
+            {preview ? (
+              <details className="mb-4 rounded-re-control border border-re-border p-3" open={!previewBatch ? true : undefined}>
+                <summary className="cursor-pointer text-sm font-semibold text-re-text">인허가 경로·높이 근거</summary>
+                <div className="mt-3">
+                  {typeof legalIntelligence.verifiedReferenceCount === "number" ? (
+                    <p className="mb-3 text-sm font-medium text-re-secondary">
+                      {legalIntelligence.verifiedReferenceCount > 0 ? `검증된 법령·조례 근거 ${legalIntelligence.verifiedReferenceCount}건` : "검증된 법령·조례 원문 근거 미확보"}
+                    </p>
+                  ) : null}
+                  <PermitHeightReview analysis={legalAnalysis} />
+                </div>
+              </details>
+            ) : null}
+            <LandLegalSummaryActions key={`${projectId}:${preview?.previewHash ?? ""}`} projectId={projectId} previewHash={preview?.previewHash} analysis={legalAnalysis} disabled={running !== null || loading || supersededBatch}
+              batch={previewBatch ? {
+                parcelRevision: previewBatch.parcelRevision,
+                ...(preview?.request.pnus ? { pnus: preview.request.pnus }
+                  : preview?.request.parcelIndexes ? { reviewedParcelIndexes: preview.request.parcelIndexes } : { parcelOffset: preview?.request.parcelOffset ?? 0 }),
+                rows: previewBatch.rows.filter((row) => row.status === "confirmed" && row.pnu),
+              } : undefined} />
+            <Link href={intakeUrl} className="mt-3 inline-block text-sm font-semibold text-re-action underline">토지이용계획·인허가 자료 입력</Link>
+          </Panel>
+
           {activeContext && !loadError ? (
-            <details className="group rounded-re-panel border border-re-border bg-re-surface shadow-re-panel" open={parcelCount === 0 ? true : undefined}>
+            <details className="group rounded-re-panel border border-re-border bg-re-surface shadow-re-panel" open={parcelCount === 0 && !hasPreviewSource ? true : undefined}>
               <summary className="flex min-h-12 cursor-pointer items-center gap-2 px-4 py-3 text-sm font-semibold text-re-text sm:px-5">
                 <MapPin className="h-4 w-4 text-re-action" aria-hidden="true" />PNU로 필지·인허가 확인
               </summary>
@@ -604,43 +677,6 @@ export default function LandAnalysisPage() {
               ) : null}
             </Panel>
           ) : null}
-
-          <Panel title="토지·인허가 검토" titleRef={previewHeading}>
-            {preview ? (
-              <>
-                <p className="mb-3 text-sm text-re-secondary">
-                  {preview.request.pnus
-                    ? "직접 입력한 PNU로 만든 임시 토지조서입니다. 계약금액과 등기 정보는 별도 근거가 필요합니다."
-                    : "화면 전용 예비 검토입니다. 새로고침하면 사라집니다."}
-                </p>
-                {typeof legalIntelligence.verifiedReferenceCount === "number" ? (
-                  <p className="mb-3 text-sm font-medium text-re-secondary">
-                    {legalIntelligence.verifiedReferenceCount > 0 ? `검증된 법령·조례 근거 ${legalIntelligence.verifiedReferenceCount}건` : "검증된 법령·조례 원문 근거 미확보"}
-                  </p>
-                ) : null}
-                <PermitHeightReview analysis={legalAnalysis} />
-              </>
-            ) : (
-              <p className="text-sm text-re-secondary">미리보기를 실행하면 계획 용도에 따른 인허가 경로와 필지별 높이 근거를 확인할 수 있습니다.</p>
-            )}
-            {previewSession && previewBatch ? (
-              <ParcelPreviewResults projectId={projectId} session={previewSession} batch={previewBatch} mapUrl={mapUrl}
-                storedPnus={new Set(parcels.map(parcelPnu).filter((pnu): pnu is string => Boolean(pnu)))}
-                manualPnus={preview?.request.pnus}
-                busy={running !== null || loading} onRequest={(request) => void runLandPod(request)}
-                onPause={running === "pod" ? pauseLandPod : undefined}
-                onRefreshBatch={supersededBatch && preview ? () => void runLandPod({ ...preview.request, parcelRevision: previewBatch.parcelRevision }, false) : undefined}
-                onSelectBatch={(active) => setLegalPreview((current) => current ? { ...current, active } : null)} />
-            ) : null}
-            <LandLegalSummaryActions key={`${projectId}:${preview?.previewHash ?? ""}`} projectId={projectId} previewHash={preview?.previewHash} analysis={legalAnalysis} disabled={running !== null || loading || supersededBatch}
-              batch={previewBatch ? {
-                parcelRevision: previewBatch.parcelRevision,
-                ...(preview?.request.pnus ? { pnus: preview.request.pnus }
-                  : preview?.request.parcelIndexes ? { reviewedParcelIndexes: preview.request.parcelIndexes } : { parcelOffset: preview?.request.parcelOffset ?? 0 }),
-                rows: previewBatch.rows.filter((row) => row.status === "confirmed" && row.pnu),
-              } : undefined} />
-            <Link href={intakeUrl} className="mt-3 inline-block text-sm font-semibold text-re-action underline">토지이용계획·인허가 자료 입력</Link>
-          </Panel>
 
           <Panel title="계약·수지 금액 대사">
             <p className="mb-3 text-sm text-re-secondary">저장된 원본 금액과 차액을 대조하는 검토입니다.</p>
@@ -908,10 +944,15 @@ function ParcelPreviewResults({ projectId, session, batch, mapUrl, storedPnus, m
             let sourceHost = "";
             try { if (source?.sourceUrl) sourceHost = new URL(source.sourceUrl).hostname; } catch { /* Unstructured locators stay text-only. */ }
             const sourceName = source?.sourceName || sourceHost || (source ? "공공자료 연결" : "공식 출처 미확인");
+            const sourcePage = row.sourceLocators?.find(({ pageNumber }) => typeof pageNumber === "number" && pageNumber > 0)?.pageNumber;
             return (
               <li key={row.parcelIndex} className="flex flex-wrap items-start justify-between gap-2 p-3">
                 <div className="min-w-0 space-y-1 text-xs leading-5 text-re-secondary">
-                  <p className="break-words text-sm font-bold text-re-text">{displayText(row.address ?? row.parcelLabel, `필지 ${row.parcelIndex}`)}</p>
+                  <p className="break-words text-sm font-bold text-re-text">
+                    {row.parcelScope === "representative_address" ? "대표 필지 · " : ""}
+                    {displayText(row.address ?? row.parcelLabel, `필지 ${row.parcelIndex}`)}
+                  </p>
+                  {sourcePage ? <p>보관 자료 {sourcePage}쪽에서 주소 확인</p> : null}
                   <p>{row.pnuEvidenceScope === "address_identity" ? "토지이음 주소로 PNU 확인" : PNU_PREVIEW_LABEL[row.status]}{pnu ? ` · ${pnu}` : ""} · {LAND_USE_PREVIEW_LABEL[row.landUseStatus]}</p>
                   {pnu && row.pnuEvidenceScope === "address_identity" ? (
                     <a href={`https://www.eum.go.kr/web/ar/lu/luLandDet.jsp?isNoScr=script&mode=search&pnu=${pnu}`}

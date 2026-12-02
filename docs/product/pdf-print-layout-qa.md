@@ -98,6 +98,22 @@ The first line also reserves space for the Korean font ascender within the
 requested amounts for both cases from the frozen calculation used by Excel.
 This presentation leaves the sealed report body and the saved result unchanged.
 
+### 첫 실사업 발행 확인 순서
+
+1. 실제 사업의 기준안을 정한다. 보관 원본의 버전·시트·셀과 단위를 검토하고,
+   동일한 입력 버전에서 기준 계산을 저장한다. 대출금액·금리·상환순위는 약정서를
+   대조한다. 원본에 있는 계획값은 약정 증빙과 구분한다.
+2. 전 필지의 편입 범위, PNU, 기준연도 공시지가, 등기·권리제한, 취득·잔금 근거를
+   토지 원장과 대사한다. 토지이음 미리보기 결과에는 대표 필지와 공식 열람 출처가
+   표시된다. 이 결과만으로 전체 사업부지의 권원·담보·인허가를 확정하지 않는다.
+3. 정식 PF 실행을 저장하고, 실행 상세의 자료 품질·수치 대사·법률 근거·위험 검토
+   차단 사유를 확인한다. 발행 대상은 이 실행에 연결된 보고서다.
+4. 보고서와 PF 승인 화면을 오갈 때 링크가 같은 저장 실행과 보고서 버전을 열어야
+   한다. 요청한 ID를 조회할 수 없으면 안내를 표시하고, 사용자가 다른 실행이나
+   보고서를 직접 선택한다.
+5. 담당자는 발행용 PDF 전 페이지를 열어 원본·표·출처를 확인하고 검토를 기록한다.
+   요청자와 다른 권한 있는 승인 담당자가 PF를 승인한 뒤 발행한다. 공식 파일을
+   다시 내려받아 검토 때 기록한 SHA-256과 일치하는지 대조한다.
 ### 3. Automated validation
 
 The candidate tests cover A4 rendering, a changed report number/version, a

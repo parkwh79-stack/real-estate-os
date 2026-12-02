@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 test("land preview continues, retries unresolved parcels and saves only the selected current batch", async ({ page }) => {
   const projectId = "parcel-review-sample";
@@ -170,4 +170,92 @@ test("manual PNU creates a temporary land ledger and saves only an explicit sele
   await page.getByRole("button", { name: "선택 항목만 저장", exact: true }).click();
   await expect(page.getByText("저장한 예비 검토 1")).toBeVisible();
   expect(saves).toEqual([{ pnus: [pnu], parcelRevision: revision, sections: ["permit"], parcelIndexes: [], expectedPreviewHash: hash }]);
+});
+
+
+type AutomaticPreviewOutcome = "confirmed" | "unavailable" | "no_match";
+
+async function automaticPreviewFixture(page: Page, projectId: string, outcomes: AutomaticPreviewOutcome[], savedAddress = false) {
+  const pnu = "1126010200101070006";
+  const address = "서울특별시 중랑구 상봉동 107-6";
+  const previewBodies: unknown[] = [];
+  const writes: string[] = [];
+  let releaseFirstPreview = () => {};
+  const firstPreview = new Promise<void>((resolve) => { releaseFirstPreview = resolve; });
+  await page.route("**/api/backend/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith("/auth/me")) return route.fulfill({ json: {
+      authenticated: true, user: { userId: "land-user", tenantId: "land-tenant", role: "analyst", status: "active" },
+      permissions: ["project:read", "project:analyze", "project:write"],
+    } });
+    if (path.endsWith("/workspace/context")) return route.fulfill({ json: {
+      projectId, projectMemory: { projectName: "상봉동", sourceDocumentCount: savedAddress ? 0 : 7 },
+      pageData: { sourceDocumentSummary: { count: savedAddress ? 0 : 7 }, landLedger: {}, land: savedAddress ? { address } : {} },
+    } });
+    if (path.endsWith("/legal-pod/preview")) {
+      previewBodies.push(request.postDataJSON());
+      if (previewBodies.length === 1) await firstPreview;
+      const outcome = outcomes[previewBodies.length - 1];
+      if (outcome === "unavailable") return route.fulfill({ status: 503, json: {} });
+      const confirmed = outcome === "confirmed";
+      return route.fulfill({ json: {
+        previewOnly: true, previewHash: "a".repeat(64), legalReview: {},
+        parcelBatch: {
+          parcelRevision: "b".repeat(64),
+          // A first-page response advertising more work must still trigger only one automatic request.
+          totalParcels: confirmed ? 2 : 0, nextOffset: confirmed ? 1 : null,
+          rows: confirmed ? [{
+            parcelIndex: 1, parcelScope: "representative_address", address, status: "confirmed", pnu,
+            pnuEvidenceScope: "address_identity", landUseStatus: "confirmed", zoning: "준주거지역",
+            districtUnitPlan: "지구단위계획구역(특별계획구역7)", sourceLocators: [{ pageNumber: 2 }],
+          }] : [],
+        },
+      } });
+    }
+    if (request.method() !== "GET") writes.push(path);
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(`/project/${projectId}/land?track=development`, { waitUntil: "domcontentloaded" });
+  return { previewBodies, writes, releaseFirstPreview, pnu, address };
+}
+
+test("an empty ledger with archived documents shows the read-only representative preview first", async ({ page }) => {
+  const { previewBodies, writes, releaseFirstPreview, pnu, address } = await automaticPreviewFixture(page, "archived-im", ["confirmed"]);
+  await expect(page.getByRole("status").filter({ hasText: "필지와 공공 토지이용 정보를 확인하는 중입니다." })).toBeVisible();
+  const upload = page.getByRole("link", { name: "토지조서 추가" });
+  await upload.focus();
+  releaseFirstPreview();
+
+  const row = page.getByRole("listitem").filter({ hasText: `대표 필지 · ${address}` });
+  await expect(row).toBeInViewport();
+  await expect(row).toContainText(pnu);
+  await expect(row).toContainText("준주거지역");
+  await expect(row).toContainText("특별계획구역7");
+  await expect(row).toContainText("보관 자료 2쪽에서 주소 확인");
+  await expect(row.getByRole("link", { name: "토지이음 공식 열람" })).toHaveAttribute("href", new RegExp(`pnu=${pnu}$`));
+  await expect(upload).toBeFocused();
+  await expect(page.getByRole("region", { name: "다음 조치" })).toContainText("원장에 저장된 필지");
+  await expect(page.getByRole("region", { name: "다음 조치" })).toContainText("등록 자료 없음");
+  await expect(page.getByLabel("필지고유번호(PNU)")).toBeHidden();
+  await expect(page.getByRole("button", { name: /다음 필지 확인/ })).toBeVisible();
+  expect(previewBodies).toEqual([{}]);
+  expect(writes).toEqual([]);
+});
+
+test("a saved address with no documents offers an explicit retry and a manual option", async ({ page }) => {
+  const { previewBodies, writes, releaseFirstPreview } = await automaticPreviewFixture(page, "address-only", ["unavailable", "no_match"], true);
+  await expect(page.getByRole("status").filter({ hasText: "필지와 공공 토지이용 정보를 확인하는 중입니다." })).toBeVisible();
+  releaseFirstPreview();
+  await expect(page.getByText("토지·인허가 검토 실패 (503)", { exact: true })).toBeVisible();
+  const retry = page.getByRole("button", { name: "필지 미리보기 다시 조회" });
+  await expect(retry).toBeEnabled();
+  expect(previewBodies).toEqual([{}]);
+
+  await retry.click();
+  await expect(page.getByRole("status").filter({ hasText: "보관 자료와 사업 주소에서 일치하는 필지를 찾지 못했습니다." })).toBeVisible();
+  await page.getByText("PNU로 필지·인허가 확인", { exact: true }).click();
+  await expect(page.getByLabel("필지고유번호(PNU)")).toBeVisible();
+  expect(previewBodies).toEqual([{}, {}]);
+  expect(writes).toEqual([]);
 });
