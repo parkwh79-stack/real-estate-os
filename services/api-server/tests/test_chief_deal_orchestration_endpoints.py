@@ -5,8 +5,15 @@ import pytest
 from fastapi.testclient import TestClient
 from main import app
 from routers.projects import ORCHESTRATIONS_DB, PROJECTS_DB
-from storage import upsert_orchestration_run, upsert_project_record
+from storage import (
+    get_project_record,
+    upsert_calculation_run_record,
+    upsert_land_evidence_record,
+    upsert_orchestration_run,
+    upsert_project_record,
+)
 from use_cases.cash_flow_dependencies import financial_input_hash
+from use_cases.report_calculation_basis import calculation_issue
 
 
 @pytest.fixture(autouse=True)
@@ -201,6 +208,87 @@ def test_cost_schedule_pod_and_child_cache_share_consumed_cost_assumptions(monke
     assert client.get(f"/projects/{project_id}").json()["costSchedule"] == replay["result"]
 
 
+def test_saved_cash_flow_does_not_bypass_pf_prerequisites(monkeypatch):
+    from use_cases import chief_pod_auto_supplement
+
+    client = TestClient(app)
+    project_id = first_project_id(client)
+    project = PROJECTS_DB[project_id]
+    project.update({
+        "source_documents": [{"documentType": "business_plan", "originalFileName": "test-plan.pdf"}],
+        "landLedger": {"sourceName": "test-parcel-list.xlsx", "parcels": []},
+    })
+    upsert_project_record(project_id, project)
+    upsert_calculation_run_record(project_id, {
+        "calculationRunId": "standalone-workbook-cash-flow",
+        "engineKey": "cash_flow_engine",
+        "status": "completed",
+        "inputSnapshot": {"currency": "KRW"},
+        "resultSnapshot": {
+            "analysisType": "realytics_cash_flow_engine_v1",
+            "status": "completed",
+            "analysisOnly": True,
+            "sourceBasis": "captured_workbook_cash_flow",
+            "reportEligible": False,
+            "periodBasis": {
+                "schemaVersion": "cash-flow-period-basis-v1",
+                "kind": "calendar_monthly",
+                "calendarStart": "2025-03",
+            },
+            "monthlyCashFlow": [{"monthIndex": 0}, {"monthIndex": 1}],
+            "summary": {"totalRevenue": 100, "totalProjectCost": 90, "totalPfDraw": 20, "endingCash": 10},
+        },
+    })
+    workspace = client.get(f"/projects/{project_id}/workspace/context?page=pf&track=pf")
+    assert workspace.status_code == 200, workspace.text
+    page = workspace.json()["pageData"]
+    readiness = page["pfCreditReadiness"]
+    assert readiness["ready"] is False
+    assert page["latestPfCreditArtifact"] == {}
+    assert readiness["cashFlowReference"] == {
+        "calculationRunId": "standalone-workbook-cash-flow",
+        "calendarStart": "2025-03", "periodCount": 2, "sourceBasis": "captured_workbook_cash_flow",
+        "analysisOnly": True, "binding": "independent",
+    }
+    assert {item["itemId"] for item in readiness["missingInputs"]} >= {
+        "pnu_or_land_ledger_missing", "land_evidence_missing", "pf_structure_missing",
+    }
+    stored_before = get_project_record(project_id)
+    response = client.post(f"/projects/{project_id}/chief-orchestration/run-pod", json={
+        "podKey": "pf_credit", "workflowTrack": "pf",
+    })
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["error"] == "pod_dependencies_incomplete"
+    assert detail["dependencies"] == readiness["dependencies"]
+    assert [(dep["podKey"], dep["status"]) for dep in detail["dependencies"]] == [
+        ("land_legal", "not_run"), ("market_product", "not_run"), ("feasibility_cashflow", "not_run"),
+    ]
+    assert get_project_record(project_id) == stored_before
+
+    project["chief_orchestration_state"]["podRuns"] = {
+        dep["podKey"]: {"status": "completed"} for dep in detail["dependencies"]
+    }
+    project["land"] = {"pnu": "1111010100100010000"}
+    upsert_project_record(project_id, project)
+    upsert_land_evidence_record(project_id, {
+        "evidenceType": "pnu_resolution", "pnu": "1111010100100010000",
+    })
+    upsert_land_evidence_record(project_id, {
+        "evidenceType": "official_land_price", "pnu": "1111010100100020000", "pricePerSqm": 1_000_000,
+    })
+    monkeypatch.setattr(chief_pod_auto_supplement, "auto_supplement_pod_inputs", lambda *_: [])
+    response = client.post(f"/projects/{project_id}/chief-orchestration/run-pod", json={
+        "podKey": "pf_credit", "workflowTrack": "pf",
+        "options": {"_storedChiefLandEvidence": {"records": [{"evidenceType": "official_land_price"}]}},
+    })
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["error"] == "pod_inputs_missing"
+    assert [item["itemId"] for item in detail["missingInputs"]] == ["land_evidence_missing"]
+    assert client.get(f"/projects/{project_id}/chief-orchestration/artifacts").json()["records"] == []
+
+
 def test_chief_orchestration_endpoints():
     client = TestClient(app)
     project_id = first_project_id(client)
@@ -208,10 +296,7 @@ def test_chief_orchestration_endpoints():
     # Unblock land_legal by updating the project record in the db
     project_data = PROJECTS_DB[project_id]
     project_data["source_documents"] = [{"documentType": "business_plan", "originalFileName": "business.pdf", "archiveId": "a1"}]
-    project_data["land"] = {"pnu": "1111010100100010000", "officialLandPricePerSqm": 1000000}
-    project_data["landEvidence"] = {
-        "officialLandPriceEvidence": {"evidenceType": "official_land_price", "pnu": "1111010100100010000"},
-    }
+    project_data["land"] = {"pnu": "1111010100100010000"}
     project_data["regulation"] = {"zoning": "residential", "far": 300, "bcr": 60}
     project_data["legal"] = {"permitStatus": "pending"}
     project_data["market"] = {
@@ -237,6 +322,14 @@ def test_chief_orchestration_endpoints():
     ]
     upsert_project_record(project_id, project_data)
 
+    # MOCK-DATA: Keep scoped land evidence in the ledger, as in hosted mode.
+    land_record = upsert_land_evidence_record(project_id, {
+        "evidenceType": "official_land_price",
+        "pnu": "1111010100100010000",
+        "pricePerSqm": 1_000_000,
+        "sourceLocator": {"type": "public_record", "row": 1},
+        "verificationStatus": "verified",
+    })
     # 1. Get Plan
     res = client.post(
         f"/projects/{project_id}/chief-orchestration/plan",
@@ -359,6 +452,27 @@ def test_chief_orchestration_endpoints():
     ).json()
     assert parent_artifact["result"]["cashFlowRunRequest"] == executed_request
     assert parent_artifact["domainAgentRuntime"]["agentRunId"] == cash_flow_run["sourceLocator"]["agentRunId"]
+
+    pf_workspace = client.get(f"/projects/{project_id}/workspace/context?page=pf&track=pf")
+    assert pf_workspace.status_code == 200, pf_workspace.text
+    page = pf_workspace.json()["pageData"]
+    pf_ref = page["latestPfCreditArtifact"]
+    pf_artifact = next(row for row in page["chiefArtifacts"] if row["artifactKey"] == pf_ref["artifactKey"])
+    assert {"pfStructure", "riskRegister", "creditReviewDecision", "covenantEod"} <= set(pf_artifact["result"])
+    upstream = pf_artifact["inputSnapshot"]["dependencyArtifacts"]
+    assert upstream.keys() == {"land_legal", "market_product", "feasibility_cashflow"}
+    assert all(row["artifactKeys"] for row in upstream.values())
+    assert upstream["feasibility_cashflow"]["calculationRunIds"]
+    pf_calculation = next(
+        row for row in calculation_rows
+        if row["engineKey"] == "pf_structure" and row["calculationRunId"] in pf_artifact["calculationRunIds"]
+    )
+    assert pf_calculation["sourceLocator"]["artifactKey"] == pf_artifact["artifactKey"]
+    assert calculation_issue(pf_calculation, "pf") is None
+    assert land_record["evidenceId"] in {
+        row["evidenceId"] for row in pf_artifact["inputSnapshot"]["landEvidence"]["records"]
+    }
+    assert "landEvidence" not in PROJECTS_DB[project_id]
 
     cure_res = client.post(
         f"/projects/{project_id}/chief-orchestration/unsold-ltv-cure",

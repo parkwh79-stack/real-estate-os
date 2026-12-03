@@ -581,7 +581,7 @@ function sumCashAmountsOrNull(value: unknown): number | null {
   return (amounts as number[]).reduce((total, amount) => total + amount, 0);
 }
 
-function cashflowFromResult(
+export function cashflowFromResult(
   cf: Record<string, unknown> | null | undefined,
   source: CashflowResult["source"],
   meta: { runId: string; completedAt?: string; artifactKey?: string; artifactType?: string; inputSnapshot?: Record<string, unknown> },

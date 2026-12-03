@@ -596,6 +596,7 @@ def plan_chief_deal_orchestration_use_case(
     outputs that can be produced after human-gated review.
     """
     options = options or {}
+    project_data = chief_project_evidence_basis(project_data, options)
     analysis_purpose = str(options.get("analysisPurpose") or project_data.get("analysisPurpose") or "deal_orchestration")
     workflow_track = _workflow_track(project_data, options)
     missing = _missing_inputs(project_data)
@@ -720,6 +721,75 @@ def _dependency_artifact_refs(
     }
 
 
+class PodEvidenceUnavailableError(ValueError):
+    """A required evidence source could not be read."""
+
+
+def chief_project_evidence_basis(project_data: Dict[str, Any], options: Dict[str, Any]) -> Dict[str, Any]:
+    saved = options.get("_storedChiefLandEvidence")
+    return {**project_data, "landEvidence": saved} if saved else project_data
+
+
+class PodMissingInputsError(ValueError):
+    """Expected execution gate with the requirements left after evidence collection."""
+
+    def __init__(self, pod_key: str, items: List[MissingInputRegisterItem], attempted: str):
+        self.items = items
+        descriptions = "; ".join(item.description for item in items[:4])
+        super().__init__(
+            f"Pod {pod_key} is blocked due to missing inputs. "
+            f"자동 보강 시도: {attempted}. 남은 필요 자료: {descriptions}"
+        )
+
+
+def chief_missing_input_details(items: List[MissingInputRegisterItem]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "itemId": item.item_id,
+            "domain": item.category,
+            "description": item.description,
+            "acceptableSources": item.acceptable_sources,
+            "severity": item.severity,
+        }
+        for item in items
+    ]
+
+
+def chief_pod_readiness(
+    project_data: Dict[str, Any], pod_key: str, options: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    """Read-only explanation from the same requirements used at execution time."""
+    options = options or {}
+    project_data = chief_project_evidence_basis(project_data, options)
+    missing = _missing_inputs(project_data)
+    track = _workflow_track(project_data, options)
+    pod = next(item for item in _agent_pods(missing, track) if item.pod_key == pod_key)
+    pod_runs = (project_data.get("chief_orchestration_state") or {}).get("podRuns") or {}
+    gate = PodExecutionCoordinator().dependency_gate(pod, pod_runs)
+    refs = _dependency_artifact_refs(pod, pod_runs)
+    required_here = {pod_key, "all_pods"}
+    incomplete = set(gate.incomplete_dependencies)
+    relevant = [
+        item for item in missing
+        if required_here.intersection(item.required_for)
+        or (item.severity == "blocking" and incomplete.intersection(item.required_for))
+    ]
+    return {
+        "ready": gate.ready and not _pod_blocked(pod, missing),
+        "dependencies": [
+            {
+                "podKey": key,
+                "status": gate.dependency_statuses[key],
+                "artifactKey": next(iter(refs[key]["artifactKeys"]), None),
+                "artifactKeys": refs[key]["artifactKeys"],
+                "calculationRunIds": refs[key]["calculationRunIds"],
+            }
+            for key in gate.dependencies
+        ],
+        "missingInputs": chief_missing_input_details(relevant),
+    }
+
+
 def run_chief_deal_pod_use_case(
     project_id: str,
     pod_key: str,
@@ -733,7 +803,9 @@ def run_chief_deal_pod_use_case(
     handoff_sink: Callable[[Dict[str, Any]], Dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
     """Publish the project working copy only after every Pod sink succeeds."""
-    working_copy = deepcopy(project_data)
+    options = options or {}
+    working_copy = deepcopy(chief_project_evidence_basis(project_data, options))
+    stored_land_evidence = options.get("_storedChiefLandEvidence")
     try:
         result = _run_chief_deal_pod_on_copy(
             project_id, pod_key, working_copy, options,
@@ -754,6 +826,12 @@ def run_chief_deal_pod_use_case(
             original_state.setdefault("podRuns", {}).setdefault(pod_key, {})["status"] = (
                 "blocked" if isinstance(exc, ValueError) else "failed")
         raise
+    if stored_land_evidence and working_copy.get("landEvidence") == stored_land_evidence:
+        # The ledger already stores these records. Keep the scoped read
+        # available to consumers without copying the package into the project.
+        working_copy.pop("landEvidence", None)
+        if "landEvidence" in project_data:
+            working_copy["landEvidence"] = project_data["landEvidence"]
     project_data.clear()
     project_data.update(working_copy)
     return result
@@ -795,6 +873,8 @@ def _run_chief_deal_pod_on_copy(
     artifacts = state.setdefault("artifacts", {})
     coordinator = PodExecutionCoordinator()
     coordinator.require_ready(target_pod, pod_runs)
+    if pod_key == "pf_credit" and options.get("_chiefLandEvidenceUnavailable"):
+        raise PodEvidenceUnavailableError("저장된 토지 증빙을 확인하지 못했습니다.")
     incoming_orders = [row for row in state.get("workOrders") or []
                        if row.get("podKey") == pod_key and row.get("status") == "queued"]
 
@@ -815,18 +895,11 @@ def _run_chief_deal_pod_on_copy(
         if _pod_blocked(target_pod, missing):
             finish_work_orders(incoming_orders, now=datetime.now(timezone.utc).isoformat(), status="needs_material",
                                reason="공개자료 보강 후에도 필요한 입력이 남아 있습니다.")
-            still_needed = [
-                item.description
-                for item in missing
-                if pod_key in item.required_for or "all_pods" in item.required_for
-            ]
+            still_needed = _blocking_pod_inputs(target_pod, missing)
             tried = "; ".join(
                 f"{a.get('itemId')}: {a.get('status')}" for a in supplement_log
             ) or "자동 보강 가능 항목 없음"
-            raise ValueError(
-                f"Pod {pod_key} is blocked due to missing inputs. "
-                f"자동 보강 시도: {tried}. 남은 필요 자료: {'; '.join(still_needed[:4])}"
-            )
+            raise PodMissingInputsError(pod_key, still_needed, tried)
 
     # 3. Execute the real domain use case and persist calculation/handoff records.
     now = datetime.now(timezone.utc).isoformat()
@@ -1176,7 +1249,11 @@ def run_chief_deal_all_pods_use_case(
                     "status": failed_status,
                     "startedAt": started_at,
                     "completedAt": datetime.now(timezone.utc).isoformat(),
-                    "error": "pod_execution_failed" if isinstance(exc, RuntimeError) else "pod_input_validation_failed",
+                    "error": (
+                        "pod_execution_failed" if isinstance(exc, RuntimeError)
+                        else "pod_evidence_authority_unavailable" if isinstance(exc, PodEvidenceUnavailableError)
+                        else "pod_input_validation_failed"
+                    ),
                 }
             )
             # Re-plan so the UI sees the blocked state and updated missing-input
@@ -2242,9 +2319,43 @@ def _has_any(project_data: Dict[str, Any], *keys: str) -> bool:
     return any(_truthy(project_data.get(key)) for key in keys)
 
 
+def _has_pf_land_evidence(
+    project_data: Dict[str, Any], land: Dict[str, Any], ledger_parcels: Any,
+) -> bool:
+    if land.get("officialLandPricePerSqm"):
+        return True
+    evidence = project_data.get("landEvidence") or project_data.get("land_evidence") or {}
+    if isinstance(evidence, dict):
+        records = evidence.get("records")
+        if records is None:
+            # Compatibility for older projects with a direct, land-specific record.
+            records = [evidence.get("officialLandPriceEvidence"),
+                       *(evidence.get("officialLandPrices") or []),
+                       *(evidence.get("registryEvidence") or []),
+                       *(evidence.get("cadastralCharacteristics") or []),
+                       *(evidence.get("landUsePlanningRecords") or [])]
+    else:
+        records = evidence
+    confirmed_parcels = [*(ledger_parcels or []), land] if isinstance(ledger_parcels, list) else [land]
+    pnus = {str(row["pnu"]) for row in confirmed_parcels if isinstance(row, dict) and row.get("pnu")}
+    if not isinstance(records, list):
+        return False
+    return any(
+        isinstance(record, dict)
+        and record.get("evidenceType") in {
+            "official_land_price", "cadastral_record", "land_characteristics", "land_use_planning", "registry_record",
+        }
+        and record.get("sourcePnuVerified") is not False
+        and (not pnus or str(record.get("pnu") or "") in pnus)
+        for record in records
+    )
+
+
 def _missing_inputs(project_data: Dict[str, Any]) -> List[MissingInputRegisterItem]:
     docs = _doc_types(project_data)
     land = project_data.get("land") or {}
+    ledger = project_data.get("landLedger") or project_data.get("land_ledger") or {}
+    ledger_parcels = ledger.get("parcels") if isinstance(ledger, dict) else None
     feasibility = project_data.get("feasibility_input") or project_data.get("feasibilityStudy") or {}
     market = project_data.get("market") or project_data.get("marketEvidenceReview") or {}
     pf_structure = project_data.get("pf_structure") or project_data.get("pfStructure") or []
@@ -2277,9 +2388,9 @@ def _missing_inputs(project_data: Dict[str, Any]) -> List[MissingInputRegisterIt
         add("source_documents_missing", "report", "원본 사업자료가 아직 업로드되지 않았습니다.", ["all_pods"], "blocking", ["사업계획서", "IM", "PDF", "Excel"])
     if not ({"business_plan", "basic_architectural_plan"} & docs or project_data.get("project", {}).get("name")):
         add("project_identity_missing", "feasibility", "사업명, 위치, 상품유형을 확정할 사업개요 자료가 필요합니다.", ["deal_intake", "feasibility_cashflow"], "high", ["사업계획서", "건축 기본계획", "IM/IR"])
-    if not (land.get("pnu") or _has_any(project_data, "land_acquisition", "land_ledger", "landLedger")):
+    if not (land.get("pnu") or ledger_parcels or _has_any(project_data, "land_acquisition")):
         add("pnu_or_land_ledger_missing", "land", "PNU 또는 토지조서가 필요합니다.", ["land_legal", "public_policy"], "blocking", ["토지조서", "토지대장", "VWorld/PNU API"])
-    if not (project_data.get("landEvidence") or project_data.get("land_evidence") or land.get("officialLandPricePerSqm")):
+    if not _has_pf_land_evidence(project_data, land, ledger_parcels):
         add("land_evidence_missing", "legal", "공시지가, 지적특성, 등기·제한물권 증빙이 필요합니다.", ["pf_credit"], "blocking", ["공시지가 evidence", "등기부", "지적/토지특성 API"])
     if not regulation:
         add("regulation_data_missing", "legal", "용도지역, 지구단위계획, 건축가능성 검토자료가 필요합니다.", ["land_legal", "market_product"], "high", ["토지이용계획", "조례/법규 API", "건축 기본계획"])
@@ -2328,7 +2439,10 @@ def _evidence_vault(project_data: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "sourceLocator": {"type": "uploaded_file", "archiveId": doc.get("archiveId")},
             }
         )
-    for record in list(project_data.get("landEvidence") or project_data.get("land_evidence") or []):
+    land_evidence = project_data.get("landEvidence") or project_data.get("land_evidence") or []
+    if isinstance(land_evidence, dict):
+        land_evidence = land_evidence.get("records") or []
+    for record in land_evidence:
         if isinstance(record, dict):
             evidence.append({"evidenceType": record.get("evidenceType") or "land_evidence", **record})
     parsed_facts = _parsed_fact_records(project_data)
@@ -2791,13 +2905,17 @@ def _track_recalculation_rules(workflow_track: str) -> List[Dict[str, Any]]:
     return [*base_rules, *track_rules.get(normalize_workflow_track(workflow_track), [])]
 
 
+def _blocking_pod_inputs(
+    pod: AgentPodPlan, missing: List[MissingInputRegisterItem],
+) -> List[MissingInputRegisterItem]:
+    return [
+        item for item in missing
+        if item.severity == "blocking" and (pod.pod_key in item.required_for or "all_pods" in item.required_for)
+    ]
+
+
 def _pod_blocked(pod: AgentPodPlan, missing: List[MissingInputRegisterItem]) -> bool:
-    if not missing:
-        return False
-    for item in missing:
-        if item.severity == "blocking" and (pod.pod_key in item.required_for or "all_pods" in item.required_for):
-            return True
-    return False
+    return bool(_blocking_pod_inputs(pod, missing))
 
 
 def _task_graph(pods: List[AgentPodPlan], workflow_track: str = "development") -> Dict[str, Any]:

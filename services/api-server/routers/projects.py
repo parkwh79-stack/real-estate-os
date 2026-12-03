@@ -5,6 +5,7 @@ from starlette.datastructures import Headers
 from starlette.concurrency import run_in_threadpool
 from typing import Dict, Any
 from db.repositories.request_project_repository import current_project_scope
+from db.repositories.deal_state_repository import DealStateRepositoryError
 from use_cases.housing_sale_price_review import HousingSalePriceReviewRequest, build_housing_sale_price_review
 from use_cases.approved_sale_price_adoption import (
     ApprovedSalePriceAdoption,
@@ -200,12 +201,17 @@ from agent_platform.contracts import LearningCandidate
 from agent_platform.learning import LearningLifecycleService
 from agent_platform.operational import OperationalRepository
 from use_cases.chief_deal_orchestration import (
+    PodEvidenceUnavailableError,
+    PodMissingInputsError,
+    chief_missing_input_details,
+    chief_pod_readiness,
     plan_chief_deal_orchestration_use_case,
     run_chief_deal_all_pods_use_case,
     run_chief_deal_pod_use_case,
     run_chief_deal_pod_with_cascade_use_case,
 )
 from use_cases.common import deep_merge
+from use_cases.pod_execution_coordinator import PodDependencyError
 from use_cases.development_feasibility import analyze_development_feasibility_use_case, development_feasibility_input_basis
 from use_cases.asset_feasibility_comparison import compare_asset_feasibility_use_case
 from use_cases.covenant_eod import evaluate_covenant_eod_use_case
@@ -7015,14 +7021,20 @@ WORKSPACE_PAGE_DATA_CONTRACTS: Dict[str, Dict[str, Any]] = {
     "pf": {
         "contractVersion": "realytics-workspace-page-data-contract-v1",
         "page": "pf",
-        "sourceOfTruth": ["projects.pfStructure", "projects.riskRegister", "projects.creditReviewDecision", "chief_pod_artifacts.pf_credit"],
-        "requiredPageDataFields": ["pfStructure", "riskRegister", "creditReviewDecision", "latestPfCreditArtifact", "chiefArtifacts"],
+        "sourceOfTruth": ["projects.pfStructure", "projects.riskRegister", "projects.creditReviewDecision",
+                          "chief_pod_artifacts.pf_credit", "projects.chief_orchestration_state",
+                          "land_evidence", "calculation_runs.cash_flow_engine"],
+        "requiredPageDataFields": ["pfStructure", "riskRegister", "creditReviewDecision",
+                                   "latestPfCreditArtifact", "chiefArtifacts", "pfCreditReadiness"],
     },
     "risk": {
         "contractVersion": "realytics-workspace-page-data-contract-v1",
         "page": "risk",
-        "sourceOfTruth": ["projects.riskRegister", "projects.creditReviewDecision", "chief_pod_artifacts.pf_credit", "evidence_graphs"],
-        "requiredPageDataFields": ["riskRegister", "creditReviewDecision", "latestPfCreditArtifact", "chiefArtifacts"],
+        "sourceOfTruth": ["projects.riskRegister", "projects.creditReviewDecision", "chief_pod_artifacts.pf_credit",
+                          "evidence_graphs", "projects.chief_orchestration_state", "land_evidence",
+                          "calculation_runs.cash_flow_engine"],
+        "requiredPageDataFields": ["riskRegister", "creditReviewDecision", "latestPfCreditArtifact",
+                                   "chiefArtifacts", "pfCreditReadiness"],
     },
     "evidence": {
         "contractVersion": "realytics-workspace-page-data-contract-v1",
@@ -7053,6 +7065,46 @@ def _latest_chief_artifact_for_pod(chief_artifacts: list[Dict[str, Any]], pod_ke
     return {}
 
 
+def _pf_credit_workspace_readiness(
+    project_id: str, project: Dict[str, Any], track: str | None,
+) -> Dict[str, Any]:
+    from use_cases.cash_flow_comparison import run_issues
+
+    options = {"workflowTrack": track}
+    if storage_backend() in {"postgres", "postgresql"}:
+        options = _chief_land_evidence_options(project_id, options)
+    readiness = chief_pod_readiness(project, "pf_credit", options)
+    if options.get("_chiefLandEvidenceUnavailable"):
+        readiness["landEvidenceStatus"] = "unavailable"
+        readiness["ready"] = False
+        readiness["missingInputs"] = [
+            item for item in readiness["missingInputs"] if item["itemId"] != "land_evidence_missing"
+        ]
+    readiness["cashFlowReference"] = None
+    try:
+        runs = list_calculation_run_records(project_id, engine_key="cash_flow_engine", limit=5)
+    except CalculationRunRepositoryError:
+        readiness["cashFlowReferenceStatus"] = "unavailable"
+        return readiness
+    run = next((item for item in runs if item.get("calculationRunId") and not run_issues(item)), None)
+    if run is None:
+        readiness["cashFlowReferenceStatus"] = "not_available"
+        return readiness
+    result = run["resultSnapshot"]
+    period = result.get("periodBasis")
+    calendar_start = period.get("calendarStart") if isinstance(period, dict) and period.get("kind") == "calendar_monthly" else None
+    readiness["cashFlowReferenceStatus"] = "available"
+    readiness["cashFlowReference"] = {
+        "calculationRunId": run["calculationRunId"],
+        "calendarStart": calendar_start if isinstance(calendar_start, str) else None,
+        "periodCount": len(result["monthlyCashFlow"]),
+        "sourceBasis": result.get("sourceBasis"),
+        "analysisOnly": result.get("analysisOnly") is True or result.get("reportEligible") is False,
+        "binding": "independent",
+    }
+    return readiness
+
+
 def _workspace_page_data(
     *,
     project_id: str,
@@ -7064,6 +7116,7 @@ def _workspace_page_data(
     parsed_fact_package_data: Dict[str, Any],
     assumption_overrides: list[Dict[str, Any]] | None,
     chief_artifacts: list[Dict[str, Any]],
+    workflow_track: str | None = None,
 ) -> Dict[str, Any]:
     normalized_page = _normalize_workspace_page(page)
     land_ledger = source_data.get("landLedger") or source_data.get("land_ledger")
@@ -7142,6 +7195,7 @@ def _workspace_page_data(
             "riskRegister": source_data.get("riskRegister") or {},
             "creditReviewDecision": source_data.get("creditReviewDecision") or {},
             "latestPfCreditArtifact": _latest_chief_artifact_for_pod(chief_artifacts, "pf_credit"),
+            "pfCreditReadiness": _pf_credit_workspace_readiness(project_id, source_data, workflow_track),
             "chiefArtifacts": chief_artifacts,
         }
 
@@ -7375,6 +7429,7 @@ def get_project_workspace_context(
             parsed_fact_package_data=parsed_facts,
             assumption_overrides=None,
             chief_artifacts=chief_artifacts,
+            workflow_track=track,
         )
         unavailable_sections = ["assumptionOverrides", "missingInputs"]
         if land_records is None:
@@ -7456,6 +7511,7 @@ def get_project_workspace_context(
             parsed_fact_package_data=parsed_fact_package_data,
             assumption_overrides=assumption_overrides,
             chief_artifacts=chief_artifacts,
+            workflow_track=track,
         ),
     }
     record_sensitive_project_event(
@@ -7660,6 +7716,14 @@ def _persist_chief_recalculation_event(
     return persisted
 
 
+def _chief_land_evidence_options(project_id: str, options: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        package = persisted_land_evidence_package(project_id)
+    except DealStateRepositoryError:
+        return {**options, "_chiefLandEvidenceUnavailable": True}
+    return {**options, "_storedChiefLandEvidence": package if package["records"] else None}
+
+
 def _stored_chief_evidence_options(project_id: str, project: Dict[str, Any], options: Dict[str, Any]) -> Dict[str, Any]:
     tenant_id = _project_tenant_id(project_id)
     try:
@@ -7682,6 +7746,8 @@ def _stored_chief_evidence_options(project_id: str, project: Dict[str, Any], opt
 
 def _chief_request_options(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
     options = dict(payload["options"]) if isinstance(payload.get("options"), dict) else {}
+    options.pop("_storedChiefLandEvidence", None)
+    options.pop("_chiefLandEvidenceUnavailable", None)
     track = payload.get("workflowTrack") or payload.get("workflow_track") or payload.get("track")
     if track:
         options["workflowTrack"] = track
@@ -7706,7 +7772,7 @@ def run_chief_deal_pod(project_id: str, request: Request, input_data: Dict[str, 
     authorize_request(request, "project:analyze")
     payload = input_data or {}
     pod_key = payload.get("podKey")
-    if not pod_key:
+    if not isinstance(pod_key, str) or not pod_key.strip():
         raise HTTPException(status_code=400, detail="podKey is required")
     options = _chief_request_options(request, payload)
 
@@ -7716,6 +7782,8 @@ def run_chief_deal_pod(project_id: str, request: Request, input_data: Dict[str, 
                         if row.get("podKey") == pod_key and row.get("status") == "queued"}
     try:
         pod_runner = run_chief_deal_pod_with_cascade_use_case if options.get("autoCascade") else run_chief_deal_pod_use_case
+        if pod_key in {"land_legal", "pf_credit"} or options.get("autoCascade"):
+            options = _chief_land_evidence_options(project_id, options)
         options = _stored_chief_evidence_options(project_id, project_data, options)
         plan = pod_runner(
             project_id,
@@ -7735,6 +7803,30 @@ def run_chief_deal_pod(project_id: str, request: Request, input_data: Dict[str, 
             persist_project(project_id)
             record_sensitive_project_event(request, event_type="chief_pod_work_order_failed", project_id=project_id,
                 metadata={"podKey": pod_key, "workOrderIds": [row["workOrderId"] for row in failed_work]})
+        if isinstance(e, PodEvidenceUnavailableError):
+            raise HTTPException(status_code=503, detail={
+                "error": "pod_evidence_authority_unavailable",
+                "message": str(e),
+                "podKey": pod_key,
+            }) from e
+        if isinstance(e, (PodDependencyError, PodMissingInputsError)):
+            readiness = chief_pod_readiness(project_data, pod_key, options)
+            if isinstance(e, PodDependencyError):
+                code = "pod_dependencies_incomplete"
+                message = "이 검토에 필요한 선행 검토를 먼저 완료해 주세요."
+                missing_inputs = readiness["missingInputs"]
+            else:
+                code = "pod_inputs_missing"
+                message = "현재 자료로 검토를 실행할 수 없습니다. 필요한 자료를 확인해 주세요."
+                missing_inputs = chief_missing_input_details(e.items)
+            raise HTTPException(status_code=409, detail={
+                "error": code,
+                "message": message,
+                "podKey": pod_key,
+                "ready": False,
+                "dependencies": readiness["dependencies"],
+                "missingInputs": missing_inputs,
+            }) from e
         if isinstance(e, ValueError):
             raise HTTPException(status_code=400, detail=str(e)) from e
         if failed_work:
@@ -7777,7 +7869,9 @@ def run_chief_deal_all_pods(project_id: str, request: Request, input_data: Dict[
     plan = run_chief_deal_all_pods_use_case(
         project_id,
         project_data,
-        _stored_chief_evidence_options(project_id, project_data, options),
+        _stored_chief_evidence_options(
+            project_id, project_data, _chief_land_evidence_options(project_id, options),
+        ),
         artifact_sink=lambda record: upsert_chief_pod_artifact_record(project_id, record),
         review_sink=lambda record: upsert_pod_ai_review_record(project_id, record),
         event_sink=lambda event: _persist_chief_recalculation_event(project_id, event, request=request),

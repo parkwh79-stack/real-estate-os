@@ -11,7 +11,14 @@ async function fixture(page: Page, failure = 0, additional = false, permit = fal
     created_at: "2026-10-15T01:00:00Z", metadata: { report_eligible: false } };
   const snapshot = { calculationRunId: run.calculationRunId, createdAt: "2026-10-14T00:00:00Z",
     inputSnapshot: { sourceMetadata: { reviewReason: "합성 검토 가정" } },
-    resultSnapshot: { summary: { totalRevenue: 1000, totalProjectCost: 600.5, endingCash: 400 } } };
+    resultSnapshot: {
+      summary: { totalRevenue: 1000, totalProjectCost: 600.5, endingCash: 400 },
+      periodBasis: { schemaVersion: "cash-flow-period-basis-v1", kind: "calendar_monthly", calendarStart: "2026-01" },
+      monthlyCashFlow: [
+        { period: "2026-01", cashIn: { totalCashIn: 123 }, cashOut: { totalCashOut: 600.5 }, cumulativeCashFlowBeforePfDraw: -477.5 },
+        { period: "2026-02", cashIn: { totalCashIn: 877 }, cashOut: { totalCashOut: 0 }, cumulativeCashFlowBeforePfDraw: 399.5 },
+      ],
+    } };
   const financingBasis = { schemaVersion: "report-financing-inputs-v1", sectionRunIds: {
     fundingStructure: run.calculationRunId, useOfFunds: run.calculationRunId, financialTerms: null } };
   const timingBasis = { schemaVersion: "report-timing-inputs-v1", sectionRunIds: {
@@ -19,7 +26,12 @@ async function fixture(page: Page, failure = 0, additional = false, permit = fal
   const detail = { ...metadata, report_markdown: "# 저장 당시 원본 표시 · 600.5원",
     report_display_markdown: "# 저장된 현금흐름 · 1,000원\n자금사용 총사업비 예산: 601\n금융조건: 미확인 — PF 계산 미선택\n사업 일정: 2020-05-01\n분양수금: 분석용 결과 — 추정 포함",
     report: { cashFlowCalculationSnapshot: snapshot, financingBasis, timingBasis,
-    sections: { summaryCashFlow: { summary: snapshot.resultSnapshot.summary } } } };
+    sections: {
+      summaryCashFlow: { summary: snapshot.resultSnapshot.summary },
+      fundingStructure: { "단위": "KRW", "조달 입력": [{ "항목": "자기자본", "금액": 601 }] },
+      salesPaymentSchedule: { "계산 기록": run.calculationRunId, "상태": "분석용 결과 — 추정 포함",
+        "저장된 수금 결과": [{ contract: 123, interim: 0, balance: 0 }, { contract: 0, interim: 677, balance: 200 }] },
+    } } };
   const calculationSnapshots = { feasibility: { calculationRunId: "saved-feasibility-original",
     inputSnapshot: { total_revenue: 2800.5 }, resultSnapshot: { total_revenue: 2800.5 } } };
   const reconciliation = { schemaVersion: "report-input-reconciliation-v1", summary: "입력 차이 1개 · 추가 확인 1개",
@@ -154,6 +166,7 @@ test("additional calculation alone is selected, saved, reopened and downloaded w
   await expect(funding.getByText("금융조건: 미확인 — 해당 계산 미선택", { exact: true })).toBeVisible();
   await expect(funding.getByText("자금조달: 미확인 — 해당 계산 미선택", { exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "저장 보고서의 일정·수금·구조 기준", exact: true })).toContainText("미확인 — 현금흐름 계산 미선택");
+  await page.getByText("Markdown 원문 보기", { exact: true }).click();
   await expect(page.locator("pre")).toContainText("2,801원");
   await expect(page.locator("pre")).not.toContainText("2800.5");
   const waiting = page.waitForEvent("download");
@@ -194,6 +207,24 @@ test("selected calculation is sent as references, saved, reopened and downloaded
   await page.reload({ waitUntil: "domcontentloaded" });
   await expect(saved).toContainText("1,000원");
   await expect(saved).toContainText("요약 현금흐름표·자금조달·자금사용 절의 기준");
+  const preview = page.getByRole("region", { name: "보고서 미리보기", exact: true });
+  await expect(preview).toContainText("검토 초안");
+  await expect(preview).toContainText("saved-cash-flow-original");
+  await expect(preview).toContainText("1,000원");
+  await expect(preview).not.toContainText("99,999");
+  await expect(preview.getByRole("figure", { name: "현금흐름 추이" })).toBeVisible();
+  await expect(preview.locator("pre")).toBeHidden();
+  await preview.getByText("현금흐름 표", { exact: false }).click();
+  const cashTable = preview.getByRole("table", { name: "기간별 현금흐름" });
+  await expect(cashTable.getByRole("row", { name: /2026-01/ })).toContainText("601원");
+  await preview.getByText("자금조달 구조", { exact: true }).click();
+  await expect(preview.getByRole("table", { name: "조달 입력" }).getByRole("row", { name: /자기자본/ })).toContainText("601원");
+  await preview.getByText("분양대금 납입 일정", { exact: false }).click();
+  const collections = preview.getByRole("table", { name: "기간별 저장 분양 수금" });
+  await expect(collections.getByRole("columnheader", { name: "중도금" })).toBeVisible();
+  await expect(collections.getByRole("row", { name: /2026-02/ })).toContainText("677원");
+  await preview.getByText("Markdown 원문 보기", { exact: true }).click();
+  await expect(preview.locator("pre")).toBeVisible();
   const funding = page.getByRole("region", { name: "저장 보고서의 자금·금융조건 기준", exact: true });
   await expect(funding.getByText("자금조달: saved-cash-flow-original", { exact: true })).toBeVisible();
   await expect(funding.getByText("자금사용: saved-cash-flow-original", { exact: true })).toBeVisible();

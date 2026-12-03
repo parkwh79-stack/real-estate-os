@@ -38,6 +38,7 @@ import { ConsensusPanel } from "../../../../components/orchestration/consensus-p
 import { CreditDocumentsPanel } from "../../../../components/orchestration/credit-documents-panel";
 import { SimilarCasesRagPanel } from "../../../../components/orchestration/similar-cases-rag-panel";
 import { TermAnnotationsPanel } from "../../../../components/orchestration/term-annotations-panel";
+import { PfReportPreview, type ReportPreviewContent } from "../../../../components/feasibility/pf-report-preview";
 import { ComparisonReportReview, type ComparisonReportSnapshot, type ReportCashFlowSnapshot, type ReportCalculationSnapshots, type ReportFinancingBasis, type ReportTimingBasis } from "../../../../components/feasibility/comparison-report-review";
 import type { ReportInputReconciliation } from "../../../../components/feasibility/report-input-reconciliation";
 import { PublicationPdfPanel, publicationRequestError, usePublicationPdf } from "./publication-pdf";
@@ -110,14 +111,13 @@ interface GeneratedReportResponse {
     paragraph_evidence_linked_record_count?: number;
     paragraph_evidence_source_locator_ready_section_count?: number;
   };
-  report?: {
+  report?: ReportPreviewContent & {
     cashFlowComparisonSnapshot?: ComparisonReportSnapshot;
     cashFlowCalculationSnapshot?: ReportCashFlowSnapshot;
     calculationSnapshots?: ReportCalculationSnapshots;
     calculationReconciliation?: ReportInputReconciliation;
     financingBasis?: ReportFinancingBasis;
     timingBasis?: ReportTimingBasis;
-    sectionOrder?: Array<{ key: string; title: string }>;
     paragraphEvidenceLinks?: ParagraphEvidenceLinks;
     appliedTemplate?: { name?: string; version?: number };
     templateApplication?: {
@@ -501,6 +501,10 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
+          {report && !loading && !selectingReport ? <a href="#pf-report-preview"
+            className="inline-flex h-10 items-center gap-2 rounded-lg bg-blue-700 px-4 text-sm font-semibold text-white hover:bg-blue-800">
+            <FileText className="h-4 w-4" aria-hidden="true" /> 미리보기로 이동
+          </a> : null}
           <button
             type="button"
             aria-label="보고서 상태 새로고침"
@@ -664,6 +668,17 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
         </div>
       </section>
 
+      <PfReportPreview
+        key={report?.report_id}
+        content={report?.report}
+        markdown={report?.report_display_markdown || report?.report_markdown}
+        title={selectedReport?.title}
+        status={selectedReport?.status}
+        version={selectedReport?.version ?? report?.version}
+        loading={loading || selectingReport}
+        evidence={paragraphLinks?.links}
+      />
+
       <section className="grid grid-cols-1 gap-4 xl:grid-cols-[0.9fr_1.1fr]">
         <div className="min-w-0 rounded-lg border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-4 flex items-center gap-2">
@@ -797,21 +812,6 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
       <CreditDocumentsPanel projectId={projectId} />
       <SimilarCasesRagPanel projectId={projectId} />
       <TermAnnotationsPanel projectId={projectId} />
-
-      <section className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-        <div className="mb-4 flex items-center gap-2">
-          <FileText className="h-5 w-5 text-slate-700 dark:text-slate-200" />
-          <h3 className="font-bold text-slate-950 dark:text-white">보고서 미리보기</h3>
-        </div>
-        <div className="min-h-[420px] rounded-lg bg-slate-50 p-4 dark:bg-slate-950">
-          {(report?.report_display_markdown || report?.report_markdown) ? (
-            <><p className="mb-3 text-sm text-slate-500">금액·금리·비율은 정수로 반올림해 표시합니다. 계산에 사용한 정확한 값은 입력·결과 JSON에서 확인할 수 있습니다.</p>
-            <pre className="whitespace-pre-wrap font-sans text-sm leading-7 text-slate-800 dark:text-slate-100">{report.report_display_markdown || report.report_markdown}</pre></>
-          ) : (
-            <p className="text-sm leading-6 text-slate-500">보고서를 생성하면 Markdown 미리보기가 표시됩니다.</p>
-          )}
-        </div>
-      </section>
     </div>
   );
 }
@@ -826,7 +826,7 @@ function ParagraphEvidenceLinkPanel({
   const persistedLinks = links?.links ?? [];
   const hasGeneratedLinks = persistedLinks.length > 0;
   return (
-    <section className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+    <section id="report-saved-evidence" className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
       <div className="mb-4 flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
         <div className="flex items-center gap-2">
           <Link2 className="h-5 w-5 text-slate-700 dark:text-slate-200" />

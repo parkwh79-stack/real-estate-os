@@ -350,7 +350,12 @@ async function mockReportRecovery(page: Page) {
       state.pdfReads += 1;
       body = { status: state.pdfStatus, exportId: "pinned-pdf", pdfSha256: "a".repeat(64), approvalReadinessPass: state.gatePass };
     } else if (path.endsWith("/reports/" + reportId) || path.endsWith("/reports/manual-report")) {
-      body = { ...metadata()[path.endsWith("/manual-report") ? 1 : 0], report_markdown: "# 선택한 PF 보고서 원문", report: { title: "저장 보고서", sectionOrder: [], sections: {} } };
+      const manual = path.endsWith("/manual-report");
+      body = {
+        ...metadata()[manual ? 1 : 0],
+        report_markdown: manual ? "# 수동 생성 보고서 본문" : "# 선택한 PF 보고서 원문",
+        report: { title: "저장 보고서", sectionOrder: [], sections: {} },
+      };
     }
     await route.fulfill({ json: body });
   });
@@ -375,7 +380,9 @@ test("an unavailable latest run preserves the selected report and exposes its ow
   state.pdfStatus = "not_prepared";
   await page.goto(`/project/${projectId}/report?reportId=${reportId}&track=pf`, { waitUntil: "domcontentloaded" });
   await expect(page.getByLabel("검토할 보고서 버전")).toHaveValue(reportId, { timeout: 60_000 });
-  await expect(page.getByText("# 선택한 PF 보고서 원문", { exact: true })).toBeVisible();
+  const preview = page.getByRole("region", { name: "보고서 미리보기", exact: true });
+  await expect(preview.getByRole("heading", { name: "선택한 PF 보고서 원문", exact: true })).toBeVisible();
+  await expect(preview.locator("pre")).toHaveCount(0);
   await expect(page.getByText(/최신 PF 심사 상세를 불러오지 못했습니다/)).toBeVisible();
   await expect(page.getByRole("list", { name: "결합된 PF 심사 보완 항목" })).toContainText("토지 매매계약서의 매매대금 근거가 필요합니다.");
   await expect(page.getByRole("list", { name: "결합된 PF 심사 보완 항목" })).toContainText("원본 계약서의 페이지");
@@ -403,15 +410,20 @@ for (const boundMode of ["unavailable", "mismatched"] as const) {
     await page.getByRole("button", { name: "보고서 상태 새로고침", exact: true }).click();
     await expect(versions).toHaveValue(reportId);
     await expect(page.getByRole("status")).toContainText("결합된 PF 심사 상세를 확인하지 못했습니다.");
-    await expect(page.getByText("# 선택한 PF 보고서 원문", { exact: true })).toBeVisible();
+    const preview = page.getByRole("region", { name: "보고서 미리보기", exact: true });
+    const pinnedBody = preview.getByRole("heading", { name: "선택한 PF 보고서 원문", exact: true });
+    await expect(pinnedBody).toBeVisible();
     await expect(panel).toHaveCount(0);
     await expect(publish).toBeDisabled();
     await expect(page.getByRole("link", { name: "PF 심사 승인 열기", exact: true })).toHaveAttribute("href", `/project/${projectId}/orchestration?runId=${runId}&track=pf`);
     expect(state.pdfReads).toBe(pdfReads);
     await versions.selectOption("manual-report");
     await expect(versions).toHaveValue("manual-report");
+    await expect(preview.getByRole("heading", { name: "수동 생성 보고서 본문", exact: true })).toBeVisible();
+    await expect(pinnedBody).toHaveCount(0);
     await versions.selectOption(reportId);
     await expect(versions).toHaveValue(reportId);
+    await expect(pinnedBody).toBeVisible();
     await expect(page.getByRole("status")).toContainText("결합된 PF 심사 상세를 확인하지 못했습니다.");
     await expect(panel).toHaveCount(0);
     await expect(publish).toBeDisabled();

@@ -1,10 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, ArrowLeft, CheckCircle2, Loader2, RefreshCw, ShieldCheck, XCircle } from "lucide-react";
 import { apiBase, authHeaders } from "../../../../lib/auth-client";
+import { executePfCreditPod, readPfCreditReadiness, type PfCreditReadiness } from "../../../../lib/pf-credit-execution";
+import { isWorkflowTrack } from "../../../../lib/workflow-track";
+import { PfCreditReadinessPanel } from "../../../../components/pf/pf-credit-readiness-panel";
 import {
   fetchDealStateRecords,
   hasSourceLocator,
@@ -72,8 +75,13 @@ function isAutoSupplement(record: DealStateRecord) {
 }
 
 export default function RiskReviewPage() {
-  const params = useParams<{ id: string }>();
-  const projectId = params.id;
+  const { id } = useParams<{ id: string }>();
+  const requestedTrack = useSearchParams().get("track");
+  const track = isWorkflowTrack(requestedTrack) ? requestedTrack : undefined;
+  return <RiskReviewPageContent key={JSON.stringify([id, track])} projectId={id} track={track} />;
+}
+
+function RiskReviewPageContent({ projectId, track }: { projectId: string; track?: string }) {
   const [context, setContext] = useState<WorkspacePageContext | null>(null);
   const [riskRecords, setRiskRecords] = useState<DealStateRecord[]>([]);
   const [assessment, setAssessment] = useState<RiskAssessment | null>(null);
@@ -83,6 +91,7 @@ export default function RiskReviewPage() {
   const [reviewingId, setReviewingId] = useState<string | null>(null);
   const [reviewer, setReviewer] = useState("credit_officer");
   const [error, setError] = useState<string | null>(null);
+  const [blocked, setBlocked] = useState<PfCreditReadiness | null>(null);
   const [selectedRisk, setSelectedRisk] = useState<{ projectId: string; record: DealStateRecord } | null>(null);
   const [supplementBusy, setSupplementBusy] = useState(false);
   const currentProject = useRef<string | null>(null);
@@ -96,7 +105,7 @@ export default function RiskReviewPage() {
     setLoading(true);
     setError(null);
     try {
-      const ctxPromise = fetchWorkspaceContext(projectId, "pf");
+      const ctxPromise = fetchWorkspaceContext(projectId, "pf", track);
       const risksPromise = fetchDealStateRecords(projectId, { recordType: "risk_issue", limit: 800, latestOnly: true, actor: "risk-reviewer", throwOnError: true });
       const assessPromise = runAssess
         ? fetch(`${apiBase}/projects/${projectId}/risk/assess`, {
@@ -109,6 +118,7 @@ export default function RiskReviewPage() {
       const [ctx, risks, assessed] = await Promise.all([ctxPromise, risksPromise, assessPromise]);
       if (currentProject.current !== projectId || sequence !== loadSequence.current) return;
       setContext(ctx);
+      setBlocked(null);
       setRiskRecords(risks);
       setAssessment(assessed as RiskAssessment | null);
     } catch (err) {
@@ -116,13 +126,13 @@ export default function RiskReviewPage() {
     } finally {
       if (currentProject.current === projectId && sequence === loadSequence.current) setLoading(false);
     }
-  }, [projectId]);
+  }, [projectId, track]);
 
   useEffect(() => {
     projectEpoch.current += 1;
     currentProject.current = projectId;
     setContext(null); setRiskRecords([]); setAssessment(null); setSelectedRisk(null);
-    setSupplementBusy(false); setReviewingId(null); setRunning(false); reviewInFlight.current = false;
+    setSupplementBusy(false); setReviewingId(null); setRunning(false); setBlocked(null); reviewInFlight.current = false;
     void load(false);
     return () => { currentProject.current = null; loadSequence.current += 1; };
   }, [load, projectId]);
@@ -132,14 +142,12 @@ export default function RiskReviewPage() {
     const epoch = projectEpoch.current;
     setRunning(true);
     setError(null);
+    setBlocked(null);
     try {
-      const res = await fetch(`${apiBase}/projects/${projectId}/chief-orchestration/run-pod`, {
-        method: "POST",
-        headers: { ...authHeaders("risk-reviewer"), "Content-Type": "application/json" },
-        body: JSON.stringify({ podKey: "pf_credit" }),
-      });
-      if (!res.ok) throw new Error(`PF-Credit Pod 실행 실패 (${res.status})`);
-      if (currentProject.current === projectId && epoch === projectEpoch.current) await load(true);
+      const result = await executePfCreditPod(projectId, "risk-reviewer", track);
+      if (currentProject.current !== projectId || epoch !== projectEpoch.current) return;
+      setBlocked(result);
+      if (!result) await load(true);
     } catch (err) {
       if (currentProject.current === projectId && epoch === projectEpoch.current) setError(err instanceof Error ? err.message : "PF-Credit Pod 실행에 실패했습니다.");
     } finally {
@@ -200,6 +208,7 @@ export default function RiskReviewPage() {
     });
   }, [filter, risks]);
 
+  const readiness = readPfCreditReadiness(context?.pageData?.pfCreditReadiness);
   const projectName = displayText(context?.projectMemory?.projectName, `프로젝트 ${projectId}`);
   const overall = assessment?.overall ?? {};
   const actionBusy = loading || running || reviewingId !== null || supplementBusy || selectedRisk?.projectId === projectId;
@@ -243,6 +252,7 @@ export default function RiskReviewPage() {
       ) : (
         <>
           {error ? <Notice>{error}</Notice> : null}
+          <PfCreditReadinessPanel projectId={projectId} track={track ?? context?.workflowTrack} readiness={readiness} blocked={blocked} />
 
           <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-6">
             <Kpi label="전체 리스크" value={`${risks.length.toLocaleString("ko-KR")}건`} />
