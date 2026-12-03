@@ -52,19 +52,28 @@ const CASHFLOW_EXPORT_ENGINE_KEYS = [
   "discount_stress",
 ] as const;
 
+type CashflowExportScope = "full" | "monthly_cashflow";
+type EngineKey = (typeof CASHFLOW_EXPORT_ENGINE_KEYS)[number];
+
 type CashflowExportPackage = {
   exportPurpose: "draft" | "approved";
+  exportScope: CashflowExportScope;
   anchorCalculationRunId: string;
-  runs: Record<(typeof CASHFLOW_EXPORT_ENGINE_KEYS)[number], AnyRecord>;
-  calculationRunIds: Record<(typeof CASHFLOW_EXPORT_ENGINE_KEYS)[number], string>;
+  runs: Record<"cash_flow_engine", AnyRecord> & Partial<Record<EngineKey, AnyRecord>>;
+  calculationRunIds: Partial<Record<EngineKey, string>>;
 };
 
 async function loadExportPackage(
   projectId: string,
   purpose: "draft" | "approved",
   anchorCalculationRunId: string | null,
+  scope: CashflowExportScope,
 ): Promise<CashflowExportPackage> {
   const query = new URLSearchParams({ purpose });
+  if (scope === "monthly_cashflow") query.set("scope", scope);
+  const requiredEngines = scope === "monthly_cashflow"
+    ? CASHFLOW_EXPORT_ENGINE_KEYS.slice(0, 1)
+    : CASHFLOW_EXPORT_ENGINE_KEYS;
   if (anchorCalculationRunId !== null) query.set("anchorCalculationRunId", anchorCalculationRunId);
   const response = await fetchAuthenticatedBackend(
     `/projects/${encodeURIComponent(projectId)}/cashflow-export-package?${query}`,
@@ -90,6 +99,7 @@ async function loadExportPackage(
     anchorCalculationRunId?: unknown;
     reportEligible?: unknown;
     exportPurpose?: unknown;
+    exportScope?: unknown;
     downloadEligible?: unknown;
     engineKeys?: unknown;
     runs?: unknown;
@@ -102,23 +112,25 @@ async function loadExportPackage(
     body?.schemaVersion !== "realytics-cashflow-export-package-v1"
     || body.projectId !== projectId
     || body.exportPurpose !== purpose
+    || (body.exportScope ?? "full") !== scope
     || body.downloadEligible !== true
     || body.reportEligible !== (purpose === "approved")
     || typeof body.anchorCalculationRunId !== "string"
     || !body.anchorCalculationRunId
     || !Array.isArray(engineKeys)
-    || engineKeys.length !== CASHFLOW_EXPORT_ENGINE_KEYS.length
-    || !CASHFLOW_EXPORT_ENGINE_KEYS.every(
+    || engineKeys.length !== requiredEngines.length
+    || !requiredEngines.every(
       (engineKey, index) => engineKeys[index] === engineKey,
     )
     || !runs
     || typeof runs !== "object"
     || Array.isArray(runs)
+    || Object.keys(runs).length !== requiredEngines.length
     || !Array.isArray(body.missingEngineKeys)
     || body.missingEngineKeys.length !== 0
     || !Array.isArray(body.ineligibleEngineKeys)
     || body.ineligibleEngineKeys.length !== 0
-    || !CASHFLOW_EXPORT_ENGINE_KEYS.every((engineKey) => {
+    || !requiredEngines.every((engineKey) => {
       const record = (runs as Record<string, unknown>)[engineKey];
       return Boolean(
         record
@@ -139,17 +151,19 @@ async function loadExportPackage(
     throw new BackendExportError(502, "invalid_export_package_lineage");
   }
   const anchorInput = typedRuns.cash_flow_engine.inputSnapshot;
-  if (purpose === "approved" && (anchorInput?.statutoryCostSelection != null || anchorInput?.approvedSalePriceSelection != null)) {
+  if (purpose === "approved" && (anchorInput?.statutoryCostSelection != null
+      || anchorInput?.approvedSalePriceSelection != null || anchorInput?.marketSaleAssumption != null)) {
     throw new BackendExportError(502, "invalid_export_package");
   }
   const calculationRunIds = Object.fromEntries(
-    CASHFLOW_EXPORT_ENGINE_KEYS.map((engineKey) => [
+    requiredEngines.map((engineKey) => [
       engineKey,
-      String(typedRuns[engineKey].calculationRunId),
+      String(typedRuns[engineKey]?.calculationRunId),
     ]),
   ) as CashflowExportPackage["calculationRunIds"];
   return {
     exportPurpose: purpose,
+    exportScope: scope,
     anchorCalculationRunId: body.anchorCalculationRunId,
     runs: typedRuns,
     calculationRunIds,
@@ -170,6 +184,7 @@ async function recordExportCompletion(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         exportPurpose: exportPackage.exportPurpose,
+        ...(exportPackage.exportScope === "monthly_cashflow" && { exportScope: exportPackage.exportScope }),
         anchorCalculationRunId: exportPackage.anchorCalculationRunId,
         calculationRunIds: exportPackage.calculationRunIds,
         artifactSha256,
@@ -197,10 +212,15 @@ async function recordExportCompletion(
   const completion = await response.json().catch(() => null) as {
     schemaVersion?: unknown;
     artifactSha256?: unknown;
+    exportScope?: unknown;
+    anchorCalculationRunId?: unknown;
   } | null;
   if (
     completion?.schemaVersion !== "realytics-cashflow-export-completion-v1"
     || completion.artifactSha256 !== artifactSha256
+    || (completion.exportScope ?? "full") !== exportPackage.exportScope
+    || (exportPackage.exportScope === "monthly_cashflow"
+      && completion.anchorCalculationRunId !== exportPackage.anchorCalculationRunId)
   ) {
     throw new BackendExportError(502, "invalid_export_completion");
   }
@@ -239,9 +259,17 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     return exportErrorResponse(new BackendExportError(400, "invalid_export_anchor"));
   }
 
+  const scope = query.get("scope") ?? "full";
+  if (scope !== "full" && scope !== "monthly_cashflow") {
+    return exportErrorResponse(new BackendExportError(422, "invalid_export_scope"));
+  }
+  if (scope === "monthly_cashflow" && (purpose !== "draft" || !anchorCalculationRunId)) {
+    return exportErrorResponse(new BackendExportError(422, "cashflow_monthly_draft_requires_explicit_run"));
+  }
+
   let exportPackage: CashflowExportPackage;
   try {
-    exportPackage = await loadExportPackage(id, purpose, anchorCalculationRunId);
+    exportPackage = await loadExportPackage(id, purpose, anchorCalculationRunId, scope);
   } catch (error) {
     return exportErrorResponse(error);
   }
@@ -259,59 +287,82 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   summary.addRows([
     ["프로젝트 ID", id, "API project context"],
     ["Cash Flow CalculationRun", runs.cash_flow_engine?.calculationRunId ?? "-", "calculation_runs.cash_flow_engine"],
-    ["Waterfall CalculationRun", runs.waterfall?.calculationRunId ?? "-", "calculation_runs.waterfall"],
-    ["Tranche Recovery CalculationRun", runs.tranche_recovery?.calculationRunId ?? "-", "calculation_runs.tranche_recovery"],
-    ["Unsold LTV CalculationRun", runs.unsold_ltv?.calculationRunId ?? "-", "calculation_runs.unsold_ltv"],
-    ["Discount Stress CalculationRun", runs.discount_stress?.calculationRunId ?? "-", "calculation_runs.discount_stress"],
+    ...(scope === "full" ? [
+      ["Waterfall CalculationRun", runs.waterfall?.calculationRunId ?? "-", "calculation_runs.waterfall"],
+      ["Tranche Recovery CalculationRun", runs.tranche_recovery?.calculationRunId ?? "-", "calculation_runs.tranche_recovery"],
+      ["Unsold LTV CalculationRun", runs.unsold_ltv?.calculationRunId ?? "-", "calculation_runs.unsold_ltv"],
+      ["Discount Stress CalculationRun", runs.discount_stress?.calculationRunId ?? "-", "calculation_runs.discount_stress"],
+    ] : [
+      ["산출 범위", "선택한 월별 현금흐름 검토 초안", "상환순서·트랜치 회수율·미분양 LTV·할인 스트레스 제외"],
+    ]),
     ["Anchor CalculationRun", exportPackage.anchorCalculationRunId, "cashflow-export-package.anchorCalculationRunId"],
-    ["Excel 입력 스냅샷", JSON.stringify(input.productMix?.map((item: AnyRecord) => item.collectionSourceLocator).filter(Boolean) ?? []), "cash_flow_engine.inputSnapshot"],
+    ["입력 검증값", runs.cash_flow_engine.financialInputHash ?? input.financialInputHash ?? null, "선택한 계산의 financialInputHash"],
+    ["상품별 수금 원본 위치", JSON.stringify(input.productMix?.map((item: AnyRecord) => item.collectionSourceLocator).filter(Boolean) ?? []), "cash_flow_engine.inputSnapshot"],
     ["원본 위치", JSON.stringify(runs.cash_flow_engine?.sourceLocator ?? {}), "calculation run sourceLocator"],
   ]);
+  const firstCashFlowMonth = cash.monthlyCashFlow?.[0];
+  const openingBalance = typeof firstCashFlowMonth?.beginningCash === "number" ? firstCashFlowMonth.beginningCash / 1e8 : null;
+  const openingBalanceSummary = summary.addRow(["기초 잔액 (억 원)", openingBalance, "첫 기간의 저장된 기초 잔액"]);
+  const fundingGap = typeof cash.summary?.maxMinus === "number" ? Math.abs(cash.summary.maxMinus) : null;
+  const fundingGapSummary = summary.addRow(["최대 자금 부족액 (원)", fundingGap, "PF 조달 전 저장 계산"]);
   summary.getColumn(2).alignment = { wrapText: true };
+  openingBalanceSummary.getCell(2).numFmt = "#,##0;[Red]-#,##0";
+  fundingGapSummary.getCell(2).numFmt = "#,##0";
 
   const cashSheet = workbook.addWorksheet("01_월별현금흐름");
-  addTitle(cashSheet, "월별 Cash Flow", "입력값은 선택된 CalculationRun 결과, 순현금흐름과 누적현금흐름은 Excel 수식으로 재계산");
-  cashSheet.addRow(["기간", "Cash-In", "Cash-Out", "Net CF", "누적 CF", "Max Minus 여부"]);
+  addTitle(cashSheet, "월별 현금흐름", "단위: 억 원. 월별 수입·지출과 금융성 유출은 저장 계산값입니다.");
+  cashSheet.addRow(["기간", "현금 수입", "사업비·이자 지출", "순현금흐름", "월말 잔액", "최대 자금 부족 월", "원금·기타 자금유출", "PF 조달 전 누적"]);
   setHeader(cashSheet.getRow(3));
   const monthly = Array.isArray(cash.monthlyCashFlow) ? cash.monthlyCashFlow : [];
   monthly.forEach((row: AnyRecord, index: number) => {
     const excelRow = index + 4;
-    const cashIn = money(row.cashIn?.totalCashIn ?? row.cash_in ?? 0) / 1e8;
-    const cashOut = money(row.cashOut?.totalCashOut ?? row.cash_out ?? 0) / 1e8;
-    cashSheet.addRow([row.period ?? `M${row.monthIndex ?? index}`, cashIn, cashOut, null, null, false]);
-    cashSheet.getCell(`D${excelRow}`).value = { formula: `B${excelRow}-C${excelRow}` };
-    cashSheet.getCell(`E${excelRow}`).value = { formula: index === 0 ? `D${excelRow}` : `E${excelRow - 1}+D${excelRow}` };
+    const cashIn = money(row.cashIn?.totalCashIn ?? row.cash_in) / 1e8;
+    const cashOut = money(row.cashOut?.totalCashOut ?? row.cash_out) / 1e8;
+    const net = typeof row.netCashFlow === "number" ? row.netCashFlow / 1e8 : cashIn - cashOut;
+    const financingOut = row.accounts?.repaymentReserveAccountOutflow;
+    const otherOut = typeof financingOut === "number" ? financingOut / 1e8 : cashIn - cashOut - net;
+    const maxMinusMonth = cash.summary?.maxMinusMonth === index + 1 ? "최대 부족" : null;
+    const beforeFinancing = typeof row.cumulativeCashFlowBeforePfDraw === "number" ? row.cumulativeCashFlowBeforePfDraw / 1e8 : null;
+    cashSheet.addRow([row.period ?? `M${row.monthIndex ?? index}`, cashIn, cashOut, null, null, maxMinusMonth, otherOut, beforeFinancing]);
+    cashSheet.getCell(`D${excelRow}`).value = { formula: `B${excelRow}-C${excelRow}-G${excelRow}`, result: net };
+    const balanceFormula = index === 0 ? `'00_계산근거'!B${openingBalanceSummary.number}+D${excelRow}` : `E${excelRow - 1}+D${excelRow}`;
+    cashSheet.getCell(`E${excelRow}`).value = {
+      formula: balanceFormula,
+      ...(typeof row.endingCash === "number" && { result: row.endingCash / 1e8 }),
+    };
   });
-  cashSheet.getColumn(2).numFmt = cashSheet.getColumn(3).numFmt = cashSheet.getColumn(4).numFmt = cashSheet.getColumn(5).numFmt = '#,##0.0;[Red]-#,##0.0';
+  for (const column of [2, 3, 4, 5, 7, 8]) cashSheet.getColumn(column).numFmt = "#,##0;[Red]-#,##0";
 
-  const waterfall = workbook.addWorksheet("02_Waterfall");
-  addTitle(waterfall, "상환 Waterfall", "시나리오별 가용현금과 Tranche 청구액·부족액");
-  waterfall.addRow(["시나리오", "가용현금", "총 청구액", "총 부족액", "잔여현금"]);
-  setHeader(waterfall.getRow(3));
-  for (const row of (runs.waterfall?.resultSnapshot?.rows ?? []) as AnyRecord[]) waterfall.addRow([row.scenarioId, money(row.cashAvailable) / 1e8, money(row.totalClaimAmount) / 1e8, money(row.totalShortfall) / 1e8, money(row.remainingCash) / 1e8]);
+  if (scope === "full") {
+    const waterfall = workbook.addWorksheet("02_Waterfall");
+    addTitle(waterfall, "상환 Waterfall", "시나리오별 가용현금과 Tranche 청구액·부족액");
+    waterfall.addRow(["시나리오", "가용현금", "총 청구액", "총 부족액", "잔여현금"]);
+    setHeader(waterfall.getRow(3));
+    for (const row of (runs.waterfall?.resultSnapshot?.rows ?? []) as AnyRecord[]) waterfall.addRow([row.scenarioId, money(row.cashAvailable) / 1e8, money(row.totalClaimAmount) / 1e8, money(row.totalShortfall) / 1e8, money(row.remainingCash) / 1e8]);
 
-  const recovery = workbook.addWorksheet("03_Tranche회수율");
-  addTitle(recovery, "Tranche별 회수율 및 금액", "이자·수수료 포함 총청구액, 회수액, 부족액, 회수율 (미산출은 빈칸)");
-  recovery.addRow(["시나리오", "Tranche", "총청구액", "회수액", "부족액", "회수율"]);
-  setHeader(recovery.getRow(3));
-  for (const scenario of (runs.tranche_recovery?.resultSnapshot?.rows ?? []) as AnyRecord[]) {
-    for (const tranche of (scenario.tranches ?? []) as AnyRecord[]) {
-      const amounts = trancheAmounts(tranche);
-      recovery.addRow([scenario.scenarioId, tranche.tranche, amountInEok(amounts.claimAmount), amountInEok(amounts.recoveredAmount), amountInEok(amounts.shortfall), amounts.recoveryRatio === null ? null : `${(amounts.recoveryRatio * 100).toFixed(1)}%`]);
+    const recovery = workbook.addWorksheet("03_Tranche회수율");
+    addTitle(recovery, "Tranche별 회수율 및 금액", "이자·수수료 포함 총청구액, 회수액, 부족액, 회수율 (미산출은 빈칸)");
+    recovery.addRow(["시나리오", "Tranche", "총청구액", "회수액", "부족액", "회수율"]);
+    setHeader(recovery.getRow(3));
+    for (const scenario of (runs.tranche_recovery?.resultSnapshot?.rows ?? []) as AnyRecord[]) {
+      for (const tranche of (scenario.tranches ?? []) as AnyRecord[]) {
+        const amounts = trancheAmounts(tranche);
+        recovery.addRow([scenario.scenarioId, tranche.tranche, amountInEok(amounts.claimAmount), amountInEok(amounts.recoveredAmount), amountInEok(amounts.shortfall), amounts.recoveryRatio === null ? null : `${(amounts.recoveryRatio * 100).toFixed(1)}%`]);
+      }
     }
+
+    const ltv = workbook.addWorksheet("04_미분양LTV");
+    addTitle(ltv, "미분양 LTV Matrix", "분양률·할인율별 미분양 환가가치와 LTV");
+    ltv.addRow(["분양률", "미분양률", "할인율", "할인 후 미분양가치", "미분양 LTV", "위험등급"]);
+    setHeader(ltv.getRow(3));
+    for (const row of (runs.unsold_ltv?.resultSnapshot?.rows ?? []) as AnyRecord[]) ltv.addRow([`${money(row.saleRate) * 100}%`, `${money(row.unsoldRate) * 100}%`, `${money(row.discountRate) * 100}%`, money(row.discountedUnsoldValue) / 1e8, `${money(row.unsoldLtv) * 100}%`, row.riskLevel ?? "-"]);
+
+    const stress = workbook.addWorksheet("05_할인분양Stress");
+    addTitle(stress, "할인분양 Stress", "할인율별 Exit 분양률과 선순위 회수율");
+    stress.addRow(["할인율", "Exit 분양률", "선순위 회수율"]);
+    setHeader(stress.getRow(3));
+    for (const [key, metric] of Object.entries((runs.discount_stress?.resultSnapshot?.metrics ?? {}) as AnyRecord)) if (key.endsWith(".exitSaleRate")) stress.addRow([key.replace(".exitSaleRate", "").replace("discount", "") + "%", `${money(metric.value) * 100}%`, `${money((runs.discount_stress?.resultSnapshot?.metrics ?? {})[key.replace("exitSaleRate", "seniorRecoveryRatio")]?.value) * 100}%`]);
   }
-
-  const ltv = workbook.addWorksheet("04_미분양LTV");
-  addTitle(ltv, "미분양 LTV Matrix", "분양률·할인율별 미분양 환가가치와 LTV");
-  ltv.addRow(["분양률", "미분양률", "할인율", "할인 후 미분양가치", "미분양 LTV", "위험등급"]);
-  setHeader(ltv.getRow(3));
-  for (const row of (runs.unsold_ltv?.resultSnapshot?.rows ?? []) as AnyRecord[]) ltv.addRow([`${money(row.saleRate) * 100}%`, `${money(row.unsoldRate) * 100}%`, `${money(row.discountRate) * 100}%`, money(row.discountedUnsoldValue) / 1e8, `${money(row.unsoldLtv) * 100}%`, row.riskLevel ?? "-"]);
-
-  const stress = workbook.addWorksheet("05_할인분양Stress");
-  addTitle(stress, "할인분양 Stress", "할인율별 Exit 분양률과 선순위 회수율");
-  stress.addRow(["할인율", "Exit 분양률", "선순위 회수율"]);
-  setHeader(stress.getRow(3));
-  for (const [key, metric] of Object.entries((runs.discount_stress?.resultSnapshot?.metrics ?? {}) as AnyRecord)) if (key.endsWith(".exitSaleRate")) stress.addRow([key.replace(".exitSaleRate", "").replace("discount", "") + "%", `${money(metric.value) * 100}%`, `${money((runs.discount_stress?.resultSnapshot?.metrics ?? {})[key.replace("exitSaleRate", "seniorRecoveryRatio")]?.value) * 100}%`]);
 
   const statutoryCosts = input.statutoryCostSelection as SavedStatutoryCostSelection | undefined;
   if (purpose === "draft" && Array.isArray(statutoryCosts?.items) && statutoryCosts.items.length > 0) {
@@ -504,6 +555,51 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     adopted.columns.forEach((column) => { column.width = 24; column.alignment = { vertical: "top", wrapText: true }; });
   }
 
+  const market = input.marketSaleAssumption;
+  if (purpose === "draft" && market?.schemaVersion === "realytics-market-sale-assumption-v1" && market.analysisOnly === true) {
+    const marketSheet = workbook.addWorksheet("10_가정분양가와수금");
+    addTitle(marketSheet, "시장 비교 기반 분양가·수금 가정", "선택한 계산에 저장된 가정과 비교 근거를 표시합니다.");
+    marketSheet.addRow(["항목", "저장값"]);
+    setHeader(marketSheet.getRow(3));
+    marketSheet.addRows([
+      ["기준 계산 ID", market.baseCalculationRunId],
+      ["기준 월 / 분양 가정일", `${market.baseMonth} / ${market.plannedRecruitmentDate}`],
+      ["착공·모집 근거 확인", market.recruitmentReadiness?.message ?? "미확인"],
+      ["비교 기준일", market.marketObservedAsOf],
+      ["주택형 / 세대수", `${market.housingType} / ${market.unitCount}`],
+      ["계약면적 (평)", market.contractAreaPy],
+      ["세대당 가정 분양가 (원)", market.unitPriceKrw],
+      ["가정 적용 상품 총매출 (원)", market.grossSaleRevenueKrw],
+      ["전체 기준안 총매출 (원)", market.baselineTotalRevenueKrw],
+      ["전체 가정안 총매출 (원)", market.scenarioTotalRevenueKrw],
+      ["가격 비교 검증값", market.marketBasisHash],
+    ]);
+    for (const row of [9, 10, 11, 12, 13]) marketSheet.getCell(`B${row}`).numFmt = "#,##0";
+    marketSheet.addRow([]);
+    setHeader(marketSheet.addRow(["비교사례", "관측일", "평당 비교가 (원)", "보관 원본", "원본 위치", "보관 원본 ID"]));
+    for (const item of market.comparableBasis.cases as AnyRecord[]) {
+      const locator = item.sourceLocator;
+      const sourceLocation = locator.sheetName ? `${locator.sheetName}!${locator.cellReference}`
+        : `${locator.pageNumber}쪽${locator.row ? ` ${locator.row}행` : ""}`;
+      const caseRow = marketSheet.addRow([item.name, item.baseDate, item.pricePerPy, item.sourceName, sourceLocation, locator.archiveId]);
+      caseRow.getCell(3).numFmt = "#,##0";
+    }
+    marketSheet.addRow([]);
+    setHeader(marketSheet.addRow(["수금 월차", "계약금 (원)", "중도금 (원)", "잔금 (원)", "합계 (원)"]));
+    for (const month of market.collections as AnyRecord[]) {
+      const row = marketSheet.addRow([month.monthIndex, month.contractKrw, month.interimKrw, month.balanceKrw, null]);
+      marketSheet.getCell(`E${row.number}`).value = {
+        formula: `SUM(B${row.number}:D${row.number})`,
+        result: month.contractKrw + month.interimKrw + month.balanceKrw,
+      };
+      for (const column of [2, 3, 4, 5]) row.getCell(column).numFmt = "#,##0";
+    }
+    for (const column of marketSheet.columns) {
+      column.width = 28;
+      column.alignment = { vertical: "top", wrapText: true };
+    }
+  }
+
   for (const sheet of workbook.worksheets) {
     if (purpose === "draft") sheet.getCell("A1").value = `검토용 초안 — ${sheet.getCell("A1").value}`;
     sheet.headerFooter.oddFooter = purpose === "draft" ? "검토용 초안 — 승인·투자의사결정용 자료 아님" : "승인 보고서용 계산자료";
@@ -513,7 +609,8 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   const buffer = await workbook.xlsx.writeBuffer();
   const artifact = new Uint8Array(buffer);
   const safeProjectId = id.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 100) || "project";
-  const fileName = `REALYTICS_${safeProjectId}_CashFlow_${purpose === "draft" ? "DRAFT" : "APPROVED"}.xlsx`;
+  const suffix = scope === "monthly_cashflow" ? "MONTHLY_DRAFT" : purpose === "draft" ? "DRAFT" : "APPROVED";
+  const fileName = `REALYTICS_${safeProjectId}_CashFlow_${suffix}.xlsx`;
   try {
     await recordExportCompletion(id, exportPackage, artifact, fileName);
   } catch (error) {

@@ -287,6 +287,8 @@ def _change_label(path: str) -> str:
         return "상품별 계약면적·분양수입 근거"
     if key.startswith("approvedsalepriceselection"):
         return "승인 분양가·월별 수금 검토"
+    if key.startswith("marketsaleassumption"):
+        return "시장 사례 기반 분양일·가격·수금 가정"
     if key.startswith("statutorycostselection"):
         if ".legalbasis" in key:
             return "법정 비용의 검토 사건일·법령 판본"

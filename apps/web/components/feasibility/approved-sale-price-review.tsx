@@ -97,7 +97,7 @@ export function ApprovedSalePriceReview({ projectId, cashflow, onSaved }: {
       {saved ? <>
         <ApprovedPriceSummary selection={saved} projectId={projectId} />
         {cashflow?.runId ? <a className="inline-block text-sm font-semibold text-blue-700 underline" download
-          href={"/api/projects/" + encodeURIComponent(projectId) + "/cashflow/export?anchorCalculationRunId=" + encodeURIComponent(cashflow.runId)}>
+          href={"/api/projects/" + encodeURIComponent(projectId) + "/cashflow/export?scope=monthly_cashflow&anchorCalculationRunId=" + encodeURIComponent(cashflow.runId)}>
           선택한 계산의 검토용 Excel
         </a> : null}
       </> : null}

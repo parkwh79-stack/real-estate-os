@@ -122,7 +122,7 @@ def approved_sale_price_basis(run: dict) -> tuple[dict | None, str | None]:
         and snapshot.get("financialInputHash") == run["financialInputHash"]
     ):
         return None, "basis_input_unavailable"
-    if APPROVED_SALE_PRICE_SELECTION in snapshot or "statutoryCostSelection" in snapshot:
+    if any(key in snapshot for key in (APPROVED_SALE_PRICE_SELECTION, "statutoryCostSelection", "marketSaleAssumption")):
         return None, "basis_input_unavailable"
     try:
         require_monthly_financing_period(snapshot)
@@ -191,6 +191,23 @@ def _locator(source: SalePriceSource, documents: dict[str, dict]) -> dict:
     return {"archiveId": source.archiveId, "fileName": archived["fileName"], "location": source.location}
 
 
+def replace_product_collection_schedule(
+    product: dict, revenue: int, schedule: list[SaleCollectionMonth], last_month: int,
+) -> None:
+    rows_by_month = {row.monthIndex: row for row in schedule}
+    for key in ("pricePerPy", "monthlyCollectionAmounts", "monthlyCollectionRates", "cumulativeCollectionRates"):
+        product.pop(key, None)
+    product.update(
+        totalSalesRevenue=revenue,
+        collectionSteps=[
+            {"stage": stage, "monthlyCollectionAmounts": [
+                getattr(rows_by_month[month], field) if month in rows_by_month else 0
+                for month in range(last_month + 1)
+            ]} for stage, field in _COLLECTION_FIELDS
+        ],
+    )
+
+
 def _attach_approved_product(
     product: dict, reviewed: ApprovedSalePriceProduct, basis: dict, last_month: int, documents: dict[str, dict],
 ) -> dict:
@@ -206,20 +223,8 @@ def _attach_approved_product(
     price_locator = _locator(reviewed.priceEvidence, documents)
     collections_locator = _locator(reviewed.collectionEvidence, documents)
     revenue = reviewed.unitCount * reviewed.approvedUnitPriceKrw
-    rows_by_month = {row.monthIndex: row for row in schedule}
-    for key in ("pricePerPy", "monthlyCollectionAmounts", "monthlyCollectionRates", "cumulativeCollectionRates"):
-        product.pop(key, None)
-    product.update(
-        totalSalesRevenue=revenue,
-        approvedUnitPriceKrw=reviewed.approvedUnitPriceKrw,
-        collectionSourceLocator=collections_locator,
-        collectionSteps=[
-            {"stage": stage, "monthlyCollectionAmounts": [
-                getattr(rows_by_month[month], field) if month in rows_by_month else 0
-                for month in range(last_month + 1)
-            ]} for stage, field in _COLLECTION_FIELDS
-        ],
-    )
+    replace_product_collection_schedule(product, revenue, schedule, last_month)
+    product.update(approvedUnitPriceKrw=reviewed.approvedUnitPriceKrw, collectionSourceLocator=collections_locator)
     return {**basis, "approvedUnitPriceKrw": reviewed.approvedUnitPriceKrw, "approvedRevenueKrw": revenue,
             "priceSourceLocator": price_locator, "collectionSourceLocator": collections_locator,
             "collections": [row.model_dump() for row in schedule]}
@@ -274,6 +279,10 @@ def review_approved_sale_price_cash_flow(
 def verify_approved_sale_price_reconciliation(request: dict, result: dict, base_run: dict) -> None:
     """Refuse a saved forecast if another product, rounding, or timing broke the total."""
     expected = request[APPROVED_SALE_PRICE_SELECTION]["approvedScenarioTotalRevenueKrw"]
+    verify_sale_revenue_reconciliation(expected, result, base_run)
+
+
+def verify_sale_revenue_reconciliation(expected: int, result: dict, base_run: dict) -> None:
     rows = result["monthlyCashFlow"]
     actual = fsum(value for row in rows for value in row["cashIn"]["salesCollection"].values())
     if (

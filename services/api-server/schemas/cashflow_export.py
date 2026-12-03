@@ -15,6 +15,7 @@ CASHFLOW_EXPORT_ENGINE_KEYS = (
     "unsold_ltv",
     "discount_stress",
 )
+CashflowExportScope = Literal["full", "monthly_cashflow"]
 XLSX_MEDIA_TYPE = (
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 )
@@ -30,6 +31,8 @@ class CashflowExportCompletionRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
     export_purpose: Literal["draft", "approved"] = Field(default="draft", alias="exportPurpose")
+
+    export_scope: CashflowExportScope = Field(default="full", alias="exportScope")
 
     anchor_calculation_run_id: str = Field(
         alias="anchorCalculationRunId",
@@ -77,14 +80,17 @@ class CashflowExportCompletionRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_calculation_run_set(self):
-        expected = set(CASHFLOW_EXPORT_ENGINE_KEYS)
+        if self.export_scope == "monthly_cashflow" and self.export_purpose != "draft":
+            raise ValueError("monthly_cashflow is available only for draft exports")
+        engines = CASHFLOW_EXPORT_ENGINE_KEYS if self.export_scope == "full" else CASHFLOW_EXPORT_ENGINE_KEYS[:1]
+        expected = set(engines)
         actual = set(self.calculation_run_ids)
         if actual != expected:
             raise ValueError(
                 "calculationRunIds must contain the exact Cash Flow export engines"
             )
         normalized_ids: dict[str, str] = {}
-        for engine_key in CASHFLOW_EXPORT_ENGINE_KEYS:
+        for engine_key in engines:
             run_id = str(self.calculation_run_ids.get(engine_key) or "").strip()
             if not run_id or len(run_id) > 200:
                 raise ValueError(
@@ -102,5 +108,6 @@ class CashflowExportCompletionRequest(BaseModel):
 __all__ = [
     "CASHFLOW_EXPORT_ENGINE_KEYS",
     "CashflowExportCompletionRequest",
+    "CashflowExportScope",
     "XLSX_MEDIA_TYPE",
 ]

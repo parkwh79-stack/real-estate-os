@@ -95,9 +95,24 @@ type PreviewParcelBatch = {
 };
 
 type PreviewRequest = { parcelOffset?: number; parcelRevision?: string; parcelIndexes?: number[]; pnus?: string[] };
+type RecruitmentReadiness = {
+  status: "evidence_unconfirmed" | "review_required" | "chronology_conflict" | "evidence_consistent";
+  message: string;
+  route: string;
+  useClassification: string;
+  evidence: Record<string, {
+    label: string;
+    value: string | null;
+    status: "confirmed" | "conflict" | "unconfirmed";
+    sources: Array<{ candidateId: string; locator: { sourceDocumentId: string; pageNumber?: number; sheetName?: string; cell?: string } }>;
+  }>;
+  legalReferences: Array<{ title: string; url: string }>;
+};
+
 type PreviewBatchResult = {
   previewHash: string;
   legalReview: Record<string, unknown>;
+  recruitmentReadiness?: RecruitmentReadiness;
   request: PreviewRequest;
   parcelBatch?: PreviewParcelBatch;
 };
@@ -108,6 +123,60 @@ type PreviewSession = {
   rows: Record<number, PreviewParcelRow>;
   nextOffset: number | null;
 };
+
+const RECRUITMENT_STATUS_LABEL = {
+  evidence_unconfirmed: "근거 확인 필요",
+  review_required: "별도 검토 필요",
+  chronology_conflict: "일정 확인 필요",
+  evidence_consistent: "증빙 날짜 순서 확인",
+};
+
+const RECRUITMENT_ROUTE_LABEL: Record<string, string> = {
+  ordinary_concurrent: "일반 공급 · 착공과 동시 모집 경로",
+  construction_progress: "공정 기준 이후 모집",
+  special: "별도 공급 특례",
+};
+
+function RecruitmentReview({ review, documentsUrl }: { review: RecruitmentReadiness; documentsUrl: string }) {
+  const sourceSeparator = documentsUrl.includes("?") ? "&" : "?";
+  return (
+    <details className="mb-4 rounded-re-control border border-re-border p-3">
+      <summary className="cursor-pointer text-sm font-semibold text-re-text">
+        착공·입주자모집 근거 <span className="ml-2 font-medium text-re-secondary">{RECRUITMENT_STATUS_LABEL[review.status]}</span>
+      </summary>
+      <div className="mt-3 space-y-3 text-sm text-re-secondary">
+        <p>{review.message}</p>
+        {review.route === "ordinary_concurrent" && !["mixed_use", "officetel", "non_housing"].includes(review.useClassification) ? (
+          <p>대지 소유권과 분양보증 등 요건을 갖춘 일반 공급은 착공과 동시에 입주자모집을 시작할 수 있습니다.</p>
+        ) : null}
+        <dl className="divide-y divide-re-border rounded-re-control border border-re-border">
+          {Object.entries(review.evidence).map(([key, item]) => {
+            const value = key === "route" && item.value ? RECRUITMENT_ROUTE_LABEL[item.value] : item.value;
+            return (
+              <div key={key} className="flex flex-wrap justify-between gap-x-3 gap-y-1 px-3 py-2">
+                <dt className="font-medium text-re-text">{item.label}</dt>
+                <dd className="flex flex-wrap gap-2">
+                  <span>{value ?? (item.status === "conflict" ? "근거 불일치" : "미확인")}</span>
+                  {item.sources.map(({ candidateId, locator }, index) => (
+                    <Link key={candidateId + index} className="text-re-action underline"
+                      href={documentsUrl + sourceSeparator + "archiveId=" + encodeURIComponent(locator.sourceDocumentId)}>
+                      {locator.pageNumber ? ("원본 " + locator.pageNumber + "쪽") : (locator.sheetName + " " + locator.cell)}
+                    </Link>
+                  ))}
+                </dd>
+              </div>
+            );
+          })}
+        </dl>
+        <div className="flex flex-wrap gap-x-3 gap-y-2">
+          {review.legalReferences.map(({ title, url }) => (
+            <a className="text-re-action underline" href={url} key={url} target="_blank" rel="noreferrer">{title}</a>
+          ))}
+        </div>
+      </div>
+    </details>
+  );
+}
 
 const PNU_PREVIEW_LABEL = {
   confirmed: "PNU 확인",
@@ -464,7 +533,10 @@ export default function LandAnalysisPage() {
         if (batchRequest.parcelRevision && parcelBatch?.parcelRevision !== batchRequest.parcelRevision) {
           throw new Error("필지 묶음을 확인할 수 없습니다. 미리보기를 다시 시작해 주세요.");
         }
-        const nextBatch = { previewHash: result.previewHash, legalReview: asRecord(result.legalReview), request: batchRequest, parcelBatch };
+        const nextBatch = {
+          previewHash: result.previewHash, legalReview: asRecord(result.legalReview), request: batchRequest, parcelBatch,
+          recruitmentReadiness: result.recruitmentReadiness as RecruitmentReadiness | undefined,
+        };
         setLegalPreview((previous) => mergeParcelPreview(projectId, previous, nextBatch));
         if (!continueAll || !parcelBatch || parcelBatch.nextOffset === null) break;
 
@@ -615,6 +687,10 @@ export default function LandAnalysisPage() {
                   <PermitHeightReview analysis={legalAnalysis} />
                 </div>
               </details>
+            ) : null}
+            {preview?.recruitmentReadiness ? (
+              <RecruitmentReview review={preview.recruitmentReadiness}
+                documentsUrl={projectWorkspaceHref(projectId, "documents/review", activeTrack)} />
             ) : null}
             <LandLegalSummaryActions key={`${projectId}:${preview?.previewHash ?? ""}`} projectId={projectId} previewHash={preview?.previewHash} analysis={legalAnalysis} disabled={running !== null || loading || supersededBatch}
               batch={previewBatch ? {

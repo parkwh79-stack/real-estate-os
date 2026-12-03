@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ProjectWorkspaceLink } from "../layout/project-workspace-link";
 import {
   applyParserV2ApprovedInputs, approveParserV2InputSnapshot, fetchParserInputApplicationPreview,
-  ParserReviewSaveError, selectParserV2CanonicalInput,
+  ParserReviewSaveError, RECRUITMENT_EVIDENCE_LABELS, selectParserV2CanonicalInput,
   type DocumentReviewData, type ParsedFactCandidate, type ParserInputApplicationPreview,
 } from "../../lib/document-review-workspace";
 
@@ -12,16 +12,17 @@ const LABELS: Record<string, string> = {
   "project.name": "사업명", "land.address": "사업지 주소", "land.area_sqm": "전체 대지면적",
   "regulation.applied_far": "계획 용적률", "regulation.applied_bcr": "계획 건폐율",
 };
-const PURPOSE = "project-site-inputs";
+const SITE_INPUT_PURPOSE = "project-site-inputs";
+const RECRUITMENT_EVIDENCE_PURPOSE = "legal-recruitment-evidence";
 const id = (value: unknown) => String(value ?? "").trim();
 const format = (value: unknown, unit?: string) => value == null ? "미기록"
   : typeof value === "number" ? `${Math.round(value).toLocaleString("ko-KR")}${unit === "sqm" ? " ㎡" : unit === "percent" ? "%" : unit ? ` ${unit}` : ""}` : String(value);
 
-function supported(candidate: ParsedFactCandidate) {
+function supported(candidate: ParsedFactCandidate, labels: Record<string, string>) {
   const metadata = candidate.metadata as Record<string, unknown> | undefined;
   const field = id(candidate.canonicalField ?? candidate.fieldKey);
   const planning = field === "regulation.applied_far" || field === "regulation.applied_bcr";
-  return Boolean(LABELS[field]) && (!planning || ["design", "approved_design"].includes(id(metadata?.regulatoryBasis))) && !candidate.entityId
+  return Object.hasOwn(labels, field) && (!planning || ["design", "approved_design"].includes(id(metadata?.regulatoryBasis))) && !candidate.entityId
     && !metadata?.referenceOnly && !metadata?.noFuturePfProjection
     && !candidate.validationCodes?.includes("FACT_BASIS_REQUIRED");
 }
@@ -41,14 +42,17 @@ export function ApprovedInputSelectionPanel({ projectId, data, candidate, disabl
     .sort((left, right) => Number(left.decisionSequence) - Number(right.decisionSequence)) : [];
   const decision = decisions.at(-1);
   const field = id(candidate?.canonicalField ?? candidate?.fieldKey);
+  const recruitmentEvidence = Object.hasOwn(RECRUITMENT_EVIDENCE_LABELS, field);
+  const labels = recruitmentEvidence ? RECRUITMENT_EVIDENCE_LABELS : LABELS;
+  const purpose = recruitmentEvidence ? RECRUITMENT_EVIDENCE_PURPOSE : SITE_INPUT_PURPOSE;
   const candidateSelections = selections.filter((item) => id(item.canonicalField ?? item.fieldKey) === field && !item.entityId)
     .sort((left, right) => Number(left.selectionVersion) - Number(right.selectionVersion));
   const previousSelection = candidateSelections.at(-1);
   const alreadySelected = previousSelection?.validityStatus === "active" && previousSelection.candidateId === candidate?.candidateId
     && previousSelection.reviewDecisionId === decision?.reviewDecisionId;
   const approvedSelections = useMemo(() => selections.filter((item) => item.validityStatus === "active" && item.approvalStatus === "approved"
-    && all.some((value) => value.candidateId === item.candidateId && supported(value))), [all, selections]);
-  const latestSnapshot = snapshots.filter((item) => item.purpose === PURPOSE)
+    && all.some((value) => value.candidateId === item.candidateId && supported(value, labels))), [all, labels, selections]);
+  const latestSnapshot = snapshots.filter((item) => item.purpose === purpose)
     .sort((left, right) => Number(left.snapshotVersion) - Number(right.snapshotVersion)).at(-1);
   const activeSnapshots = useMemo(() => snapshots.filter((item) => item.validityStatus === "active" && item.approvalStatus === "approved"
     && item.inputItems?.some((value) => LABELS[id(value.fieldKey)] && !value.entityId)), [snapshots]);
@@ -63,7 +67,7 @@ export function ApprovedInputSelectionPanel({ projectId, data, candidate, disabl
   const busyRef = useRef(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState<{ kind: "selection" | "snapshot" | "application"; id: string; before: DocumentReviewData; allowMissing?: boolean } | null>(null);
+  const [pending, setPending] = useState<{ kind: "selection" | "snapshot" | "application"; id: string; before: DocumentReviewData; allowMissing?: boolean; purpose?: string } | null>(null);
   const activeProject = useRef(projectId);
   activeProject.current = projectId;
   const locked = disabled || busy || Boolean(pending);
@@ -87,7 +91,9 @@ export function ApprovedInputSelectionPanel({ projectId, data, candidate, disabl
       : snapshots.some((item) => item.snapshotId === pending.id);
     if (found) {
       setMessage(pending.kind === "selection" ? "선택한 값을 최신 원장에서 확인했습니다. 승인본에 포함할 값은 아래에서 직접 선택하세요."
-        : "승인본 저장을 확인했습니다. 프로젝트 입력 반영은 현재 값과 비교한 뒤 별도로 실행하세요.");
+        : pending.purpose === RECRUITMENT_EVIDENCE_PURPOSE
+          ? "착공·모집 근거를 저장했습니다. 토지·인허가 미리보기에서 확인할 수 있습니다."
+          : "승인본 저장을 확인했습니다. 프로젝트 입력 반영은 현재 값과 비교한 뒤 별도로 실행하세요.");
       setError(null); setPending(null); setSnapshotConsent(false);
     } else if (pending.allowMissing) {
       setPending(null); setSelectionConsent(""); setSnapshotConsent(false);
@@ -101,12 +107,12 @@ export function ApprovedInputSelectionPanel({ projectId, data, candidate, disabl
     try {
       await request();
       if (activeProject.current !== projectId) return;
-      setPending({kind, id: mutationId, before: data});
+      setPending({kind, id: mutationId, before: data, purpose});
       if (!await onRefresh()) setError("저장 응답은 받았지만 최신 원장을 불러오지 못했습니다. 저장 기록을 다시 확인해 주세요.");
     } catch (caught) {
       if (activeProject.current !== projectId) return;
       setError(caught instanceof Error ? caught.message : "승인 입력 저장에 실패했습니다.");
-      if (caught instanceof ParserReviewSaveError && caught.requiresReload) setPending({kind, id: mutationId, before: data, allowMissing: caught.status === 409});
+      if (caught instanceof ParserReviewSaveError && caught.requiresReload) setPending({kind, id: mutationId, before: data, allowMissing: caught.status === 409, purpose});
     } finally { busyRef.current = false; setBusy(false); }
   }
 
@@ -156,15 +162,18 @@ export function ApprovedInputSelectionPanel({ projectId, data, candidate, disabl
     } finally { busyRef.current = false; setBusy(false); }
   }
 
-  const available = candidate && supported(candidate);
+  const available = candidate && supported(candidate, labels);
   const blockedReason = !available ? "사업 기본정보와 출처가 확인된 계획 용적률·건폐율을 반영할 수 있습니다. 이 항목은 원본 근거에서 별도로 검토하세요."
     : decision?.action !== "approve" ? "별도 사람 검토자의 승인 결정이 먼저 필요합니다."
       : candidate.conflictStatus === "open" || candidate.validationStatus === "blocked" ? "열린 충돌이나 차단 검증 항목을 먼저 확인하세요." : null;
   const buttonClass = "min-h-10 rounded-lg border border-indigo-200 bg-white px-3 py-2 text-xs font-bold text-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 dark:border-indigo-900 dark:bg-slate-950 dark:text-indigo-200";
-  return <section aria-label="승인 입력 선택과 프로젝트 반영" className="mt-4 space-y-4 border-t border-slate-200 pt-4 dark:border-slate-800">
-    <div><h3 className="text-sm font-black">승인 입력 선택과 반영</h3>
-      <p className="mt-1 text-xs leading-5 text-slate-500">사람 검토 → 사용할 값 선택 → 승인본 저장 → 현재 입력과 비교 → 선택 반영 순서입니다.</p>
-      <ProjectWorkspaceLink projectId={projectId} path="input-package" className="mt-2 inline-block text-xs font-bold text-indigo-600 underline">분석용 가정은 자료 입력에서 계속 검토</ProjectWorkspaceLink></div>
+  return <section aria-label={recruitmentEvidence ? "착공·입주자모집 근거 선택과 저장" : "승인 입력 선택과 프로젝트 반영"} className="mt-4 space-y-4 border-t border-slate-200 pt-4 dark:border-slate-800">
+    <div><h3 className="text-sm font-black">{recruitmentEvidence ? "착공·입주자모집 근거 저장" : "승인 입력 선택과 반영"}</h3>
+      <p className="mt-1 text-xs leading-5 text-slate-500">{recruitmentEvidence
+        ? "사람이 검토한 날짜와 원본을 선택해 저장하면 토지·인허가 미리보기에서 다시 확인할 수 있습니다."
+        : "사람 검토 → 사용할 값 선택 → 승인본 저장 → 현재 입력과 비교 → 선택 반영 순서입니다."}</p>
+      {recruitmentEvidence ? <ProjectWorkspaceLink projectId={projectId} path="land" className="mt-2 inline-block text-xs font-bold text-indigo-600 underline">토지·인허가 미리보기 열기</ProjectWorkspaceLink>
+        : <ProjectWorkspaceLink projectId={projectId} path="input-package" className="mt-2 inline-block text-xs font-bold text-indigo-600 underline">분석용 가정은 자료 입력에서 계속 검토</ProjectWorkspaceLink>}</div>
     {error ? <p role="alert" className="rounded-lg bg-rose-50 p-3 text-xs leading-5 text-rose-800">{error}</p> : null}
     {message ? <p role="status" className="rounded-lg bg-emerald-50 p-3 text-xs leading-5 text-emerald-800">{message}</p> : null}
     {pending ? <button type="button" className={buttonClass} disabled={busy} onClick={() => {
@@ -173,7 +182,7 @@ export function ApprovedInputSelectionPanel({ projectId, data, candidate, disabl
     }}>저장 기록 다시 확인</button> : null}
     <div className="space-y-2 rounded-lg bg-slate-50 p-3 text-xs dark:bg-slate-900">
       <p className="font-black">1. 선택한 후보를 입력값으로 지정</p>
-      {candidate ? <p>{LABELS[field] || "지원 범위 밖 항목"} · {format(candidate.normalizedValue, candidate.unit)}</p> : null}
+      {candidate ? <p>{labels[field] || "지원 범위 밖 항목"} · {format(candidate.normalizedValue, candidate.unit)}</p> : null}
       {previousSelection ? <p>기존 선택값: {format(previousSelection.normalizedValue, previousSelection.unit)} · 버전 {previousSelection.selectionVersion}</p> : null}
       {candidate?.sourceLocator ? <p className="break-words text-slate-500">원본: {id(candidate.sourceLocator.sheetName) || id(candidate.documentVersionId)} {id(candidate.sourceLocator.cellReference) || id(candidate.sourceLocator.pageNumber)}</p> : null}
       {blockedReason ? <p className="leading-5 text-amber-800">{blockedReason}</p> : <>
@@ -192,20 +201,20 @@ export function ApprovedInputSelectionPanel({ projectId, data, candidate, disabl
       {approvedSelections.length ? approvedSelections.map((selection) => <label key={id(selection.selectionId)} className="flex gap-2 leading-5">
         <input type="checkbox" checked={chosenSelections.includes(id(selection.selectionId))} disabled={locked} onChange={(event) => {
           setChosenSelections((values) => event.target.checked ? [...values, id(selection.selectionId)] : values.filter((value) => value !== selection.selectionId)); setSnapshotConsent(false);
-        }} />{LABELS[id(selection.fieldKey ?? selection.canonicalField)]} · {format(selection.normalizedValue, selection.unit)}
+        }} />{labels[id(selection.fieldKey ?? selection.canonicalField)]} · {format(selection.normalizedValue, selection.unit)}
       </label>) : <p className="text-slate-500">선택된 기본 입력이 없습니다. 위에서 검토된 값을 직접 선택하세요.</p>}
       <label className="flex gap-2 leading-5"><input type="checkbox" checked={snapshotConsent} disabled={locked || !chosenSelections.length}
-        onChange={(event) => setSnapshotConsent(event.target.checked)} />선택한 값만 승인본으로 저장합니다. 프로젝트 입력 반영은 다음 단계입니다.</label>
+        onChange={(event) => setSnapshotConsent(event.target.checked)} />{recruitmentEvidence ? "보관할 근거 날짜를 모두 확인했습니다." : "선택한 값만 승인본으로 저장합니다. 프로젝트 입력 반영은 다음 단계입니다."}</label>
       <button type="button" className={buttonClass} disabled={locked || !snapshotConsent || !chosenSelections.length
         || chosenSelections.some((value) => !approvedSelections.some((item) => item.selectionId === value))}
         onClick={() => { const snapshotId = `web-snapshot-${crypto.randomUUID()}`;
           void save("snapshot", snapshotId, () => approveParserV2InputSnapshot(projectId, { snapshotId,
             selectionIds: chosenSelections, expectedSelectionVersions: Object.fromEntries(approvedSelections.filter((item) => chosenSelections.includes(id(item.selectionId)))
-              .map((item) => [id(item.selectionId), Number(item.selectionVersion)])), purpose: PURPOSE,
+              .map((item) => [id(item.selectionId), Number(item.selectionVersion)])), purpose,
             supersedesSnapshotId: latestSnapshot ? id(latestSnapshot.snapshotId) : undefined }));
         }}>선택한 값으로 승인본 저장</button>
     </div>
-    <div className="space-y-2 rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800">
+    {!recruitmentEvidence ? <div className="space-y-2 rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800">
       <p className="font-black">3. 현재 입력과 비교한 뒤 반영</p>
       <label className="block">사용할 승인본<select aria-label="반영할 승인본" value={snapshotId} disabled={locked} className="mt-1 min-h-10 w-full rounded-lg border bg-transparent p-2"
         onChange={(event) => {setChosenSnapshot(event.target.value); setPreview(null); setChosenFields([]); setApplicationConsent(false);}}>
@@ -229,6 +238,6 @@ export function ApprovedInputSelectionPanel({ projectId, data, candidate, disabl
         <button type="button" className={buttonClass} disabled={locked || !applicationConsent || !chosenFields.length} onClick={() => void apply()}>선택한 승인 입력을 프로젝트에 반영</button>
         <ProjectWorkspaceLink projectId={projectId} path="land" className="block font-bold text-indigo-600 underline">토지 화면에서 반영값 확인</ProjectWorkspaceLink>
       </> : null}
-    </div>
+    </div> : null}
   </section>;
 }

@@ -337,7 +337,7 @@ def review_statutory_cost_cash_flow(
 
     previous_items = _previous_cost_items(previous_run, selection)
     request = _external_candidate_request(project, source)
-    for key in ("programAreaBasis", "programRevenueBasis", "approvedSalePriceSelection"):
+    for key in ("programAreaBasis", "programRevenueBasis", "approvedSalePriceSelection", "marketSaleAssumption"):
         if key in source:
             request[key] = source[key]
     source_metadata = request["sourceMetadata"]

@@ -52,6 +52,8 @@ def _cash_flow_request(project_data: Dict[str, Any], input_data: Dict[str, Any])
     direct_request = _direct_cash_flow_request(input_data)
     approved_request = _approved_canonical_cash_flow_request(project_data)
     if direct_request is not None:
+        if "marketSaleAssumption" in direct_request:
+            raise ValueError("시장 비교 분양 가정 화면에서 근거를 다시 확인한 뒤 계산하세요.")
         if "approvedSalePriceSelection" in direct_request:
             raise ValueError("승인 분양가를 채택하려면 기준 실행을 사용해 승인 분양가 검토에서 다시 계산하세요.")
         if "statutoryCostSelection" in direct_request:
@@ -299,6 +301,10 @@ def _external_candidate_request(
     source_metadata.pop("statutoryCostSelection", None)
     candidate.pop("approvedSalePriceSelection", None)
     source_metadata.pop("approvedSalePriceSelection", None)
+    candidate.pop("marketSaleAssumption", None)
+    source_metadata.pop("marketSaleAssumption", None)
+    if isinstance(candidate.get("source_metadata"), dict):
+        candidate["source_metadata"].pop("marketSaleAssumption", None)
 
     for key in (
         "source_metadata",

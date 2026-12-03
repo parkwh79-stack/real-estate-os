@@ -21,9 +21,9 @@ from parsing_platform.registry import ParserModuleManifest
 from parsing_platform.schema_contracts import GENERIC_MODULE_INPUT_SCHEMA
 
 MODULE_ID = "source_review_candidates"
-MODULE_VERSION = "1.2.0"
+MODULE_VERSION = "1.3.0"
 PROFILE_ID = "realytics.source_review_candidates"
-PROFILE_VERSION = "1.2.0"
+PROFILE_VERSION = "1.3.0"
 MAX_PAGES = 20
 MAX_CHUNKS = 10000
 MAX_WORKBOOK_CHUNKS = 2500
@@ -472,7 +472,56 @@ def _bridge_table_rows(chunks):
                     yield ("financing.tranche.maturity_date", maturity.isoformat(), None, entity, raw, evidence, common)
 
 
+
+_RECRUITMENT_DATE_FIELDS = {
+    "착공신고필증": {"착공신고수리일": "start_report_accepted_date"},
+    "착공신고수리통지서": {"착공신고수리일": "start_report_accepted_date"},
+    "착공확인서": {"실제착공일": "start_confirmed_date", "착공일": "start_confirmed_date"},
+    "입주자모집승인서": {"입주자모집승인일": "recruitment_approved_date"},
+    "입주자모집공고": {"입주자모집공고일": "notice_date"},
+    "입주자모집공고문": {"입주자모집공고일": "notice_date"},
+    "분양보증서": {"분양보증개시일": "guarantee_effective_date", "보증개시일": "guarantee_effective_date"},
+}
+_RECRUITMENT_DATE = re.compile(
+    r"([0-9]{4})\s*(?:[./-]|년)\s*([0-9]{1,2})\s*(?:[./-]|월)\s*([0-9]{1,2})(?:\s*[.일])?"
+)
+
+
+def _pdf_recruitment_dates(chunks):
+    pages = {}
+    for chunk in chunks:
+        if chunk.get("kind") != "pdf_text_block" or (chunk.get("metadata") or {}).get("planningOcrReferenceOnly"):
+            continue
+        locator = chunk["sourceLocator"]
+        page = int(locator.get("pageNumber") or 0)
+        if 1 <= page <= MAX_PAGES:
+            pages.setdefault(page, []).extend(
+                (line.strip(), locator) for line in str(chunk.get("text") or "").splitlines() if line.strip()
+            )
+    for lines in pages.values():
+        forms = {
+            re.sub(r"\s+", "", heading)
+            for heading, _ in lines[:5]
+        } & _RECRUITMENT_DATE_FIELDS.keys()
+        if len(forms) != 1:
+            continue
+        fields = _RECRUITMENT_DATE_FIELDS[next(iter(forms))]
+        for line, locator in lines:
+            label, separator, raw = line.replace("：", ":").partition(":")
+            field = fields.get(re.sub(r"\s+", "", label))
+            matched = _RECRUITMENT_DATE.fullmatch(raw.strip()) if separator and field else None
+            if not matched:
+                continue
+            try:
+                value = date(*map(int, matched.groups())).isoformat()
+            except ValueError:
+                continue
+            yield "legal.recruitment." + field, value, None, None, raw.strip(), [locator], {
+                "extractionRule": "housing_recruitment_form_labeled_date_v1",
+            }
+
 def _review_rows(chunks, authority):
+    yield from _pdf_recruitment_dates(chunks)
     yield from _workbook_regulatory_rows(chunks, authority)
     yield from _pdf_regulatory_rows(chunks, authority)
     for label, raw, evidence in _pairs(chunks):

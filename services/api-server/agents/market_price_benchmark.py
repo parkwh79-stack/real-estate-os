@@ -261,3 +261,31 @@ def analyze_price_benchmark(
         "status": status, "asOfDate": as_of.isoformat(), "subjects": subjects,
         "policy": {"maxAgeMonths": _MAX_AGE_MONTHS, "areaToleranceRatio": _AREA_TOLERANCE_RATIO, "minCaseCount": _MIN_CASE_COUNT},
     }
+
+
+def estimate_reviewed_apartment_price(
+    reviewed_market_evidence: Iterable[dict], archive_options: list[dict], *, as_of: date,
+    contract_area_py: float, comparable_kind: str, price_terms: dict,
+) -> dict:
+    """Summarize reviewed cases for a dated apartment sale assumption."""
+    group = {"official_presale_offer": "presaleOffers", "presale_contract": "presales", "trade": "transactions"}[comparable_kind]
+    archives = {
+        option["archiveId"]: {"originalFileName": option["fileName"]} for option in archive_options
+    }
+    area = py_to_sqm(contract_area_py)
+    radius = MARKET_AREA_DEFAULTS["apartment"][0]
+    matches = [
+        case for case in _cases(reviewed_market_evidence, archives, as_of)
+        if case["group"] == group and case["productType"] == "apartment" and case["areaBasis"] == "contract"
+        and case["reviewRecordKey"] and case["distanceM"] <= radius
+        and abs(case["areaSqm"] - area) <= area * _AREA_TOLERANCE_RATIO and case["priceTerms"] == price_terms
+    ]
+    matches.sort(key=lambda case: (case["distanceM"], case["baseDate"], case["name"], case["reviewRecordKey"]))
+    selected = matches[:12]
+    summary = _summary(selected, None)
+    if len(selected) >= _MIN_CASE_COUNT:
+        summary["medianPerPy"] = median(case["pricePerPy"] for case in selected)
+    return {
+        **summary, "eligibleCount": len(matches), "areaBasis": "contract", "maxDistanceM": radius,
+        "maxAgeMonths": _MAX_AGE_MONTHS, "areaToleranceRatio": _AREA_TOLERANCE_RATIO, "minCaseCount": _MIN_CASE_COUNT,
+    }

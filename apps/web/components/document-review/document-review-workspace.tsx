@@ -33,6 +33,7 @@ import {
   fetchPdfPagePreview,
   pdfLocatorOverlay,
   ParserReviewSaveError,
+  RECRUITMENT_EVIDENCE_LABELS,
   recordParserV2Review,
   resolveParserV2Conflict,
   safeSourceUrl,
@@ -224,6 +225,7 @@ const REGULATION_FACT_LABELS: Record<string, string> = {
 const REGULATION_COMPARISON_LABELS: Record<string, string> = { lte: "이하", lt: "미만", gte: "이상", gt: "초과" };
 
 function factLabel(fact: WorkspaceFact) {
+  if (RECRUITMENT_EVIDENCE_LABELS[fact.fieldKey]) return RECRUITMENT_EVIDENCE_LABELS[fact.fieldKey];
   if (REGULATION_FACT_LABELS[fact.fieldKey]) return REGULATION_FACT_LABELS[fact.fieldKey];
   const labels: Record<string, string> = {
     "financing.tranche.loan_amount": "대출금",

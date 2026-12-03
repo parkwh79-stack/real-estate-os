@@ -2,33 +2,42 @@
 from copy import deepcopy
 
 from agents.legal_permit_route import approval_document_route
+from use_cases.housing_recruitment_readiness import RECRUITMENT_FIELD_KEYS, is_recruitment_document
 
 
 PERMIT_TOKENS = ("permit", "approval", "authorization", "regulation", "zoning", "land_use", "building_code", "인허가", "허가", "토지이용")
 
 
 def resolve_stored_permit_documents(project_id, project, store, tenant_id):
-    documents = [
-        deepcopy(row) for row in project.get('source_documents') or []
-        if approval_document_route(row)
-        or any(token in str(row.get('documentType') or '').casefold() for token in PERMIT_TOKENS)
-    ]
-    for document in documents:
-        document['verificationStatus'] = 'candidate'
-        document['evidenceStage'] = 'source_only'
-    if not documents:
+    archives = project.get('source_documents') or []
+    if not archives:
         return []
-    if not tenant_id:
-        return documents
 
     def scoped(rows):
         if any(str(row.get('tenantId')) != tenant_id or str(row.get('projectId')) != project_id for row in rows):
             raise ValueError('permit_evidence_scope_mismatch')
         return rows
 
+    candidates = scoped(store.list_candidates(tenant_id, project_id)) if tenant_id else []
+    recruitment_hashes = {
+        candidate['sourceHash'] for candidate in candidates
+        if candidate.get('sourceHash') and candidate.get('canonicalField') in RECRUITMENT_FIELD_KEYS
+    }
+    documents = [
+        deepcopy(row) for row in archives
+        if approval_document_route(row) or is_recruitment_document(row)
+        or (row.get('originalFileHash') or row.get('sha256') or row.get('archiveId')) in recruitment_hashes
+        or any(token in str(row.get('documentType') or '').casefold() for token in PERMIT_TOKENS)
+    ]
+    for document in documents:
+        document.pop('recruitmentEvidence', None)
+        document['verificationStatus'] = 'candidate'
+        document['evidenceStage'] = 'source_only'
+    if not tenant_id or not documents:
+        return documents
+
     versions = scoped(store.list_document_versions(tenant_id, project_id))
     runs = scoped(store.list_parsing_runs(tenant_id, project_id))
-    candidates = scoped(store.list_candidates(tenant_id, project_id))
     reviews = scoped(store.list_review_decisions(tenant_id, project_id))
     snapshots = scoped(store.list_approved_input_snapshots(tenant_id, project_id))
     retired_versions = {row.get('supersedesDocumentVersionId') for row in versions}
@@ -77,6 +86,8 @@ def resolve_stored_permit_documents(project_id, project, store, tenant_id):
                 accepted.append({**deepcopy(document), 'verificationStatus': 'human_reviewed', 'evidenceStage': 'approved',
                     'snapshotId': snapshot_id, 'candidateId': candidate['candidateId'],
                     'reviewDecisionId': selection['reviewDecisionId'],
+                    **({'recruitmentEvidence': {'fieldKey': field, 'value': selection['normalizedValue']}}
+                       if field in RECRUITMENT_FIELD_KEYS else {}),
                     'sourceLocator': {**locator, 'sourceDocumentId': archive, 'contentHash': source_hash,
                                       'pageNumber': locator.get('pageNumber', locator.get('page'))}})
         resolved.extend(accepted or [document])

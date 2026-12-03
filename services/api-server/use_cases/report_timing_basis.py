@@ -69,6 +69,36 @@ def _source_status(value):
     return "분석용 결과 — 근거 미확인·추정 포함"
 
 
+def _market_sale_review(assumption: dict) -> dict:
+    comparable = _object(assumption.get("comparableBasis"))
+    readiness = _object(assumption.get("recruitmentReadiness"))
+    scenario = _object(readiness.get("scenario"))
+    return {
+        "구분": "인근 비교사례에 따른 분석용 분양가격과 수금계획",
+        "가정 입주자모집일": assumption.get("plannedRecruitmentDate"),
+        "시장 자료 기준일": assumption.get("marketObservedAsOf"),
+        "주택형": assumption.get("housingType"),
+        "분양 세대수": assumption.get("unitCount"),
+        "세대당 예상 분양가(원)": assumption.get("unitPriceKrw"),
+        "해당 주택형 예상 매출(원)": assumption.get("grossSaleRevenueKrw"),
+        "착공·입주자모집 검토": readiness.get("message"),
+        "확인된 착공일보다 앞선 가정": scenario.get("beforeDocumentedStart"),
+        "보완 자료": [row["label"] for row in readiness.get("missingEvidence", [])],
+        "비교 근거": [
+            {
+                "사례": case.get("name"),
+                "기준일": case.get("baseDate"),
+                "평당 가격(원)": case.get("pricePerPy"),
+                "원본": case.get("sourceName"),
+                "쪽": _object(case.get("sourceLocator")).get("pageNumber"),
+                "시트": _object(case.get("sourceLocator")).get("sheetName"),
+                "셀": _object(case.get("sourceLocator")).get("cellReference"),
+            }
+            for case in comparable.get("cases", [])
+        ],
+    }
+
+
 def timing_sections(report: dict) -> tuple[dict, dict]:
     """Derive display sections without resolving dates or rerunning collection rules."""
     sections = {key: {"상태": "미확인 — 현금흐름 계산 미선택", "검토 한계": NOTE}
@@ -99,6 +129,12 @@ def timing_sections(report: dict) -> tuple[dict, dict]:
         "원본 위치": _business_locator(provenance.get("salesCollection")),
         "월차 기준": "저장 결과 목록의 첫 행은 M0이며 이후 행은 M1, M2 순서입니다. 누락된 결과는 월별 현금흐름이나 기본 수금비율로 다시 만들지 않습니다.",
     }
+    market_assumption = _object(source.get("marketSaleAssumption"))
+    if market_assumption.get("schemaVersion") == "realytics-market-sale-assumption-v1":
+        sections["projectSchedule"]["가정 입주자모집일"] = market_assumption.get("plannedRecruitmentDate")
+        sections["salesPaymentSchedule"]["상태"] = "분석용 결과 — 인근 비교사례와 가정 수금 일정"
+        sections["salesPaymentSchedule"]["분양 가정과 근거"] = _market_sale_review(market_assumption)
+
     period_basis = _object(result.get("periodBasis"))
     if period_basis.get("kind") == "source_sequence":
         sections["projectSchedule"]["일정 해석"] = (
@@ -138,6 +174,9 @@ def timing_sections(report: dict) -> tuple[dict, dict]:
                                       "allocation": "inputSnapshot.collectionAllocationRules" if "collectionAllocationRules" in source else "inputSnapshot.collection_allocation_rules",
                                       "provenance": "resultSnapshot.scheduleProvenance.collectionAllocation", "participants": participant_paths},
     }
+    if market_assumption.get("schemaVersion") == "realytics-market-sale-assumption-v1":
+        basis["sectionPaths"]["projectSchedule"]["recruitmentAssumption"] = "inputSnapshot.marketSaleAssumption.plannedRecruitmentDate"
+        basis["sectionPaths"]["salesPaymentSchedule"]["marketAssumption"] = "inputSnapshot.marketSaleAssumption"
     return sections, basis
 
 

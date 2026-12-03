@@ -182,6 +182,18 @@ _FIELDS: tuple[FieldDefinition, ...] = (
     FieldDefinition("regulation.historical_bcr_limit", "land_legal", "number", ("percent",), minimum=0, maximum=100),
     FieldDefinition("regulation.reported_far", "land_legal", "number", ("percent",), minimum=0, maximum=10000),
     FieldDefinition("regulation.reported_bcr", "land_legal", "number", ("percent",), minimum=0, maximum=100),
+    FieldDefinition(
+        "legal.recruitment.route",
+        "land_legal",
+        "string",
+        allowed_values=("ordinary_concurrent", "construction_progress", "special"),
+    ),
+    FieldDefinition("legal.recruitment.start_report_accepted_date", "land_legal", "date"),
+    FieldDefinition("legal.recruitment.start_confirmed_date", "land_legal", "date"),
+    FieldDefinition("legal.recruitment.site_right_secured_date", "land_legal", "date"),
+    FieldDefinition("legal.recruitment.guarantee_effective_date", "land_legal", "date"),
+    FieldDefinition("legal.recruitment.recruitment_approved_date", "land_legal", "date"),
+    FieldDefinition("legal.recruitment.notice_date", "land_legal", "date"),
     FieldDefinition("land.address", "land_legal", "string", entity_cardinality="entity_optional"),
     FieldDefinition(
         "land.pnu",

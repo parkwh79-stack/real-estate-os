@@ -111,6 +111,50 @@ def test_native_pdf_candidates_keep_exact_page_bbox_and_stop_before_later_pages(
     assert output["summary"]["coverage"] == "partial"
 
 
+def test_native_recruitment_documents_keep_labeled_dates_as_review_candidates():
+    import fitz
+
+    forms = [
+        ["착 공 신 고 필 증", "착공신고 수리일 : 2026. 10. 1.", "착공 예정일 : 2026. 12. 1."],
+        ["착공확인서", "실제 착공일: 2026-10-02", "착공 확인일: 2026-10-05"],
+        ["입주자모집승인서", "입주자모집 승인일: 2026년 10월 2일"],
+        ["입주자모집공고문", "입주자모집공고일: 2026.10.03.", "입주자모집공고일: 2026.02.30."],
+        ["사업계획 일정", "입주자모집공고일: 2026-12-02"],
+    ]
+    with fitz.open() as pdf:
+        for lines in forms:
+            page = pdf.new_page()
+            for index, line in enumerate(lines):
+                page.insert_text((60, 70 + 20 * index), line, fontname="korea")
+        content = pdf.tobytes()
+    original = ArchivedDocument(
+        tenant_id="tenant-1", project_id="project-1", archive_id=hashlib.sha256(content).hexdigest(),
+        filename="renamed-original.pdf", content_type="application/pdf", content=content,
+    )
+    memory = MemoryRecords()
+    store = ParserV2RecordStore(upsert_fn=memory.upsert, list_fn=memory.list)
+    result = run_structural_parsing_use_case(
+        document=original, actor_id="reader", profile=source_review_profile(project_id="project-1"),
+        orchestrator=build_parser_v2_runtime_orchestrator(), record_store=store,
+    )
+    assert result["parsingRun"]["executionStatus"] == "completed", result
+    candidates = store.list_candidates("tenant-1", "project-1")
+    assert {
+        (item["canonicalField"], item["normalizedValue"], item["sourceLocator"]["pageNumber"])
+        for item in candidates if item["canonicalField"].startswith("legal.recruitment.")
+    } == {
+        ("legal.recruitment.start_report_accepted_date", "2026-10-01", 1),
+        ("legal.recruitment.start_confirmed_date", "2026-10-02", 2),
+        ("legal.recruitment.recruitment_approved_date", "2026-10-02", 3),
+        ("legal.recruitment.notice_date", "2026-10-03", 4),
+    }
+    for item in candidates:
+        assert item["approvalStatus"] != "approved"
+        assert item["metadata"]["requiresHumanReview"]
+        assert item["sourceLocator"]["rawTextSha256"]
+        assert item["sourceLocator"]["fileSha256"] == original.sha256
+
+
 def test_reserved_profile_executes_existing_archive_through_http(monkeypatch):
     from test_project_parser_v2_router import _client
 

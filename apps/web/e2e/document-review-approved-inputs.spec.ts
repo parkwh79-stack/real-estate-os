@@ -8,28 +8,30 @@ const archiveId = "a".repeat(64);
 const fields = ["project.name", "land.address", "land.area_sqm"];
 const values = ["승인된 사업", "서울특별시 중랑구 상봉동 1-1", 1234.56];
 
-async function fixture(page: Page, seeded = false) {
+async function fixture(page: Page, seeded = false, recruitment = false) {
+  const candidateFields = recruitment ? [...fields, "legal.recruitment.start_report_accepted_date"] : fields;
+  const candidateValues = recruitment ? [...values, "2026-10-01"] : values;
   const state = { selections: [] as CanonicalSelectionRecord[], snapshots: [] as ApprovedInputSnapshotRecord[],
     posts: [] as { path: string; body: Record<string, unknown> }[], landPreviews: [] as unknown[],
     selectionStatus: 201, snapshotStatus: 201, applyStatus: 200,
     failReads: false, omitSavedSelection: false, failReadsAfterSelection: false, failPreviewAfterApply: false, malformedSelection: false,
     current: ["기존 사업", "기존 주소", 100] as unknown[], lastApplication: null as ParserInputApplicationPreview["lastApplication"],
   };
-  const candidates = fields.map((fieldKey, index) => ({ candidateId: `candidate-${index}`, parsingRunId: "site-run",
-    documentVersionId: "site-v1", fieldKey, normalizedValue: values[index], rawValue: values[index],
+  const candidates = candidateFields.map((fieldKey, index) => ({ candidateId: `candidate-${index}`, parsingRunId: "site-run",
+    documentVersionId: "site-v1", fieldKey, normalizedValue: candidateValues[index], rawValue: candidateValues[index],
     unit: index === 2 ? "sqm" : undefined, presenceStatus: "present", reviewStatus: "reviewed",
     approvalStatus: "approved", validationStatus: "passed", validationCodes: [], conflictStatus: "none",
     sourceLocator: { documentVersionId: "site-v1", fileSha256: archiveId, pageNumber: index + 1, paragraphIndex: 1 },
   }));
   const addSelection = (index: number, selectionId = `selection-${index}`) => {
     const result = { selectionId, candidateId: `candidate-${index}`, reviewDecisionId: `decision-${index}`,
-      fieldKey: fields[index], normalizedValue: values[index], unit: index === 2 ? "sqm" : undefined,
+      fieldKey: candidateFields[index], normalizedValue: candidateValues[index], unit: index === 2 ? "sqm" : undefined,
       selectionVersion: 1, validityStatus: "active", approvalStatus: "approved" };
     state.selections.push(result); return result;
   };
-  const addSnapshot = (snapshotId: string, selectionIds: string[]) => {
+  const addSnapshot = (snapshotId: string, selectionIds: string[], purpose = "project-site-inputs") => {
     const result = { snapshotId, selectionIds, selections: state.selections.filter((item) => selectionIds.includes(String(item.selectionId))),
-      purpose: "project-site-inputs", snapshotVersion: 1, validityStatus: "active", approvalStatus: "approved",
+      purpose, snapshotVersion: 1, validityStatus: "active", approvalStatus: "approved",
       inputItems: state.selections.filter((item) => selectionIds.includes(String(item.selectionId))).map((item) => ({
         fieldKey: item.fieldKey, normalizedValue: item.normalizedValue, unit: item.unit, candidateId: item.candidateId, selectionId: item.selectionId,
       })) };
@@ -42,7 +44,7 @@ async function fixture(page: Page, seeded = false) {
     sourceDocuments: [{ archiveId, originalFileName: "합성_사업개요.txt", contentType: "text/plain", archiveIntegrityStatus: "verified" }],
     runs: [], packages: [{ parsingRun: { parsingRunId: "site-run", documentVersionId: "site-v1", executionStatus: "completed" },
       documentVersion: { documentVersionId: "site-v1", archiveId, sourceHash: archiveId, fileName: "합성_사업개요.txt", mediaType: "text/plain" },
-      candidates, conflicts: [], reviewDecisions: fields.map((_, index) => ({ reviewDecisionId: `decision-${index}`,
+      candidates, conflicts: [], reviewDecisions: candidateFields.map((_, index) => ({ reviewDecisionId: `decision-${index}`,
         candidateId: `candidate-${index}`, action: "approve", decisionSequence: 1, reviewerId: "separate-human-reviewer",
         resultingReviewStatus: "reviewed", resultingApprovalStatus: "approved", reason: "합성 원본 대조" })),
       canonicalSelections: state.omitSavedSelection ? [] : state.selections, approvedInputSnapshots: state.snapshots,
@@ -86,7 +88,7 @@ async function fixture(page: Page, seeded = false) {
       }
       if (path.endsWith("/approved-snapshots")) {
         if (state.snapshotStatus !== 201) return reply({detail: "four-eyes control requires separate snapshot approver"}, state.snapshotStatus);
-        return reply(addSnapshot(String(body.snapshotId), body.selectionIds as string[]), 201);
+        return reply(addSnapshot(String(body.snapshotId), body.selectionIds as string[], String(body.purpose)), 201);
       }
       if (path.endsWith("/apply-input")) {
         if (state.applyStatus !== 200) return reply({detail: "project input changed"}, state.applyStatus);
@@ -103,10 +105,10 @@ async function fixture(page: Page, seeded = false) {
   });
   await page.goto(`/project/${projectId}/documents/review`);
   const inspector = page.getByRole("complementary", {name:"문서 검토 Inspector"});
-  await inspector.getByRole("button").filter({has: page.getByText("Candidate candidate-0", {exact:true})}).click();
+  await inspector.getByRole("button").filter({has: page.getByText(recruitment ? "Candidate candidate-3" : "Candidate candidate-0", {exact:true})}).click();
   await inspector.locator("summary").filter({hasText:"검토 더보기"}).click();
   await inspector.getByRole("tab", {name:"검토 결정", exact:true}).click();
-  await expect(page.getByRole("region", {name:"승인 입력 선택과 프로젝트 반영"})).toBeVisible();
+  await expect(page.getByRole("region", {name:recruitment ? "착공·입주자모집 근거 선택과 저장" : "승인 입력 선택과 프로젝트 반영"})).toBeVisible();
   return state;
 }
 
@@ -136,6 +138,21 @@ test("reviewed candidate needs explicit selection then snapshot; source facts al
   expect(state.current[0]).toBe("승인된 사업");
   expect(state.posts[2]!.body).toMatchObject({fieldKeys:["project.name"], expectedStateVersion:1, expectedSnapshotHash:"c".repeat(64)});
   expect(state.posts[2]!.body).not.toHaveProperty("value");
+});
+
+test("reviewed recruitment dates are saved only as legal preview evidence", async ({page}) => {
+  const state = await fixture(page, false, true);
+  const evidence = page.getByRole("region", { name: "착공·입주자모집 근거 선택과 저장" });
+  await evidence.getByLabel("값·단위·원본과 기존 선택값의 차이를 확인했습니다.").check();
+  await evidence.getByRole("button", { name: "이 값을 승인 입력으로 선택", exact: true }).click();
+  await evidence.getByLabel("착공신고 수리일 · 2026-10-01", { exact: true }).check();
+  await evidence.getByLabel("보관할 근거 날짜를 모두 확인했습니다.").check();
+  await evidence.getByRole("button", { name: "선택한 값으로 승인본 저장", exact: true }).click();
+  await expect(evidence.getByText("착공·모집 근거를 저장했습니다.", { exact: false })).toBeVisible();
+  await expect(evidence.getByRole("button", { name: "현재 입력과 비교" })).toHaveCount(0);
+  expect(state.posts.map(({ path }) => path.split("/").at(-1))).toEqual(["canonical-selections", "approved-snapshots"]);
+  expect(state.posts[1]?.body.purpose).toBe("legal-recruitment-evidence");
+  expect(state.current).toEqual(["기존 사업", "기존 주소", 100]);
 });
 
 test("area and address apply only after current-versus-approved comparison and reopen preserves raw precision", async ({page}) => {

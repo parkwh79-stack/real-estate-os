@@ -23,6 +23,7 @@ from integrations.vworld import vworld_configured
 from core.runtime_profile import is_hardened_environment
 from domains.feasibility.regulatory import build_preliminary_buildable_envelope
 from use_cases.development_process import get_development_process
+from use_cases.housing_recruitment_readiness import evaluate_recruitment_readiness
 from use_cases.parser_v2_input_application import current_planning_regulation
 from use_cases.legal_intelligence import resolve_project_legal_context
 from use_cases.legal_law_monitor import compare_law_references
@@ -116,7 +117,7 @@ def _verified_permit_document_evidence(
     verified: list[Dict[str, Any]] = []
     locators: list[Dict[str, Any]] = []
     for document in parsed_documents:
-        if not isinstance(document, dict):
+        if not isinstance(document, dict) or document.get('recruitmentEvidence'):
             continue
         classification = " ".join(
             str(
@@ -1228,6 +1229,10 @@ def run_legal_pod_use_case(
         "legalReview": legal_record,
         "planningInputEvidence": planning_evidence,
         "permitReview": permit_record,
+        **({"recruitmentReadiness": evaluate_recruitment_readiness(
+            project_data, supplied_permit_documents,
+            permit_evidence_status=options.get("permitEvidenceStatus"),
+        )} if not persist and not manual_pnu_preview else {}),
         "riskIssues": risk_issues,
         "handoff": handoff,
         "buildableEnvelope": buildable_envelope,

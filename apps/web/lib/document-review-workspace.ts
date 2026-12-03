@@ -1,5 +1,15 @@
 import { apiBase, authHeaders } from "./auth-client";
 
+export const RECRUITMENT_EVIDENCE_LABELS: Record<string, string> = {
+  "legal.recruitment.route": "입주자모집 경로",
+  "legal.recruitment.start_report_accepted_date": "착공신고 수리일",
+  "legal.recruitment.start_confirmed_date": "승인권자가 확인한 착공일",
+  "legal.recruitment.site_right_secured_date": "대지 소유권 확보일",
+  "legal.recruitment.guarantee_effective_date": "분양보증 개시일",
+  "legal.recruitment.recruitment_approved_date": "입주자모집 승인일",
+  "legal.recruitment.notice_date": "입주자모집공고일",
+};
+
 export type JsonRecord = Record<string, unknown>;
 
 export type SourceDocumentRecord = JsonRecord & {

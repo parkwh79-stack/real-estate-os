@@ -52,6 +52,22 @@ test("land preview continues, retries unresolved parcels and saves only the sele
         previewOnly: true,
         previewHash: (last ? "c" : retry ? "d" : "b").repeat(64),
         legalReview: {},
+        recruitmentReadiness: {
+          status: "evidence_unconfirmed",
+          message: "착공·모집 일정을 확인할 근거가 남아 있습니다.",
+          route: "ordinary_concurrent",
+          useClassification: "housing",
+          evidence: {
+            startReportAccepted: {
+              label: "착공신고필증 또는 착공신고 수리 통지",
+              value: "2026-10-01",
+              status: "confirmed",
+              sources: [{ candidateId: "start-report", locator: { sourceDocumentId: "f".repeat(64), pageNumber: 2 } }],
+            },
+            startConfirmed: { label: "승인권자의 착공 확인", value: null, status: "unconfirmed", sources: [] },
+          },
+          legalReferences: [{ title: "주택법 제16조", url: "https://www.law.go.kr/LSW/lsLinkCommonInfo.do?lsJoLnkSeq=1034005181" }],
+        },
         parcelBatch: {
           parcelRevision: revision,
           totalParcels: 6,
@@ -77,6 +93,13 @@ test("land preview continues, retries unresolved parcels and saves only the sele
   const preview = page.getByRole("heading", { name: "필지별 조회 진행" }).locator("..").locator("..");
   await expect(preview.getByRole("status")).toContainText("전체 6필지 중 5필지 상태 확인");
   await expect(preview.getByRole("status")).toContainText("후보 확인 1필지");
+  const recruitment = page.locator("details").filter({ has: page.locator("summary", { hasText: "착공·입주자모집 근거" }) });
+  await recruitment.locator("summary").click();
+  await expect(recruitment.getByText("2026-10-01", { exact: true })).toBeVisible();
+  await expect(recruitment.getByText("승인권자의 착공 확인", { exact: true }).locator("..")).toContainText("미확인");
+  await expect(recruitment.getByRole("link", { name: "원본 2쪽" })).toHaveAttribute(
+    "href", `/project/${projectId}/documents/review?track=development&archiveId=${"f".repeat(64)}`,
+  );
   await expect(preview.getByRole("link", { name: "지도에서 보기" })).toHaveAttribute("href", `/project/${projectId}/map?track=development&pnu=${pnu(1)}`);
   await expect(preview.getByRole("button", { name: "지도 미리보기" })).toHaveCount(3);
   await expect(preview.getByText(/출처 VWorld 토지이용계획/)).toHaveCount(4);

@@ -1,6 +1,6 @@
 # Legal Pod Operating Model
 
-Updated: 2026-07-13
+Updated: 2026-12-03
 
 ## Purpose
 
@@ -27,6 +27,14 @@ Legal output must use one of `document_page`, `excel_cell`, `api_row`, `land_evi
 ## Developability and statutory review
 
 `LegalDevelopabilityAgent` produces a deterministic `areaLawTable` for zoning, site area, statutory/planned FAR, statutory/planned BCR, district-unit-plan status, and permit schedule. It links the review to the Land Use Planning Act, its Enforcement Decree, the Urban Development Act, and the Building Act. If the project contains a district-unit-plan or urban-development flag, the relevant review is explicitly required. If a confirmed planned FAR/BCR exceeds a confirmed legal limit, the result is `blocked`; if the legal limit or required area evidence is missing, the result is `not_assessable`, not an inferred pass.
+
+## Housing construction start and recruitment
+
+Project Legal Pod preview reads the repository-bound Parser V2 approved snapshots for archived project documents. The preview returns recruitmentReadiness with the reviewed recruitment route, accepted start report date, authority-confirmed start date, date site ownership was secured, effective date of the guarantee, recruitment approval date, and public notice date. Conflicting sources, missing sources, and a failed retrieval remain visible. Manual PNU preview is limited to the supplied parcel and omits recruitment status.
+
+The ordinary concurrent route date check permits the same construction start and recruitment date after the required evidence is linked. Article 15 of the [Rules on Housing Supply](https://www.law.go.kr/LSW/lsLinkCommonInfo.do?lspttninfSeq=123621) also includes progress-based conditions, and Article 18 governs exceptions. For these routes and mixed or non-housing uses the result requests separate review. The source links describe the rule, while application to the project and its governing edition require human review. A [Housing Act Article 16](https://www.law.go.kr/LSW/lsLinkCommonInfo.do?lsJoLnkSeq=1034005181) filing receipt and a competent authority’s confirmation of construction start are recorded separately.
+
+A missing original document or reviewed field leaves the date unconfirmed. A planned date in a workbook does not populate the legal evidence. Users can separately calculate a feasibility-only recruitment scenario with an explicit assumption. This preview does not update the approval gate or enter the selected land/legal summary. Reviewed recruitment fields can be selected and approved in the existing document review and snapshot API. That snapshot is separate from the project input application flow. Source Review v1.3 extracts explicitly labeled calendar dates from native PDF construction-start filing and confirmation, recruitment approval and notice, and guarantee forms. The page locators remain attached to review candidates. Scanned, ambiguous, and loosely formatted documents remain manual review.
 
 ## Land collaboration
 

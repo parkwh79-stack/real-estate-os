@@ -43,6 +43,30 @@ def test_schedule_preserves_captured_dates_month_zero_and_provenance_without_gue
     verify_timing_basis(report)
 
 
+def test_market_sale_assumption_report_uses_selected_run_evidence_and_assumed_date():
+    report = report_with_cf()
+    snapshot = report["cashFlowCalculationSnapshot"]["inputSnapshot"]
+    snapshot["marketSaleAssumption"] = {
+        "schemaVersion": "realytics-market-sale-assumption-v1",
+        "plannedRecruitmentDate": "2028-01-10", "marketObservedAsOf": "2026-12-03",
+        "housingType": "84A", "unitCount": 100, "unitPriceKrw": 826_000_000, "grossSaleRevenueKrw": 82_600_000_000,
+        "recruitmentReadiness": {"message": "착공신고 근거 필요", "missingEvidence": [{"label": "착공신고 수리일"}]},
+        "comparableBasis": {"cases": [{"name": "인근 비교사례", "sourceName": "인근 단지 모집공고.pdf",
+                                      "baseDate": "2026-11-01", "pricePerPy": 20_650_000,
+                                      "sourceLocator": {"pageNumber": 3}}]},
+    }
+    attach_timing_basis(report)
+    verify_timing_basis(report)
+    payment = report["sections"]["salesPaymentSchedule"]
+    assert report["sections"]["projectSchedule"]["가정 입주자모집일"] == "2028-01-10"
+    assert payment["분양 가정과 근거"]["비교 근거"][0]["쪽"] == 3
+    assert payment["분양 가정과 근거"]["세대당 예상 분양가(원)"] == 826_000_000
+    assert report["reportEligible"] is False
+    payment["분양 가정과 근거"]["가정 입주자모집일"] = "2027-01-01"
+    with pytest.raises(ValueError, match="Timing report sections"):
+        verify_timing_basis(report)
+
+
 def test_collections_and_provenance_are_exact_saved_results_and_independent_of_current_project():
     report = report_with_cf()
     captured = report["cashFlowCalculationSnapshot"]

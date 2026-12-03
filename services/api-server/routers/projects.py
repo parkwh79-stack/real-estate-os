@@ -12,6 +12,17 @@ from use_cases.approved_sale_price_adoption import (
     approved_sale_price_basis,
     review_approved_sale_price_cash_flow,
     verify_approved_sale_price_reconciliation,
+    verify_sale_revenue_reconciliation,
+)
+from use_cases.housing_recruitment_readiness import evaluate_recruitment_readiness
+from use_cases.market_sale_assumption import (
+    MARKET_SALE_ASSUMPTION,
+    MarketSaleAssumptionCalculation,
+    MarketSaleAssumptionPreview,
+    MarketSaleBasisConflict,
+    market_sale_recruitment_block,
+    prepare_market_sale_assumption,
+    preview_market_sale_assumption,
 )
 from use_cases.school_site_law_basis import (
     SchoolSiteChargeEstimate,
@@ -87,6 +98,7 @@ from schemas.cash_sweep import CashSweepRequest
 from schemas.cashflow_export import (
     CASHFLOW_EXPORT_ENGINE_KEYS,
     CashflowExportCompletionRequest,
+    CashflowExportScope,
 )
 from schemas.document_review_workspace import DocumentReviewWorkspaceViewModel
 from agents.cash_sweep_agent import CashSweepAgent
@@ -3723,6 +3735,79 @@ def preview_project_housing_sale_price_review(project_id: str, request: Request,
 
 
 
+def _market_sale_preview(
+    project_id: str, project: dict, selection: MarketSaleAssumptionPreview,
+) -> dict:
+    evidence = _stored_chief_evidence_options(project_id, project, {})
+    if evidence.get("marketEvidenceStatus") == "authority_unavailable":
+        raise HTTPException(status_code=503, detail="검토된 시장 비교 근거를 조회하지 못했습니다. 다시 시도하세요.")
+    preview = preview_market_sale_assumption(
+        selection, evidence["_reviewedMarketEvidence"], _project_review_archive_options(project_id, project),
+    )
+    archive_ids = {case["sourceLocator"]["archiveId"] for case in preview["comparableBasis"]["cases"]}
+    if archive_ids:
+        _project_archive_sources(project_id, project, archive_ids)
+    preview["recruitmentReadiness"] = evaluate_recruitment_readiness(
+        project, evidence.get("parsedDocuments") or [],
+        permit_evidence_status=evidence.get("permitEvidenceStatus"),
+        assumed_recruitment_date=selection.plannedRecruitmentDate,
+    )
+    reason, message = market_sale_recruitment_block(preview["recruitmentReadiness"], selection.plannedRecruitmentDate)
+    preview.update(calculationBlockReason=reason, calculationBlockMessage=message)
+    return preview
+
+
+@router.post("/{project_id}/market-sale-assumption/preview")
+def preview_project_market_sale_assumption(
+    project_id: str, request: Request, response: Response, selection: MarketSaleAssumptionPreview,
+):
+    authorize_request(request, "project:read")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    try:
+        preview = _market_sale_preview(project_id, project, selection)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    response.headers["Cache-Control"] = "private, no-store"
+    return preview
+
+
+@router.post("/{project_id}/market-sale-assumption/calculate")
+def calculate_project_market_sale_assumption(
+    project_id: str, request: Request, response: Response, selection: MarketSaleAssumptionCalculation,
+):
+    authorization = authorize_request(request, "project:analyze")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    baseline = _scoped_calculation_run(project_id, request, selection.baseCalculationRunId)
+    if not baseline:
+        raise HTTPException(status_code=404, detail="이 프로젝트의 기준 현금흐름 계산을 찾을 수 없습니다.")
+    try:
+        preview = _market_sale_preview(project_id, project, selection)
+        readiness = preview.pop("recruitmentReadiness")
+        request_data = prepare_market_sale_assumption(project, baseline, selection, preview, readiness)
+        assumption = request_data[MARKET_SALE_ASSUMPTION]
+        assumption["reviewedBy"] = verified_actor_id(authorization)
+        if request_data.get("monthlyFinancing") is not None:
+            authorize_request(request, "assumption:override")
+        result = execute_cash_flow_request_use_case(request_data)
+        verify_sale_revenue_reconciliation(assumption["scenarioTotalRevenueKrw"], result, baseline)
+    except MarketSaleBasisConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    result.update(analysisOnly=True, reportEligible=False, dataStatus="partial", marketSaleAssumption=assumption)
+    response.headers["Cache-Control"] = "private, no-store"
+    saved = _save_project_cash_flow(project_id, request, request_data, result)
+    record_sensitive_project_event(
+        request, event_type="market_sale_assumption_calculated", project_id=project_id,
+        metadata={"calculationRunId": saved["calculationRunId"],
+                  "baseCalculationRunId": selection.baseCalculationRunId,
+                  "marketBasisHash": preview["marketBasisHash"]},
+    )
+    return saved
+
+
 @router.get("/{project_id}/approved-sale-price-adoption")
 def get_project_approved_sale_price_adoption(
     project_id: str, request: Request, response: Response,
@@ -4038,6 +4123,57 @@ def _require_complete_cashflow_export_lineage(
     return anchor, runs
 
 
+def _cashflow_export_runs(
+    project_id: str,
+    request: Request,
+    *,
+    scope: CashflowExportScope,
+    purpose: str,
+    anchor_id: str | None,
+) -> tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
+    if scope == "full":
+        selection = _cashflow_export_selection(project_id, request, anchor_calculation_run_id=anchor_id)
+        return _require_complete_cashflow_export_lineage(selection)
+    if purpose != "draft" or not anchor_id:
+        raise HTTPException(status_code=422, detail={"error": "cashflow_monthly_draft_requires_explicit_run"})
+
+    from core.cash_flow_periods import is_source_sequence
+    from use_cases.cash_flow_comparison import run_issues
+
+    anchor = _scoped_calculation_run(project_id, request, anchor_id)
+    if anchor is None:
+        raise HTTPException(status_code=404, detail={"error": "cashflow_export_anchor_missing"})
+    issues = run_issues(anchor)
+    if not issues:
+        inputs, result = anchor["inputSnapshot"], anchor["resultSnapshot"]
+        if not (anchor.get("financialInputHash") or inputs.get("financialInputHash")):
+            issues.append("financial_input_hash_missing")
+        if (is_source_sequence(inputs) or is_source_sequence(result)
+                or result.get("sourceBasis") == "captured_workbook_cash_flow"):
+            issues.append("monthly_period_unconfirmed")
+        required_values = (
+            ("cashIn", "totalCashIn"), ("cashOut", "totalCashOut"),
+            ("accounts", "repaymentReserveAccountOutflow"),
+            ("beginningCash",), ("netCashFlow",), ("endingCash",),
+        )
+        for row in result["monthlyCashFlow"]:
+            for path in required_values:
+                value = row
+                for key in path:
+                    value = value.get(key) if isinstance(value, dict) else None
+                if not isinstance(value, (int, float)) or isinstance(value, bool):
+                    issues.append("monthly_cash_flow_values_missing")
+                    break
+            if "monthly_cash_flow_values_missing" in issues:
+                break
+    if issues:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "cashflow_monthly_draft_unavailable", "issues": issues},
+        )
+    return anchor, {"cash_flow_engine": anchor}
+
+
 def _cashflow_export_policy(project_id: str, request: Request, runs: Dict[str, Any], purpose: str):
     from use_cases.approval_readiness_gate import build_deal_state_approval_readiness
     from use_cases.cashflow_export_policy import evaluate_cashflow_export_policy
@@ -4061,14 +4197,16 @@ def get_project_cashflow_export_package(
     project_id: str,
     request: Request,
     purpose: str = Query("draft", pattern="^(draft|approved)$"),
+    scope: CashflowExportScope = Query("full"),
     anchor_calculation_run_id: str | None = Query(None, alias="anchorCalculationRunId", min_length=1, max_length=200, pattern=r"\S"),
 ):
     project = authoritative_project(project_id, request)
     authorization = authorize_request(request, "report:export")
     enforce_project_tenant_scope(request, project)
     actor_id = verified_actor_id(authorization)
-    selection = _cashflow_export_selection(project_id, request, anchor_calculation_run_id=anchor_calculation_run_id)
-    anchor, runs_by_engine = _require_complete_cashflow_export_lineage(selection)
+    anchor, runs_by_engine = _cashflow_export_runs(
+        project_id, request, scope=scope, purpose=purpose, anchor_id=anchor_calculation_run_id,
+    )
     policy = _cashflow_export_policy(project_id, request, runs_by_engine, purpose)
     record_sensitive_project_event(
         request,
@@ -4077,9 +4215,10 @@ def get_project_cashflow_export_package(
         metadata={
             "exportType": "cashflow_calculation_package",
             "exportPurpose": purpose,
+            "exportScope": scope,
             "requestedBy": actor_id,
             "anchorCalculationRunId": anchor.get("calculationRunId"),
-            "engineKeys": list(CASHFLOW_EXPORT_ENGINE_KEYS),
+            "engineKeys": list(runs_by_engine),
             "calculationRunIds": {
                 engine_key: record.get("calculationRunId")
                 for engine_key, record in runs_by_engine.items()
@@ -4094,7 +4233,8 @@ def get_project_cashflow_export_package(
         "generatedBy": actor_id,
         "anchorCalculationRunId": anchor.get("calculationRunId"),
         **policy,
-        "engineKeys": list(CASHFLOW_EXPORT_ENGINE_KEYS),
+        "exportScope": scope,
+        "engineKeys": list(runs_by_engine),
         "missingEngineKeys": [],
         "ineligibleEngineKeys": [],
         "runs": runs_by_engine,
@@ -4111,12 +4251,10 @@ def complete_project_cashflow_export(
     authorization = authorize_request(request, "report:export")
     enforce_project_tenant_scope(request, project)
     actor_id = verified_actor_id(authorization)
-    selection = _cashflow_export_selection(
-        project_id,
-        request,
-        anchor_calculation_run_id=completion.anchor_calculation_run_id,
+    anchor, runs_by_engine = _cashflow_export_runs(
+        project_id, request, scope=completion.export_scope, purpose=completion.export_purpose,
+        anchor_id=completion.anchor_calculation_run_id,
     )
-    anchor, runs_by_engine = _require_complete_cashflow_export_lineage(selection)
     expected_ids = {
         engine_key: str(record.get("calculationRunId") or "")
         for engine_key, record in runs_by_engine.items()
@@ -4140,6 +4278,7 @@ def complete_project_cashflow_export(
             "completionId": completion_id,
             "exportType": "cashflow_xlsx",
             "exportPurpose": completion.export_purpose,
+            "exportScope": completion.export_scope,
             "reportEligible": policy["reportEligible"],
             "completedBy": actor_id,
             "completedAt": completed_at,
@@ -4155,6 +4294,7 @@ def complete_project_cashflow_export(
     )
     return {
         "schemaVersion": "realytics-cashflow-export-completion-v1",
+        "exportScope": completion.export_scope,
         "completionId": completion_id,
         "projectId": project_id,
         "completedAt": completed_at,
@@ -7526,6 +7666,7 @@ def _stored_chief_evidence_options(project_id: str, project: Dict[str, Any], opt
         reviewed_market = list_market_evidence_use_case(market_evidence_repository(), project_id)
     except Exception:
         reviewed_market = []
+        options = {**options, "marketEvidenceStatus": "authority_unavailable"}
     # Always replace caller-provided evidence with project-scoped repository data.
     options = {**options, "_reviewedMarketEvidence": reviewed_market}
     try:

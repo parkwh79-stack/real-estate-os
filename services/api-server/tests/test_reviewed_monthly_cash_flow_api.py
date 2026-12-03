@@ -80,6 +80,61 @@ def test_reviewed_run_save_comparison_reopen_and_repeat_preserve_one_input_basis
     assert all(row["delta"] == 0 for row in comparison["metrics"] if row["status"] == "available")
 
 
+def test_monthly_draft_export_reuses_the_selected_run_without_dependent_engines():
+    client = TestClient(app)
+    tenant_id, actor_id = "monthly-export-tenant", "monthly-export-admin"
+    assert client.post("/auth/tenants", json={"tenantId": tenant_id, "name": "Monthly export test"}).status_code == 200
+    assert client.post("/auth/users", json={"userId": actor_id, "tenantId": tenant_id, "role": "admin"}).status_code == 200
+    login = client.post("/auth/session", json={"userId": actor_id, "tenantId": tenant_id, "provider": "local-test"})
+    assert login.status_code == 200, login.text
+    client.headers.update({"x-realytics-session-id": login.json()["session"]["sessionId"]})
+    created = client.post("/projects/", json=working_project())
+    assert created.status_code == 200, created.text
+    pid = created.json()["project"]["id"]
+    changed = client.post(f"/projects/{pid}/cash-flow/run", json=payload(get_project_record(pid)))
+    assert changed.status_code == 200, changed.text
+    run_id = changed.json()["calculationRunId"]
+    params = {"scope": "monthly_cashflow", "anchorCalculationRunId": run_id}
+    package_url = f"/projects/{pid}/cashflow-export-package"
+    completion_url = f"/projects/{pid}/cashflow-export-completions"
+
+    assert client.get(package_url, params={"anchorCalculationRunId": run_id}).status_code == 409
+    assert client.get(package_url, params={"scope": "monthly_cashflow"}).status_code == 422
+    assert client.get(package_url, params={**params, "purpose": "approved"}).status_code == 422
+    assert client.get(package_url, params={**params, "anchorCalculationRunId": "missing"}).status_code == 404
+    response = client.get(package_url, params=params)
+    assert response.status_code == 200, response.text
+    package = response.json()
+    assert package["exportScope"] == "monthly_cashflow"
+    assert package["reportEligible"] is False
+    assert package["downloadEligible"] is True
+    assert package["engineKeys"] == ["cash_flow_engine"]
+    assert list(package["runs"]) == ["cash_flow_engine"]
+    actual = package["runs"]["cash_flow_engine"]
+    expected = client.get(f"/projects/{pid}/calculation-runs/{run_id}").json()
+    assert actual == expected
+    assert actual["resultSnapshot"]["monthlyCashFlow"] == changed.json()["monthlyCashFlow"]
+    completion = {
+        "exportScope": "monthly_cashflow",
+        "anchorCalculationRunId": run_id,
+        "calculationRunIds": {"cash_flow_engine": run_id},
+        "artifactSha256": "a" * 64,
+        "fileName": "monthly-review.xlsx",
+        "sizeBytes": 4096,
+    }
+    for invalid in (
+        {"exportPurpose": "approved"},
+        {"exportScope": "full"},
+        {"calculationRunIds": {"cash_flow_engine": run_id, "waterfall": "unrelated"}},
+    ):
+        assert client.post(completion_url, json={**completion, **invalid}).status_code == 422
+    completed = client.post(completion_url, json=completion)
+    assert completed.status_code == 201, completed.text
+    assert completed.json()["exportScope"] == "monthly_cashflow"
+    assert completed.json()["artifactSha256"] == completion["artifactSha256"]
+    assert completed.json()["calculationRunIds"] == completion["calculationRunIds"]
+
+
 @pytest.mark.parametrize("section,value", [
     ("product_mix", [{"type": "apartment", "units": 99}]),
     ("sales_assumptions", {"other_revenue": 12}),

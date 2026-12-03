@@ -18,6 +18,7 @@ import { DrawingAreaForm, ProgramAreaBasisPanel } from "../../../../components/f
 import type { AreaDrawing, ProgramAreaBasis } from "../../../../lib/program-area-basis";
 import type { ProgramRevenueBasis } from "../../../../lib/program-revenue-basis";
 import { ProgramRevenueReview } from "../../../../components/feasibility/program-revenue-review";
+import { MarketAssumptionSummary, type SavedMarketAssumption } from "../../../../components/feasibility/market-sale-assumption-review";
 import { ApprovedPriceSummary } from "../../../../components/feasibility/approved-sale-price-review";
 import type { SavedApprovedSalePriceSelection } from "../../../../lib/approved-sale-price-selection";
 
@@ -180,6 +181,7 @@ export default function ProjectCashflowPage() {
   const previewAreaBasis = feasInfo?.programBreakdown?.programAreaBasis;
   const revenueBasis = cashflow?.inputSnapshot?.programRevenueBasis as ProgramRevenueBasis | undefined;
   const adoptedSales = cashflow?.inputSnapshot?.approvedSalePriceSelection as SavedApprovedSalePriceSelection | undefined;
+  const marketScenario = cashflow?.inputSnapshot?.marketSaleAssumption as SavedMarketAssumption | undefined;
   const previewRevenueBasis = feasInfo?.programBreakdown?.programRevenueBasis;
   const rows = useMemo(() => cashflow?.monthly ?? [], [cashflow]);
   const summary = cashflow?.summary ?? {};
@@ -212,6 +214,7 @@ export default function ProjectCashflowPage() {
           <button type="button" onClick={() => void load()} disabled={loading || running || buildingFeas} className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-sm font-bold text-slate-700 disabled:opacity-40"><RefreshCw className="h-4 w-4" />새로고침</button>
           <button type="button" onClick={() => void buildFeasibilityInput()} disabled={loading || running || buildingFeas} className="inline-flex h-10 items-center gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-3 text-sm font-black text-indigo-700 disabled:opacity-40"><Calculator className="h-4 w-4" />{buildingFeas ? "사업수지 구성 중…" : "AI 사업수지 구성"}</button>
           <button type="button" onClick={() => void recalculateCashFlow()} disabled={loading || running || buildingFeas} className="inline-flex h-10 items-center gap-2 rounded-lg bg-slate-950 px-4 text-sm font-black text-white disabled:opacity-40">{running ? <Loader2 className="h-4 w-4 animate-spin" /> : <PlayCircle className="h-4 w-4" />}{running ? "계산 중" : "Cash Flow 재실행"}</button>
+          {exportHref && !sourceSequence && <a href={exportHref + "&scope=monthly_cashflow"} download className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-sm font-bold text-slate-700"><Download className="h-4 w-4" />월별 검토 Excel</a>}
           <a href={exportHref} download aria-disabled={!exportHref} className="inline-flex h-10 items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-3 text-sm font-black text-indigo-700 aria-disabled:opacity-50"><Download className="h-4 w-4" />수식 Excel 다운로드</a>
         </div>
       </header>
@@ -221,6 +224,7 @@ export default function ProjectCashflowPage() {
       {areaBasis ? <ProgramAreaBasisPanel basis={areaBasis} projectId={projectId} saved /> : null}
       {previewAreaBasis && (!areaBasis || !feasInfo?.applied || !feasInfo.hasRevenueAndCost)
         ? <ProgramAreaBasisPanel basis={previewAreaBasis} projectId={projectId} saved={false} /> : null}
+      {marketScenario ? <MarketAssumptionSummary projectId={projectId} assumption={marketScenario} /> : null}
       {adoptedSales ? <ApprovedPriceSummary selection={adoptedSales} projectId={projectId} /> : null}
       {revenueBasis ? adoptedSales ? <details className="rounded-lg border border-slate-200 bg-white p-4">
         <summary className="cursor-pointer text-sm font-semibold">기준 계산의 상품별 수입 보기</summary>

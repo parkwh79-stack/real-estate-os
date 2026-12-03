@@ -149,14 +149,15 @@ class StructuralParsingRunInput(ParsingContract):
         if bool(self.profile_id) != bool(self.profile_version):
             raise ValueError("profileId and profileVersion must be supplied together")
         if self.include_scanned_planning_review and (
-            self.profile_id, self.profile_version
-        ) != (SOURCE_REVIEW_PROFILE_ID, SOURCE_REVIEW_PROFILE_VERSION):
-            raise ValueError("scanned planning review requires the current source-review profile")
+            self.profile_id != SOURCE_REVIEW_PROFILE_ID
+            or self.profile_version not in {SOURCE_REVIEW_PROFILE_VERSION, "1.2.0"}
+        ):
+            raise ValueError("scanned planning review requires a supported source-review profile")
         return self
 
 
 
-_LEGACY_SOURCE_REVIEW_VERSIONS = {"1.0.0", "1.1.0"}
+_LEGACY_SOURCE_REVIEW_VERSIONS = {"1.0.0", "1.1.0", "1.2.0"}
 
 
 def _replay_legacy_source_review(
@@ -682,8 +683,9 @@ def build_project_parser_v2_router(
                 # Preserve the old key binding and actual run version on disk.
                 # Old open tabs can use the current profile without colliding
                 # with an immutable run or claiming to execute an old module.
+                scan_suffix = ":scanned-review" if input_data.include_scanned_planning_review else ""
                 key_hash = hashlib.sha256(
-                    f"{input_data.profile_version}:{idempotency_key}".encode("utf-8")
+                    f"{input_data.profile_version}:{idempotency_key}{scan_suffix}".encode("utf-8")
                 ).hexdigest()
                 idempotency_key = f"source-review-upgrade:{SOURCE_REVIEW_PROFILE_VERSION}:{key_hash}"
             if result is None:
