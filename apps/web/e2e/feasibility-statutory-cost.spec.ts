@@ -272,7 +272,7 @@ test("분양가와 학교용지부담금은 검토 계산 저장과 별도로 �
       expect(route.request().postDataJSON()).toEqual({
         housingType: "84A", unitCount: 100, proposedPricePerUnitKrw: 500_000_000,
         documentedUpperPricePerUnitKrw: 480_000_000, source: { documentSourceId: archiveId, locator: "2쪽" },
-        researchAsOfDate: "2025-07-31",
+        researchAsOfDate: "2026-12-03",
       });
       body = {
         status: "exceeds_entered_limit", proposedRevenueKrw: 50_000_000_000,
@@ -280,8 +280,11 @@ test("분양가와 학교용지부담금은 검토 계산 저장과 별도로 �
         source: { documentSourceId: archiveId, filename: approval.fileName, locator: "2쪽" },
         requiredDocuments: ["대상 사업 적용 여부 확인"],
         lawResearch: {
-          asOfDate: "2025-07-31", lookupStatus: { 주택법: "reference_found" }, requiredProjectEvidence: [],
+          asOfDate: "2026-12-03",
+          lookupStatus: { 주택법: "reference_found", "주택법 시행령": "published_edition" }, requiredProjectEvidence: [],
           references: [{ title: "주택법", article: "제57조", url: "https://law.go.kr/lsLinkCommonInfo.do?lsJoLnkSeq=1016146401" }],
+          publicReferences: [{ title: "주택법 시행령", officialVersionId: "291993", effectiveFrom: "2026-11-24",
+            url: "https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq=291993" }],
         },
       };
     } else if (url.pathname.endsWith("/school-site-law-basis")) {
@@ -312,10 +315,12 @@ test("분양가와 학교용지부담금은 검토 계산 저장과 별도로 �
   await page.getByLabel("문서 기재 상한 (세대당 원)").fill("480000000");
   await page.getByLabel("상한 기재 문서").selectOption(archiveId);
   await page.getByLabel("상한 기재 위치").fill("2쪽");
-  await page.getByLabel("법령 조회 기준일 (선택)").fill("2025-07-31");
+  await page.getByLabel("법령 조회 기준일 (선택)").fill("2026-12-03");
   await page.getByRole("button", { name: "분양가 검토 미리보기" }).click();
   await expect(page.getByText(/합계 2,000,000,000원/)).toBeVisible();
   await expect(page.getByRole("link", { name: "주택법 제57조" })).toBeVisible();
+  await expect(page.getByText("주택법 시행령 · 공개 시행본 확인")).toBeVisible();
+  await expect(page.getByRole("link", { name: "주택법 시행령", exact: true })).toHaveAttribute("href", "https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq=291993");
 
   await page.getByRole("checkbox", { name: "학교용지부담금 채택 검토" }).check();
   await page.getByLabel("사건일 상태").selectOption("actual");

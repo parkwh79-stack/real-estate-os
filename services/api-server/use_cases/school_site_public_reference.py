@@ -1,7 +1,6 @@
 """Read-only published school-site law references and a bounded estimate rule."""
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
-from html import unescape
 from html.parser import HTMLParser
 import re
 from unicodedata import normalize
@@ -16,17 +15,17 @@ from core.school_site_charge import (
     SCHOOL_SITE_ESTIMATE_VERSION,
 )
 
+from use_cases.public_law_history import (
+    LAW_BASE as _BASE,
+    _MAX_BYTES,  # noqa: F401 - public viewer response limit used by existing tests
+    _OfficialPage,
+    _html,
+    published_law_edition,
+)
+
+
 _LAW_ID = SCHOOL_SITE_ESTIMATE_OFFICIAL_ID
 _TITLE = "학교용지 확보 등에 관한 특례법"
-_BASE = "https://www.law.go.kr/LSW"
-_HISTORY = f"{_BASE}/lsHstListR.do?lsId={_LAW_ID}&chrClsCd=010202&ancYnChk=0"
-_MAX_BYTES = 512 * 1024
-_HISTORY_ITEM = re.compile(
-    r"lsViewLsHst2\('([0-9]+)',\s*'([0-9]{8})',\s*'([0-9]+)',"
-    r"\s*'([0-9]{8})',\s*'[YN]',\s*'0'\);return false;"
-)
-_TAG = re.compile(r"<[^>]*>")
-_VIEWER_ID_FIELDS = {"lsId", "frm_lsiSeq", "frm_efYd"}
 _BODY_ID_FIELDS = {"lsId", "lsNm", "lsiSeq", "ancNo", "ancYd", "efYd"}
 _ARTICLE_SECTION = re.compile(
     r'<a\b[^>]*\bid="J5:2"[^>]*>\s*</a>(.*?)<a\b[^>]*\bid="J5:3"', re.DOTALL,
@@ -42,65 +41,6 @@ _TRANSITION_TEXT = (
     "이법시행이후최초로분양공고승인된개발사업분"
     "(사업계획변경에의하여이법적용대상이된경우를포함한다)부터적용한다."
 )
-
-
-class _OfficialPage(HTMLParser):
-    def __init__(self, identity_fields=_VIEWER_ID_FIELDS):
-        super().__init__()
-        self.identity_fields = identity_fields
-        self.invalid_identity = False
-        self.versions = set()
-        self.invalid_history = False
-        self.identifiers = {}
-
-    def handle_starttag(self, tag, attributes):
-        attrs = dict(attributes)
-        action = attrs.get("onclick") or ""
-        if tag == "a" and action.startswith("lsViewLsHst2("):
-            match = _HISTORY_ITEM.fullmatch(action.strip())
-            if match is None:
-                self.invalid_history = True
-            else:
-                self.versions.add(match.groups())
-        if tag == "input" and attrs.get("id") in self.identity_fields:
-            field = attrs["id"]
-            if field in self.identifiers:
-                self.invalid_identity = True
-            self.identifiers[field] = attrs.get("value")
-
-
-def _html(client: httpx.Client, url: str) -> str:
-    with client.stream("GET", url) as response:
-        response.raise_for_status()
-        if not response.headers.get("Content-Type", "").lower().startswith("text/html"):
-            raise ValueError("Expected official HTML")
-        data = bytearray()
-        for chunk in response.iter_bytes(chunk_size=8192):
-            if len(data) + len(chunk) > _MAX_BYTES:
-                raise ValueError("Official HTML exceeds size limit")
-            data.extend(chunk)
-    return data.decode("utf-8")
-
-
-def _pick_edition(history: _OfficialPage, as_of: date, today: date):
-    if history.invalid_history:
-        return None
-    versions = [
-        (date.fromisoformat(start), date.fromisoformat(published), version, notice)
-        for version, published, notice, start in history.versions
-    ]
-    if any(published > start or published > today for start, published, _, _ in versions):
-        return None
-    prior = [row for row in versions if row[0] <= as_of]
-    if not prior:
-        return None
-    start = max(row[0] for row in prior)
-    matching = [row for row in prior if row[0] == start]
-    next_start = min((row[0] for row in versions if row[0] > start), default=None)
-    if len(matching) != 1 or (next_start is None and as_of > max(today, start)):
-        return None
-    _, _, version, notice = matching[0]
-    return version, notice, start
 
 
 class _TextFragment(HTMLParser):
@@ -174,39 +114,22 @@ def school_site_public_reference(as_of: date, *, include_charge_estimate: bool =
     estimate_rule = None
     try:
         with httpx.Client(timeout=3.0, follow_redirects=False, trust_env=False) as client:
-            history = _OfficialPage()
-            history.feed(_html(client, _HISTORY))
             today = datetime.now(timezone(timedelta(hours=9))).date()
-            selected = _pick_edition(history, as_of, today)
+            selected = published_law_edition(
+                client, law_id=_LAW_ID, title=_TITLE, issuer="법률", as_of=as_of, today=today,
+            )
             if selected is None:
                 return None
-            version, notice, start = selected
-            compact = start.strftime("%Y%m%d")
-            url = f"{_BASE}/lsInfoP.do?efYd={compact}&lsiSeq={version}"
-            detail = _html(client, url)
-            page = _OfficialPage()
-            page.feed(detail)
-            if page.invalid_identity or page.identifiers != {"lsId": _LAW_ID, "frm_lsiSeq": version, "frm_efYd": compact}:
-                return None
-            visible_date = f"{start.year}. {start.month}. {start.day}."
-            headline = _TAG.sub("", unescape(detail))
-            if f"{_TITLE} [시행 {visible_date}] [법률 제{int(notice)}호," not in headline:
-                return None
+            reference, notice = selected
             if (
-                include_charge_estimate and version == SCHOOL_SITE_ESTIMATE_VERSION and notice == "20568"
-                and start.isoformat() == SCHOOL_SITE_ESTIMATE_EFFECTIVE_FROM
+                include_charge_estimate and reference["officialVersionId"] == SCHOOL_SITE_ESTIMATE_VERSION
+                and notice == "20568" and reference["effectiveFrom"] == SCHOOL_SITE_ESTIMATE_EFFECTIVE_FROM
                 and as_of.isoformat() < SCHOOL_SITE_ESTIMATE_NEXT_EDITION
             ):
                 estimate_rule = _public_estimate_rule(client)
     except (httpx.HTTPError, ValueError):
         return None
 
-    reference = {
-        "officialVersionId": version,
-        "effectiveFrom": start.isoformat(),
-        "url": url,
-        "amendmentUrl": f"{url}&viewCls=lsRvsDocInfoR",
-    }
     if estimate_rule:
         reference["estimateRule"] = estimate_rule
     return reference

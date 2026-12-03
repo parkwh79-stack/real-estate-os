@@ -989,17 +989,24 @@ def _housing_sale_price_public_reference(title: str, hit: SearchHit) -> dict[str
 def lookup_housing_sale_price_law_research(as_of_date: date) -> dict[str, Any]:
     """Discover official price-cap sources without asserting project applicability."""
 
+    from use_cases.housing_sale_price_public_reference import (
+        BASIC_BUILDING_COST_NOTICE_TITLE,
+        basic_building_cost_notice_candidate,
+        housing_sale_price_public_editions,
+    )
+
     plan = (
         ("주택법", LegalResourceKind.STATUTE),
         ("주택법 시행령", LegalResourceKind.STATUTE),
         ("공동주택 분양가격의 산정 등에 관한 규칙", LegalResourceKind.STATUTE),
-        ("분양가상한제 적용주택의 기본형건축비 및 가산비용", LegalResourceKind.ADMINISTRATIVE_RULE),
+        (BASIC_BUILDING_COST_NOTICE_TITLE, LegalResourceKind.ADMINISTRATIVE_RULE),
     )
     research: dict[str, Any] = {
         "asOfDate": as_of_date.isoformat(),
         "lookupStatus": {title: "unavailable" for title, _ in plan},
         "references": [],
         "candidateReferences": [],
+        "publicReferences": [],
         "requiredProjectEvidence": [
             "주택법 제54조에 따른 일반공급 공동주택 유형과 해당 주택의 범위",
             "필지별 공공택지 근거 또는 민간택지의 적용지역 지정·해제 공고",
@@ -1011,10 +1018,12 @@ def lookup_housing_sale_price_law_research(as_of_date: date) -> dict[str, Any]:
     try:
         runtime = build_legal_intelligence_service(retain_provider_operations=False)
     except (RuntimeError, OSError, ValueError):
-        return research
+        runtime = None
 
     authorities = {SourceAuthority.LAW_GO_KR, SourceAuthority.CENTRAL_GOVERNMENT}
     for title, kind in plan:
+        if runtime is None:
+            break
         try:
             response = runtime.search(
                 query=title,
@@ -1050,6 +1059,18 @@ def lookup_housing_sale_price_law_research(as_of_date: date) -> dict[str, Any]:
         ):
             research["lookupStatus"][title] = "no_match"
 
+    unresolved_titles = [
+        title for title, status in research["lookupStatus"].items() if status != "reference_found"
+    ]
+    research["publicReferences"] = housing_sale_price_public_editions(unresolved_titles, as_of_date)
+    for reference in research["publicReferences"]:
+        research["lookupStatus"][reference["title"]] = "published_edition"
+    if research["lookupStatus"][BASIC_BUILDING_COST_NOTICE_TITLE] not in {"reference_found", "published_edition"} and not any(
+        item["title"] == BASIC_BUILDING_COST_NOTICE_TITLE and item.get("url")
+        for item in research["candidateReferences"]
+    ):
+        research["candidateReferences"].append(basic_building_cost_notice_candidate(as_of_date))
+        research["lookupStatus"][BASIC_BUILDING_COST_NOTICE_TITLE] = "unverified"
     return research
 
 

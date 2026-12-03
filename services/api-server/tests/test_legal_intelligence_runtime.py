@@ -248,7 +248,7 @@ def _service(
 def test_housing_sale_price_law_research_keeps_discovery_and_verified_versions_apart(monkeypatch):
     import json
     from types import SimpleNamespace
-    from use_cases import legal_intelligence
+    from use_cases import housing_sale_price_public_reference, legal_intelligence
 
     housing = "주택법"
     decree = "주택법 시행령"
@@ -320,6 +320,7 @@ def test_housing_sale_price_law_research_keeps_discovery_and_verified_versions_a
         return SimpleNamespace(search=search)
 
     monkeypatch.setattr(legal_intelligence, "build_legal_intelligence_service", build)
+    monkeypatch.setattr(housing_sale_price_public_reference, "housing_sale_price_public_editions", lambda *_: [])
     research = legal_intelligence.lookup_housing_sale_price_law_research(review_date)
 
     assert research["asOfDate"] == review_date.isoformat()

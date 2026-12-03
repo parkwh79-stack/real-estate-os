@@ -2,11 +2,19 @@ import { useState, type FormEvent } from "react";
 import { authHeaders } from "../../lib/auth-client";
 
 type ArchiveDocument = { archiveId: string; fileName: string };
-type LawReference = { title: string; article?: string; url: string; officialVersionId?: string };
+type LawReference = {
+  title: string;
+  article?: string;
+  url: string;
+  officialVersionId?: string;
+  effectiveFrom?: string;
+  publishedEffectiveDate?: string;
+};
 type LawResearch = {
   asOfDate: string;
   lookupStatus: Record<string, string>;
   references: LawReference[];
+  publicReferences?: LawReference[];
   candidateReferences?: LawReference[];
   requiredProjectEvidence: string[];
 };
@@ -25,6 +33,7 @@ const FIELD = "mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2
 
 const LAW_LOOKUP: Record<string, string> = {
   reference_found: "기준일 공식 판본 확인",
+  published_edition: "공개 시행본 확인",
   unverified: "기준일 판본 미확인",
   no_match: "일치하는 자료 미확인",
   unavailable: "조회 연결 실패",
@@ -36,9 +45,11 @@ function LawLinks({ references }: { references: LawReference[] }) {
       let url: URL;
       try { url = new URL(reference.url); } catch { return null; }
       if (url.protocol !== "https:" || !["law.go.kr", "www.law.go.kr"].includes(url.hostname)) return null;
+      const effectiveFrom = reference.effectiveFrom ?? reference.publishedEffectiveDate;
       return <li key={reference.title + url.href}>
         <a href={url.href} target="_blank" rel="noreferrer" className="text-blue-700 underline">{reference.title}{reference.article ? " " + reference.article : ""}</a>
         {reference.officialVersionId ? " · 판본 " + reference.officialVersionId : ""}
+        {effectiveFrom ? " · 시행 " + effectiveFrom : ""}
       </li>;
     })}
   </ul>;
@@ -143,6 +154,7 @@ export function HousingSalePriceReview({ endpoint, documents }: {
             {title} · {LAW_LOOKUP[status] ?? "확인 필요"}
           </li>)}</ul>
           <LawLinks references={result.lawResearch.references} />
+          {result.lawResearch.publicReferences?.length ? <LawLinks references={result.lawResearch.publicReferences} /> : null}
           {result.lawResearch.candidateReferences?.length ? <details>
             <summary className="cursor-pointer">판본 확인 전 공식 조회 후보</summary>
             <LawLinks references={result.lawResearch.candidateReferences} />
