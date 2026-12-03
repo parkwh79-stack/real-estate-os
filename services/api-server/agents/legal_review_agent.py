@@ -2,7 +2,7 @@ from math import isfinite
 from typing import Any, Dict, List
 
 from agents.korean_law_context import build_korean_law_mcp_query_plan, normalize_law_context
-from agents.legal_developability_agent import LegalDevelopabilityAgent, _first, _number
+from agents.legal_developability_agent import LegalDevelopabilityAgent
 from core.schedule import schedule_event_map
 from use_cases.parcel_pnu_resolution import canonical_project_parcel_rows, parcel_pnu
 
@@ -14,13 +14,15 @@ class LegalReviewAgent:
         law_context: Dict[str, Any] | None = None,
         *,
         approval_documents: list[dict[str, Any]] | None = None,
+        verified_approval_decision: dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         normalized_context = normalize_law_context(law_context)
         developability = LegalDevelopabilityAgent().analyze(
             project_data, normalized_context, approval_documents=approval_documents,
+            verified_approval_decision=verified_approval_decision,
         )
         checks = [
-            self._zoning_check(project_data),
+            self._zoning_check(developability),
             self._permit_check(project_data, developability["permitRouteReview"]),
             self._land_rights_check(project_data),
             self._trust_security_check(project_data),
@@ -77,24 +79,17 @@ class LegalReviewAgent:
             details=analysis,
         )
 
-    def _zoning_check(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        regulation = data.get("regulation") if isinstance(data.get("regulation"), dict) else {}
-        legal_far = _number(_first(regulation, "legal_far", "legalFar", "statutoryFar"))
-        applied_far = _number(_first(regulation, "applied_far", "appliedFar", "plannedFar"))
-        legal_bcr = _number(_first(regulation, "legal_bcr", "legalBcr", "statutoryBcr"))
-        applied_bcr = _number(_first(regulation, "applied_bcr", "appliedBcr", "plannedBcr"))
-        issues = []
-        if legal_far is not None and applied_far is not None and applied_far > legal_far:
-            issues.append("Applied FAR exceeds the legal FAR limit.")
-        if legal_bcr is not None and applied_bcr is not None and applied_bcr > legal_bcr:
-            issues.append("Applied BCR exceeds the legal BCR limit.")
-        if any(value is None for value in (legal_far, applied_far, legal_bcr, applied_bcr)):
-            issues.append("FAR and BCR limits or planned values are missing or invalid; the zoning comparison is incomplete.")
+    def _zoning_check(self, analysis: Dict[str, Any]) -> Dict[str, Any]:
+        limits = analysis["limitComparisons"]
+        issues = [item["finding"] for item in limits if item["finding"]]
+        if any(item["status"] == "missing" for item in limits):
+            issues.append("법정 용적률·건폐율 또는 계획값이 미확인입니다.")
         return self._check(
             "zoning",
             "Zoning, FAR and BCR",
-            "blocking" if any("exceeds" in issue for issue in issues) else "caution" if issues else "clear",
-            issues or ["No zoning limit breach was detected from the supplied data."],
+            "blocking" if analysis["breaches"] else "caution" if issues else "clear",
+            issues or ["확인된 용적률·건폐율 기준 안에 있습니다."],
+            details={"limitComparisons": limits},
         )
 
     def _permit_check(self, data: Dict[str, Any], permit_review: Dict[str, Any]) -> Dict[str, Any]:

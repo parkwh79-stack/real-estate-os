@@ -13,6 +13,7 @@ from agents.market_evidence_agent import MarketEvidenceAgent
 from agents.market_product_depth_agent import MarketProductDepthAgent
 from agents.pod_ai_reviewer_agent import PodAIReviewerAgent
 from agents.risk_register_agent import RiskRegisterAgent
+from core.calculations import tranche_rates
 from integrations.market_data import MolitRtmsConnector, _http_get, lawd_cd_from_pnu
 from schemas.orchestration import AgentHandoffEnvelope
 from use_cases.cash_flow import (
@@ -39,7 +40,7 @@ from use_cases.pod_execution_coordinator import PodExecutionCoordinator
 from use_cases.statutory_cost_review import build_statutory_cost_review
 
 
-RUNNER_VERSION = "realytics-chief-preflight-review-v5"
+RUNNER_VERSION = "realytics-chief-preflight-review-v6"
 
 # These are consumed source inputs, not previous generated domain projections.
 _INPUT_KEYS = {
@@ -243,6 +244,70 @@ def _source_funding_comparison(workbook_review: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _market_price_benchmark_review(depth: dict[str, Any]) -> dict[str, Any] | None:
+    """Carry the reviewed benchmark's per-area price and archived evidence, never sales totals."""
+    benchmark = depth.get("priceBenchmark") or {}
+    if benchmark.get("status") != "available":
+        return None
+    subjects = []
+    eligible = (item for item in benchmark.get("subjects") or [] if item.get("status") == "available")
+    for subject in eligible:
+        reference_prices = []
+        for kind in ("presaleOffers", "presales", "transactions"):
+            group = subject.get(kind) or {}
+            if group.get("medianPerPy") is None:
+                continue
+            locators = []
+            for case in group.get("cases") or []:
+                locator = case.get("sourceLocator") or {}
+                if not locator.get("archiveId") or not (
+                    locator.get("pageNumber") or (locator.get("sheetName") and locator.get("cellReference"))
+                ):
+                    continue
+                located = {field: locator[field] for field in ("archiveId", "pageNumber", "sheetName", "cellReference")
+                           if locator.get(field) is not None}
+                if type(locator.get("row")) is int:
+                    located["row"] = locator["row"]
+                if located not in locators:
+                    locators.append(located)
+                if len(locators) == 3:
+                    break
+            if locators:
+                reference_prices.append({
+                    "kind": kind, "count": group["count"], "medianPerPy": group["medianPerPy"],
+                    "sourceLocators": locators,
+                })
+        if reference_prices:
+            subjects.append({
+                **{field: subject[field] for field in ("productType", "productName", "areaBasis", "areaSqm", "baseDate")},
+                "referencePrices": reference_prices,
+            })
+        if len(subjects) == 6:
+            break
+    if not subjects:
+        return None
+    return {
+        "schemaVersion": "realytics-preflight-market-price-benchmark-v1",
+        "sourceAgent": "MarketProductDepthAgent",
+        "status": "available",
+        "analysisOnly": True,
+        "reportEligible": False,
+        "asOfDate": benchmark["asOfDate"],
+        "subjects": subjects,
+    }
+
+
+def _has_valid_pf_rate(tranche: dict[str, Any]) -> bool:
+    interest, _ = tranche_rates(tranche)
+    if isinstance(interest, bool):
+        return False
+    try:
+        value = float(str(interest).replace(",", ""))
+    except (ValueError, TypeError):
+        return False
+    return isfinite(value) and value >= 0
+
+
 def _execute_agents(
     project_id: str, pod_key: str, source: dict[str, Any], *, allow_public_lookups: bool,
 ) -> dict[str, Any]:
@@ -294,10 +359,13 @@ def _execute_agents(
         market = call("MarketabilityAgent", "marketabilityAnalysis", lambda: analyze_marketability_use_case(current))
         if isinstance(market, dict):
             patch["marketabilityAnalysis"] = market
-            call("MarketProductDepthAgent", "marketProductDepth", lambda: MarketProductDepthAgent().analyze(
+            depth = call("MarketProductDepthAgent", "marketProductDepth", lambda: MarketProductDepthAgent().analyze(
                 current, market, options={"podAiReviewMode": "deterministic"},
                 reviewed_market_evidence=source.get("_chiefReviewedMarketEvidence") or (),
             ))
+            benchmark_review = _market_price_benchmark_review(depth) if isinstance(depth, dict) else None
+            if benchmark_review:
+                patch["marketPriceBenchmarkReview"] = benchmark_review
     elif pod_key in {"cost_schedule", "feasibility_cashflow"}:
         basis = development_feasibility_input_basis(source)
         feasibility = call("DevelopmentFeasibilityAgent", "developerFeasibility",
@@ -320,6 +388,8 @@ def _execute_agents(
         )
         result["statutoryCostReview"] = review
         if pod_key == "feasibility_cashflow":
+            if source.get("marketPriceBenchmarkReview"):
+                result["marketPriceBenchmarkReview"] = deepcopy(source["marketPriceBenchmarkReview"])
             cash = call("CashFlowEngineAgent", "cashFlowExecution", lambda: _preflight_cash_flow(project_id, source))
             if isinstance(cash, dict):
                 result.pop("cashFlowExecution")
@@ -330,8 +400,8 @@ def _execute_agents(
             request = build_pf_structure_input(source)
             rows = request.get("tranches")
             if not isinstance(rows, list) or not rows or not all(
-                isinstance(row, dict) and _positive(row.get("amount"))
-                and row.get("interest_rate", row.get("rate")) is not None for row in rows
+                isinstance(row, dict) and _positive(row.get("amount")) and _has_valid_pf_rate(row)
+                for row in rows
             ):
                 raise ValueError("Loan amount and rate need review")
             if not _positive(request.get("total_revenue")) or not _positive(request.get("total_cost")):
@@ -931,7 +1001,7 @@ def run_chief_preflight_review(
         pod["agentExecutions"] = record.get("agentExecutions") or []
         pod["reviewFindings"] = record.get("findings") or []
         for field in ("unsupportedTasks", "supportScope", "statutoryCostReview",
-                      "sourceCashFlowReview", "sourceCashFlowFundingReview"):
+                      "sourceCashFlowReview", "sourceCashFlowFundingReview", "marketPriceBenchmarkReview"):
             if record.get("result", {}).get(field):
                 pod[field] = record["result"][field]
     failures = [lookup for lookup in (public_state or {}).get("lookups") or []

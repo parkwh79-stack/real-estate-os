@@ -9,6 +9,7 @@ async function fixture(page: Page, options: {
   failure?: number;
   staleReview?: boolean;
   legalReview?: boolean;
+  developmentReview?: "approved" | "unavailable";
   ledgerState?: "empty" | "unavailable" | "ready";
   track?: string;
   pnuLookupOffline?: boolean;
@@ -21,9 +22,30 @@ async function fixture(page: Page, options: {
   const writes: string[] = [];
   let review: Record<string, unknown> = options.staleReview ? { comment: "이전 계약 확인 메모", comparisonHash: "old-source" } : {};
   let legalSummary: Record<string, unknown> | null = null;
+  const development = options.developmentReview;
+  const approvedDevelopment = development === "approved";
   const legalReview = {
     reviewId: "synthetic-legal-review",
+    ...(development ? { buildableEnvelope: {
+      schemaVersion: "realytics-buildable-envelope-v1", eligibility: approvedDevelopment ? "eligible" : "not_assessable",
+      aggregationApprovalStatus: approvedDevelopment ? "approved" : "not_assessable", reportGrade: approvedDevelopment,
+      blockingCodes: approvedDevelopment ? [] : ["PARCEL_AREA_MISSING"],
+      effectiveLegalFar: approvedDevelopment ? 250 : null,
+      farCountedGfaCapacitySqm: approvedDevelopment ? 2_500 : null,
+      effectiveLegalBcr: 60,
+      buildingFootprintCapacitySqm: 600,
+    } } : {}),
     developabilityAnalysis: {
+      ...(development ? {
+        status: approvedDevelopment ? "conditional" : "not_assessable",
+        areaLawTable: [
+          { canonicalField: "regulation.legal_far", value: approvedDevelopment ? 250 : null, authorityStatus: approvedDevelopment ? "verified" : "missing" },
+          { canonicalField: "regulation.applied_far", value: 241.6 },
+          { canonicalField: "regulation.legal_bcr", value: approvedDevelopment ? 60 : null, authorityStatus: approvedDevelopment ? "verified" : "missing" },
+          { canonicalField: "regulation.applied_bcr", value: 52.3 },
+        ],
+        missingRequiredInputs: approvedDevelopment ? [] : ["법정 용적률", "법정 건폐율"],
+      } : {}),
       permitRouteReview: {
         useClassification: "mixed_use",
         plannedDate: "2028-06-01",
@@ -149,6 +171,33 @@ test("unavailable ledger does not look empty or offer an enrichment write", asyn
   await expect(nextAction.getByRole("link", { name: "토지조서 추가" })).toHaveCount(0);
   await expect(nextAction.getByRole("button", { name: "PNU 확인", exact: true })).toHaveCount(0);
 });
+
+for (const developmentReview of ["approved", "unavailable"] as const) {
+  test("the land preview distinguishes planned and statutory ratios when authority is " + developmentReview, async ({ page }) => {
+    const writes = await fixture(page, { legalReview: true, developmentReview, ledgerState: "ready" });
+    await page.getByRole("button", { name: "토지·인허가 미리보기", exact: true }).click();
+    const review = page.getByRole("region", { name: "개발 가능성·면적 기준", exact: true });
+    const table = review.getByRole("table", { name: "계획 용적률·건폐율 및 법정 기준 비교" });
+    const far = table.getByRole("row", { name: /^용적률 / });
+    const bcr = table.getByRole("row", { name: /^건폐율 / });
+    await expect(far).toContainText("약 242%");
+    await expect(bcr).toContainText("약 52%");
+    if (developmentReview === "approved") {
+      await expect(far).toContainText("250%");
+      await expect(bcr).toContainText("60%");
+      await expect(review.getByText("승인된 산정 기준", { exact: true })).toHaveCount(2);
+      await expect(review).toContainText("2,500㎡");
+      await expect(review).toContainText("600㎡");
+    } else {
+      await expect(far).toContainText("미확인");
+      await expect(bcr).toContainText("미확인");
+      await expect(review).toContainText("자료 확인 필요");
+      await expect(review.getByText("600㎡", { exact: true })).toHaveCount(0);
+    }
+    expect(writes.map((path) => path.split("/").at(-1))).toEqual(["preview"]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+  });
+}
 
 test("preview clears on reload and explicit selection saves only the permit summary", async ({ page }) => {
   const writes = await fixture(page, { legalReview: true, ledgerState: "ready" });

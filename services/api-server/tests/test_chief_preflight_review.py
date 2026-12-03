@@ -466,7 +466,7 @@ def test_previous_runner_version_cannot_reuse_old_public_provenance():
     source = project()
     first = offline(source)
     previous = deepcopy(first["resumeState"])
-    previous["runnerVersion"] = "realytics-chief-preflight-review-v4"
+    previous["runnerVersion"] = "realytics-chief-preflight-review-v5"
     previous["publicState"] = {"patch": {"landEvidence": {"records": [{
         "pnu": PNU, "evidenceType": "cadastral", "sourceName": "old synthetic record",
     }]}}}
@@ -637,3 +637,88 @@ def test_public_lookup_retries_only_failed_market_segment(monkeypatch):
     assert called == ["apartment", "commercial", "commercial"]
     assert retried["status"] == "checked"
     assert set(second["patch"]["market"]["publicComparisonPreview"]["recordsByAssetType"]) == {"apartment", "commercial"}
+
+
+def test_verified_market_prices_reach_feasibility_review_without_changing_cash_flow():
+    from datetime import datetime, timedelta, timezone
+
+    today = datetime.now(timezone(timedelta(hours=9))).date().isoformat()
+    source = {
+        **project(),
+        "source_documents": [{"archiveId": "verified-price-document", "documentType": "business_plan"}],
+        "schedule": {"construction_start": "2026-01-01", "completion": "2026-03-01"},
+        "feasibility_input": {"total_revenue": 1000, "total_cost": 600, "land_cost": 100,
+                              "construction_cost": 400, "finance_cost": 50, "other_cost": 50},
+        "pf_structure": [{"tranche": "Senior", "priority": 1, "amount": 900}],
+        "product_mix": [{"type": "apartment", "productType": "apartment", "units": 10, "totalRevenue": 1000,
+                         "pricePerPy": 60_000_000, "areaSqm": 112, "areaBasis": "supply", "baseDate": today}],
+    }
+    baseline = offline(source)["resumeState"]["pods"]["feasibility_cashflow"]["patch"]["cashFlowRunResult"]
+    price_cases = []
+    for group, price in (("presale_contract", 50_000_000), ("official_presale_offer", 63_000_000)):
+        for index in range(3):
+            key = f"case-{group}-{index}"
+            price_cases.append({
+                "recordKey": key, "evidenceType": "sale_comparable", "reviewStatus": "approved",
+                "reviewedAt": today + "T00:00:00+09:00", "reviewedBy": "reviewer",
+                "sourceDocument": {"archiveId": "verified-price-document"}, "sourceLocator": {"pageNumber": index + 1},
+                "baseDate": today, "comparableCategory": "presale",
+                "extractedFields": {"name": key, "productType": "apartment", "distanceM": 550,
+                                    "pricePerPy": price, "areaSqm": 112, "areaBasis": "supply", "priceType": group},
+            })
+    source["_chiefPreflightEvidence"] = {"_reviewedMarketEvidence": price_cases}
+    original = deepcopy(source)
+    preflight = offline(source)
+    pods = {pod["podKey"]: pod for pod in preflight["pods"]}
+    state = preflight["resumeState"]["pods"]
+    benchmark = pods["feasibility_cashflow"]["marketPriceBenchmarkReview"]
+    assert benchmark == state["market_product"]["patch"]["marketPriceBenchmarkReview"]
+    assert benchmark["analysisOnly"] is True and benchmark["reportEligible"] is False
+    assert benchmark["sourceAgent"] == "MarketProductDepthAgent"
+    subject, = benchmark["subjects"]
+    assert subject["productType"] == "apartment"
+    assert subject["areaBasis"] == "supply" and subject["baseDate"] == today
+    assert "pricePerPy" not in subject and "deltaPct" not in subject
+    groups = {row["kind"]: row for row in subject["referencePrices"]}
+    assert {name: group["medianPerPy"] for name, group in groups.items()} == {
+        "presales": 50_000_000, "presaleOffers": 63_000_000,
+    }
+    assert all(group["sourceLocators"] == [
+        {"archiveId": "verified-price-document", "pageNumber": i} for i in range(1, 4)
+    ] for group in groups.values())
+    assert any(row["fromAgent"] == "market_product" and row["toAgent"] == "feasibility_cashflow"
+               and "marketPriceBenchmarkReview" in row["payload"]["acceptedResultKeys"] for row in preflight["handoffs"])
+
+    actual = state["feasibility_cashflow"]["patch"]["cashFlowRunResult"]
+    assert actual["summary"] == baseline["summary"]
+    assert actual["monthlyCashFlow"] == baseline["monthlyCashFlow"]
+    assert "statutoryCostSelection" not in actual and "marketSaleAssumption" not in actual
+    assert source == original
+
+    source["_chiefPreflightEvidence"]["_reviewedMarketEvidence"] = [
+        {**row, "reviewStatus": "needs_revision"} for row in price_cases
+    ]
+    incomplete = offline(source, previous_state=preflight["resumeState"])
+    incomplete_feasibility = next(pod for pod in incomplete["pods"] if pod["podKey"] == "feasibility_cashflow")
+    assert "marketPriceBenchmarkReview" not in incomplete_feasibility
+
+
+@pytest.mark.parametrize(("terms", "expected"), [
+    ({"interestRate": 0.05}, 0.05),
+    ({"interestRate": 0.0}, 0.0),
+    ({"interest_rate": 0, "interestRate": 0.08}, 0.0),
+    ({"interestRate": "invalid"}, None),
+    ({"interestRate": False}, None),
+    ({"interestRate": -0.01}, None),
+])
+def test_preflight_pf_recognizes_saved_interest_rate_aliases_and_explicit_zero(terms, expected):
+    source = project()
+    source["pf_structure"] = [{"tranche": "Senior", "priority": 1, "amount": 30_000_000, **terms}]
+    data = review._execute_agents("deal", "pf_credit", source, allow_public_lookups=False)
+    execution = next(row for row in data["agentExecutions"] if row["agentId"] == "PFStructuringAgent")
+    if expected is None:
+        assert execution["status"] == "needs_material"
+        assert "pfStructureAnalysis" not in data["patch"]
+    else:
+        assert execution["status"] == "completed"
+        assert data["result"]["pfStructure"]["tranches"][0]["interest_rate"] == expected

@@ -137,11 +137,12 @@ def build_preliminary_buildable_envelope(
     )
     complete = not blocking_codes
     effective_far = capacity / total_area * Decimal(100) if complete and total_area > 0 else None
-    effective_bcr = (
-        bcr_capacity / total_area * Decimal(100)
-        if total_area > 0 and not missing_bcr
-        else None
+    # Both ratios require the complete geometry and membership. A missing
+    # FAR alone does not invalidate a fully supported footprint calculation.
+    bcr_basis_complete = not missing_bcr and not any(
+        code != "PARCEL_LEGAL_FAR_MISSING" for code in blocking_codes
     )
+    effective_bcr = bcr_capacity / total_area * Decimal(100) if bcr_basis_complete and total_area > 0 else None
     parcel_hash = _parcel_hash(parcel_membership)
     site_parcel_snapshot_id = (
         snapshot.get("siteParcelSnapshotId")

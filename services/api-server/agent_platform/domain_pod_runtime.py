@@ -186,8 +186,13 @@ def _upstream_result_ids(snapshot: dict[str, Any]) -> list[str]:
 def _manifest(pod_key: str) -> AgentManifest:
     return AgentManifest(
         agent_id=f"chief_{pod_key}_agent",
-        # Re-execute old artifacts whose source rows were treated as elapsed months.
-        version={"feasibility_cashflow": "1.4.0", "cost_schedule": "1.3.0", "pf_credit": "1.2.0"}.get(pod_key, "1.1.0"),
+        # Replay only artifacts produced under the current domain implementation.
+        version={
+            "land_legal": "1.2.0",
+            "feasibility_cashflow": "1.4.0",
+            "cost_schedule": "1.3.0",
+            "pf_credit": "1.2.0",
+        }.get(pod_key, "1.1.0"),
         display_name=f"Chief {pod_key.replace('_', ' ').title()} Agent",
         domain=pod_key,
         role="Execute deterministic domain Pod and persist its control-plane lifecycle",

@@ -51,6 +51,55 @@ def _height_designation(value: Any) -> bool:
     )
 
 
+_NEIGHBOR_MEMBERSHIP = {"adjacent", "overlapping", "접합", "접함", "인접", "저촉"}
+_NEIGHBOR_SUFFIX = re.compile(r"\s*\(\s*(접합|접함|인접|저촉)\s*\)\s*(?:<[^<>]+>\s*)?$")
+
+
+def _designation_key(label: str) -> str:
+    return "".join(_NEIGHBOR_SUFFIX.sub("", label).split()).casefold()
+
+
+def _applies_to_subject(label: str, item: dict[str, Any], pnu: str) -> bool:
+    if pnu and item.get("pnu") and str(item["pnu"]) != pnu:
+        return False
+    qualifiers = {str(item.get(key) or "").strip().casefold() for key in ("membership", "conflictName")}
+    return not (_NEIGHBOR_MEMBERSHIP.intersection(qualifiers) or _NEIGHBOR_SUFFIX.search(label))
+
+
+def parcel_height_designations(
+    planning: dict[str, Any], pnu: str,
+) -> tuple[str | None, list[str], list[dict[str, Any]]]:
+    evidence = []
+    items = planning.get("landUsePlanItems")
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict) or not _height_designation(item.get("designationName")):
+            continue
+        label = item["designationName"].strip()
+        evidence.append({
+            "designationName": label,
+            "membership": item.get("membership"),
+            "relation": item.get("conflictName"),
+            "appliesToSubject": _applies_to_subject(label, item, pnu),
+            "baseDate": item.get("lastUpdatedDate"),
+        })
+    scoped = [row["designationName"] for row in evidence if row["appliesToSubject"]]
+    excluded = {_designation_key(row["designationName"]) for row in evidence if not row["appliesToSubject"]}
+    excluded.difference_update(_designation_key(name) for name in scoped)
+
+    def usable(label: str) -> bool:
+        return _designation_key(label) not in excluded and _applies_to_subject(label, {}, pnu)
+
+    zones = planning.get("landUseZones", planning.get("land_use_zones"))
+    if isinstance(zones, list):
+        scoped.extend(zone.strip() for zone in zones if _height_designation(zone) and usable(zone))
+    designations = list(dict.fromkeys(scoped))
+    direct_plan = _district_plan(planning.get("districtUnitPlan"))
+    district = direct_plan if direct_plan is not None and usable(direct_plan) else next(
+        (name for name in designations if "지구단위계획" in "".join(name.split())), None,
+    )
+    return district, designations, evidence
+
+
 def _included(parcel: dict[str, Any]) -> bool:
     return not (
         parcel.get("excludedFromProject") is True
@@ -103,23 +152,7 @@ def build_height_review(project_data: dict[str, Any]) -> dict[str, Any]:
         planning = planning if isinstance(planning, dict) else {}
         zones = planning.get("landUseZones", planning.get("land_use_zones"))
         zoning = planning.get("zoning")
-        plan_items = planning.get("landUsePlanItems")
-        designation_evidence = [
-            {
-                "designationName": item["designationName"],
-                "relation": item.get("conflictName"),
-                "baseDate": item.get("lastUpdatedDate"),
-            }
-            for item in plan_items
-            if isinstance(item, dict) and _height_designation(item.get("designationName"))
-        ] if isinstance(plan_items, list) else []
-        labels = [item["designationName"] for item in designation_evidence]
-        if isinstance(zones, list):
-            labels.extend(zone for zone in zones if _height_designation(zone))
-        designations = list(dict.fromkeys(label.strip() for label in labels))
-        district = _district_plan(planning.get("districtUnitPlan")) or next(
-            (zone for zone in designations if "지구단위계획" in "".join(zone.split())), None
-        )
+        district, designations, designation_evidence = parcel_height_designations(planning, parcel_pnu(parcel))
         source_locator = planning.get("sourceLocator")
         parcel_label = parcel.get("normalizedLotNumber") or parcel.get("lotNumber") or parcel.get("addressFragment")
         parcels.append({

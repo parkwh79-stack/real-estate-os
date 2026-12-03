@@ -42,6 +42,9 @@ from agent_platform.domain_result_status import domain_result_status
 from agent_platform.domain_runtime_scope import domain_tenant_id
 
 
+_REVISED_DEFAULT_VERSIONS = {"LegalReviewAgent": "1.1.0"}
+
+
 def run_domain_agent_callable_with_contract(
     *,
     project_id: str,
@@ -66,6 +69,8 @@ def run_domain_agent_callable_with_contract(
 
     options = dict(options or {})
     normalized_agent_id = _identifier(agent_id)
+    if agent_version == "1.0.0":
+        agent_version = _REVISED_DEFAULT_VERSIONS.get(agent_id, agent_version)
     manifest = AgentManifest(
         agent_id=normalized_agent_id,
         version=agent_version,

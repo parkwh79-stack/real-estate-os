@@ -12,7 +12,7 @@ from typing import Any, Dict, Iterable
 from uuid import uuid4
 
 from agents.korean_law_context import ordinance_query_plan
-from agents.legal_height_review import ordinance_jurisdiction
+from agents.legal_height_review import ordinance_jurisdiction, parcel_height_designations
 from agents.legal_permit_route import approval_document_route
 from agents.legal_review_agent import LegalReviewAgent
 # Deprecated compatibility symbol retained for integrations/tests that still
@@ -453,10 +453,7 @@ def _parcel_batch_result(
             and item.get("status") in {"fetch_failed", "pnu_unverified", "no_record"}
         ), None) if pnu else None
         zoning = planning.get("zoning") if planning else None
-        plan = planning.get("districtUnitPlan") if planning else None
-        zones = (planning.get("landUseZones") or []) if planning else []
-        if not plan and isinstance(zones, list):
-            plan = next((zone for zone in zones if isinstance(zone, str) and "지구단위계획" in zone), None)
+        plan = parcel_height_designations(planning, pnu)[0] if planning else None
         locators = list(parcel.get("parcelSourceLocators") or [])
         if locator := _locator(parcel):
             if locator not in locators:

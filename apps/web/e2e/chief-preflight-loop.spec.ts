@@ -109,6 +109,16 @@ test("automatically recovered evidence, Pod retry and user document review stay 
       pods: base.pods.map((pod) => ({
         ...pod,
         ...(["feasibility_cashflow", "pf_credit"].includes(pod.podKey) ? { sourceCashFlowReview: workbook } : {}),
+        ...(pod.podKey === "feasibility_cashflow" ? { marketPriceBenchmarkReview: {
+          schemaVersion: "realytics-preflight-market-price-benchmark-v1", sourceAgent: "MarketProductDepthAgent",
+          status: "available", analysisOnly: true, reportEligible: false, asOfDate: "2026-11-01",
+          subjects: [{
+            productType: "apartment", productName: "공동주택 84", areaBasis: "exclusive", areaSqm: 84,
+            baseDate: "2026-11-01", referencePrices: [
+              { kind: "transactions", count: 2, medianPerPy: 31_235_500, sourceLocators: [{ archiveId: "a".repeat(64), pageNumber: 3 }] },
+            ],
+          }],
+        } } : {}),
         ...(pod.podKey === "pf_credit" ? { sourceCashFlowFundingReview: {
           status: "review_required", comparisonBasis: "captured_workbook_plan_limit_vs_peak_before_all_financing",
           analysisOnly: true, reportEligible: false, sourceResultHash: index === 0 ? workbook.resultHash : "0".repeat(64),
@@ -154,6 +164,11 @@ test("automatically recovered evidence, Pod retry and user document review stay 
   await expect(funding.getByRole("list", { name: "정식 심사에서 확인할 조달 조건" })).toContainText("실제 대출 한도·금리·수수료·만기·상환순위");
   await expect(cashflow.getByRole("link", { name: "원본 문서 검토" }))
     .toHaveAttribute("href", "/project/" + projectId + "/documents/review?track=development");
+  const price = outcome.getByRole("region", { name: "사업성 검토에 전달된 시장 가격 근거" });
+  await expect(price).toContainText("공동주택 84 · 전용 84㎡");
+  await expect(price).toContainText("신고 실거래가 · 2건 · 평당 31,235,500원");
+  await expect(price.getByRole("link", { name: "근거 3쪽" })).toHaveAttribute("href",
+    "/project/" + projectId + "/documents/review?track=development&archiveId=" + "a".repeat(64));
   await expect(outcome.getByText("보관 Excel의 상품 유형 기준 · 시군구·유형별 참고 조회")).toBeVisible();
   await expect(outcome.getByText("국토교통부 실거래가 · 1/2개 유형 · 유형별 거래를 확인했습니다.", { exact: true })).toBeVisible();
   await expect(outcome.getByText("아파트 · 조회 확인 3건", { exact: true })).toBeVisible();

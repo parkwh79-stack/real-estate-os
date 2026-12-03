@@ -20,7 +20,7 @@ import { apiBase, authHeaders } from "../../../../lib/auth-client";
 import { projectWorkspaceHref } from "../../../../lib/project-navigation";
 import { displayText, fetchWorkspaceContext, type WorkspacePageContext } from "../../../../lib/workspace-context";
 import { isWorkflowTrack } from "../../../../lib/workflow-track";
-import { PermitHeightReview, type PermitHeightAnalysis } from "../../../../components/orchestration/permit-height-review";
+import { PermitHeightReview, type PermitHeightAnalysis, type PermitHeightDevelopment } from "../../../../components/orchestration/permit-height-review";
 import { LandLegalSummaryActions } from "../../../../components/orchestration/land-legal-summary-actions";
 import type { MapIntelligenceData } from "../../../../components/map/map-intelligence";
 
@@ -393,6 +393,10 @@ export default function LandAnalysisPage() {
   const supersededBatch = Boolean(previewBatch?.rows.some((row) => previewSession?.rows[row.parcelIndex] !== row));
   const legalReview = asRecord(preview?.legalReview);
   const legalAnalysis = asRecord(legalReview.developabilityAnalysis) as PermitHeightAnalysis;
+  const development: PermitHeightDevelopment = {
+    representativeOnly: Boolean(previewBatch?.rows.length && previewBatch.rows.every((row) => row.parcelScope === "representative_address")),
+    envelope: legalReview.buildableEnvelope as PermitHeightDevelopment["envelope"],
+  };
   const legalIntelligence = asRecord(legalReview.legalIntelligence);
   const ledgerSummary = asRecord(pageData.landLedgerSummary);
   const ledgerInnerSummary = asRecord(landLedger.summary);
@@ -676,17 +680,14 @@ export default function LandAnalysisPage() {
                 onSelectBatch={(active) => setLegalPreview((current) => current ? { ...current, active } : null)} />
             ) : null}
             {preview ? (
-              <details className="mb-4 rounded-re-control border border-re-border p-3" open={!previewBatch ? true : undefined}>
-                <summary className="cursor-pointer text-sm font-semibold text-re-text">인허가 경로·높이 근거</summary>
-                <div className="mt-3">
-                  {typeof legalIntelligence.verifiedReferenceCount === "number" ? (
-                    <p className="mb-3 text-sm font-medium text-re-secondary">
-                      {legalIntelligence.verifiedReferenceCount > 0 ? `검증된 법령·조례 근거 ${legalIntelligence.verifiedReferenceCount}건` : "검증된 법령·조례 원문 근거 미확보"}
-                    </p>
-                  ) : null}
-                  <PermitHeightReview analysis={legalAnalysis} />
-                </div>
-              </details>
+              <div className="mb-4">
+                {typeof legalIntelligence.verifiedReferenceCount === "number" ? (
+                  <p className="mb-3 text-sm font-medium text-re-secondary">
+                    {legalIntelligence.verifiedReferenceCount > 0 ? `검증된 법령·조례 근거 ${legalIntelligence.verifiedReferenceCount}건` : "검증된 법령·조례 원문 근거 미확보"}
+                  </p>
+                ) : null}
+                <PermitHeightReview analysis={legalAnalysis} development={development} collapseDetails={Boolean(previewBatch)} />
+              </div>
             ) : null}
             {preview?.recruitmentReadiness ? (
               <RecruitmentReview review={preview.recruitmentReadiness}
@@ -1024,6 +1025,8 @@ function ParcelPreviewResults({ projectId, session, batch, mapUrl, storedPnus, m
             try { if (source?.sourceUrl) sourceHost = new URL(source.sourceUrl).hostname; } catch { /* Unstructured locators stay text-only. */ }
             const sourceName = source?.sourceName || sourceHost || (source ? "공공자료 연결" : "공식 출처 미확인");
             const sourcePage = row.sourceLocators?.find(({ pageNumber }) => typeof pageNumber === "number" && pageNumber > 0)?.pageNumber;
+            const districtPlan = displayText(row.districtUnitPlan, "미확인");
+            const hasPlanClue = !["미확인", "미지정", "해당없음", "미해당", "확인불가", "없음"].includes(districtPlan.replace(/\s+/g, ""));
             return (
               <li key={row.parcelIndex} className="flex flex-wrap items-start justify-between gap-2 p-3">
                 <div className="min-w-0 space-y-1 text-xs leading-5 text-re-secondary">
@@ -1038,7 +1041,10 @@ function ParcelPreviewResults({ projectId, session, batch, mapUrl, storedPnus, m
                       target="_blank" rel="noreferrer" className="font-medium text-re-action underline">토지이음 공식 열람</a>
                   ) : null}
                   {row.landUseStatus === "confirmed" ? (
-                    <p className="break-words">용도지역 {displayText(row.zoning, "미확인")} · 지구단위계획 {displayText(row.districtUnitPlan, "미확인")} · 출처 {sourceName}</p>
+                    <>
+                      <p className="break-words">용도지역 {displayText(row.zoning, "미확인")} · 지구단위계획 지정 {districtPlan} · 출처 {sourceName}</p>
+                      {hasPlanClue ? <p>사업에 적용할 조건은 결정 고시·시행지침에서 확인합니다.</p> : null}
+                    </>
                   ) : null}
                 </div>
                 {pnu && storedPnus.has(pnu) ? (

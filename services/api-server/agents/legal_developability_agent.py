@@ -12,6 +12,7 @@ from typing import Any, Dict
 
 from agents.legal_height_review import build_height_review
 from agents.legal_permit_route import HOUSING_APPROVAL, build_permit_route_review
+from domains.feasibility.regulatory import build_preliminary_buildable_envelope
 
 
 OFFICIAL_LAW_SOURCES = [
@@ -44,6 +45,36 @@ def _first(data: Dict[str, Any], *keys: str) -> Any:
     return None
 
 
+def _limit_comparison(field: str, label: str, candidate: float | None, planned: float | None,
+                      envelope: dict[str, Any], approved_field: str) -> dict[str, Any]:
+    # The envelope verifies the separate approval decision against the source
+    # digest and the exact included parcel set. Project flags alone do not.
+    verified = envelope.get(approved_field) if envelope.get("reportGrade") is True else None
+    limit = verified if verified is not None else candidate
+    authority = "verified" if verified is not None else "candidate" if limit is not None else "missing"
+    if limit is None or planned is None:
+        status = "missing"
+        finding = None
+    elif verified is not None:
+        status = "exceeded" if planned > limit else "within_verified_limit"
+        finding = f"계획 {label}이 확인된 법정 {label}을 초과합니다." if planned > limit else None
+    else:
+        status = "candidate_exceeded" if planned > limit else "needs_evidence"
+        finding = (
+            f"계획 {label}이 입력된 상한 후보를 초과합니다. 적용 근거를 확인해 주세요."
+            if planned > limit else f"입력된 {label} 상한의 적용 근거를 확인해 주세요."
+        )
+    locator = (
+        {"sourceType": "regulatory_constraint_snapshot",
+         "snapshotId": envelope["regulatoryConstraintSnapshotId"],
+         "approvalDecisionId": envelope["regulatoryApproval"]["approvalDecisionId"],
+         "sourceHash": envelope["regulatoryApproval"]["sourceHash"]}
+        if verified is not None else {"sourceType": "project_input", "canonicalField": field}
+    )
+    return {"canonicalField": field, "limit": limit, "planned": planned, "authorityStatus": authority,
+            "status": status, "finding": finding, "sourceLocator": locator}
+
+
 class LegalDevelopabilityAgent:
     def analyze(
         self,
@@ -51,6 +82,7 @@ class LegalDevelopabilityAgent:
         law_context: Dict[str, Any] | None = None,
         *,
         approval_documents: list[dict[str, Any]] | None = None,
+        verified_approval_decision: dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         project = project_data.get("project") if isinstance(project_data.get("project"), dict) else {}
         regulation = project_data.get("regulation") if isinstance(project_data.get("regulation"), dict) else {}
@@ -61,6 +93,15 @@ class LegalDevelopabilityAgent:
         applied_far = _number(_first(regulation, "applied_far", "appliedFar", "plannedFar"))
         legal_bcr = _number(_first(regulation, "legal_bcr", "legalBcr", "statutoryBcr"))
         applied_bcr = _number(_first(regulation, "applied_bcr", "appliedBcr", "plannedBcr"))
+        envelope = build_preliminary_buildable_envelope(
+            project_data, declared_land_area_sqm=land_area, verified_approval_decision=verified_approval_decision,
+        ) if verified_approval_decision else None
+        limits = [
+            _limit_comparison("regulation.legal_far", "용적률", legal_far, applied_far,
+                              envelope or {}, "effectiveLegalFar"),
+            _limit_comparison("regulation.legal_bcr", "건폐율", legal_bcr, applied_bcr,
+                              envelope or {}, "effectiveLegalBcr"),
+        ]
         height_review = build_height_review(project_data)
         district_plan_names = height_review["districtPlanNames"]
         urban_development = bool(_first(project, "urbanDevelopment", "urban_development", "urbanDevelopmentDistrict")) or "도시개발" in str(_first(project, "type", "projectType") or "")
@@ -81,22 +122,23 @@ class LegalDevelopabilityAgent:
         rows = [
             self._row("용도지역", zoning, "국토계획법 제36조 및 지자체 도시계획조례", "zoning", required=True),
             self._row("대지면적", land_area, "건축법상 대지·도로·건축제한 검토", "land_area", required=True, unit="㎡"),
-            self._row("법정 용적률", legal_far, "국토계획법 시행령 및 지자체 도시계획조례", "legal_far", required=True, unit="%"),
+            self._row("법정 용적률", limits[0]["limit"], "국토계획법 시행령 및 지자체 도시계획조례", "legal_far", required=True, unit="%"),
             self._row("계획 용적률", applied_far, "사업 건축계획 또는 사업수지 입력", "applied_far", required=True, unit="%"),
-            self._row("법정 건폐율", legal_bcr, "국토계획법 시행령 및 지자체 도시계획조례", "legal_bcr", required=True, unit="%"),
+            self._row("법정 건폐율", limits[1]["limit"], "국토계획법 시행령 및 지자체 도시계획조례", "legal_bcr", required=True, unit="%"),
             self._row("계획 건폐율", applied_bcr, "사업 건축계획 또는 사업수지 입력", "applied_bcr", required=True, unit="%"),
             district_plan_row,
             self._row("계획 건축물 높이", height_review["plannedHeightM"], "건축계획 입력", "plannedHeightM", required=False, unit="m"),
             self._row("높이 상한 후보 (미확인)", height_review["candidateLimitM"], "관할 조례·지정 고시와 적용 범위 확인 필요", "maxHeightM", required=False, unit="m"),
             self._row("인허가 계획 일정", permit_review["plannedDate"], "사업 일정 입력", "permit_schedule", required=False),
         ]
+        limit_by_field = {limit["canonicalField"]: limit for limit in limits}
+        for row in rows:
+            if limit := limit_by_field.get(row["canonicalField"]):
+                row.update(authorityStatus=limit["authorityStatus"], sourceLocator=limit["sourceLocator"])
         missing = [row["field"] for row in rows if row["required"] and row["value"] in (None, "")]
-        breaches = []
-        if legal_far is not None and applied_far is not None and applied_far > legal_far:
-            breaches.append("계획 용적률이 확인된 법정 용적률을 초과합니다.")
-        if legal_bcr is not None and applied_bcr is not None and applied_bcr > legal_bcr:
-            breaches.append("계획 건폐율이 확인된 법정 건폐율을 초과합니다.")
-        conditional = [*height_review["findings"]]
+        breaches = [limit["finding"] for limit in limits if limit["status"] == "exceeded"]
+        conditional = [*height_review["findings"], *(limit["finding"] for limit in limits
+                       if limit["finding"] and limit["status"] != "exceeded")]
         if urban_development:
             conditional.append("도시개발법상 구역지정·개발계획·실시계획 및 기반시설 부담을 별도로 확인해야 합니다.")
         if permit_review["approvalEvidenceStatus"] == "missing":
@@ -137,6 +179,7 @@ class LegalDevelopabilityAgent:
             "districtUnitPlanReviewRequired": bool(district_plan_names),
             "heightReview": height_review,
             "areaLawTable": rows,
+            "limitComparisons": limits,
             "lawSources": law_sources,
             "missingRequiredInputs": missing,
             "breaches": breaches,

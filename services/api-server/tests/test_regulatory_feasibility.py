@@ -1,5 +1,6 @@
 import pytest
 
+from agents.legal_review_agent import LegalReviewAgent
 from domains.feasibility.regulatory import build_preliminary_buildable_envelope, evaluate_program_eligibility
 
 
@@ -132,3 +133,69 @@ def test_snapshot_hash_or_count_mismatch_never_becomes_report_grade():
     assert envelope["reportGrade"] is False
     failed = {check["name"] for check in envelope["snapshotBindingChecks"] if not check["passed"]}
     assert {"parcel_set_hash", "parcel_count"} <= failed
+
+
+
+def test_building_footprint_needs_every_included_parcel_area():
+    project = _project(approved=False)
+    first, second = project["landLedger"]["parcels"]
+    first["landUsePlanning"]["legalBcr"] = 50
+    second["landUsePlanning"]["legalBcr"] = 60
+    del second["areaSqm"]
+
+    envelope = build_preliminary_buildable_envelope(project)
+    assert envelope["siteParcelSnapshot"]["legalBcrCoverage"] == 1
+    assert envelope["siteParcelSnapshot"]["areaCoverage"] == .5
+    assert envelope["effectiveLegalBcr"] is None
+    assert envelope["buildingFootprintCapacitySqm"] is None
+    assert "PARCEL_AREA_MISSING" in envelope["blockingCodes"]
+
+    second["areaSqm"] = 2000
+    del second["landUsePlanning"]["legalFar"]
+    envelope = build_preliminary_buildable_envelope(project)
+    assert envelope["effectiveLegalBcr"] == pytest.approx(1700 / 3000 * 100)
+    assert envelope["buildingFootprintCapacitySqm"] == 1700
+    assert envelope["effectiveLegalFar"] is None
+
+
+def test_unbound_project_limit_is_candidate_even_with_a_self_claimed_approval():
+    project = _project()
+    project["regulation"] = {"zoning": "일반주거지역", "legalFar": 100, "appliedFar": 300,
+                             "legalBcr": 50, "appliedBcr": 60}
+    project["buildableEnvelope"] = {"reportGrade": True, "effectiveLegalFar": 100, "effectiveLegalBcr": 50}
+    review = LegalReviewAgent().review(project)
+    analysis = review["developabilityAnalysis"]
+    assert review["status"] != "blocking_issue"
+    assert not analysis["breaches"]
+    assert {row["status"] for row in analysis["limitComparisons"]} == {"candidate_exceeded"}
+    zoning = next(row for row in review["checks"] if row["key"] == "zoning")
+    assert zoning["severity"] == "caution"
+
+
+def test_verified_constraint_retains_binding_and_flags_actual_excess():
+    project = _project(approved=False)
+    first, second = project["landLedger"]["parcels"]
+    first["landUsePlanning"]["legalBcr"] = 50
+    second["landUsePlanning"]["legalBcr"] = 60
+    project["regulatoryConstraintSnapshot"] = _project()["regulatoryConstraintSnapshot"]
+    project["regulatoryConstraintSnapshot"]["parcelSetHash"] = build_preliminary_buildable_envelope(
+        project, declared_land_area_sqm=3000,
+    )["siteParcelSnapshot"]["parcelSetHash"]
+    project["regulation"] = {"zoning": "일반주거지역", "legalFar": 500, "appliedFar": 300,
+                             "legalBcr": 80, "appliedBcr": 60}
+
+    decision = _verified_approval(project)
+    review = LegalReviewAgent().review(project, verified_approval_decision=decision)
+    analysis = review["developabilityAnalysis"]
+    assert review["status"] == "blocking_issue"
+    assert len(analysis["breaches"]) == 2
+    far, bcr = analysis["limitComparisons"]
+    assert far["limit"] == pytest.approx(8000 / 3000 * 100)
+    assert bcr["limit"] == pytest.approx(1700 / 3000 * 100)
+    assert {row["authorityStatus"] for row in (far, bcr)} == {"verified"}
+    assert far["sourceLocator"]["approvalDecisionId"] == decision["approvalDecisionId"]
+
+    tampered = {**decision, "sourceHash": "d" * 64}
+    rejected = LegalReviewAgent().review(project, verified_approval_decision=tampered)
+    assert not rejected["developabilityAnalysis"]["breaches"]
+    assert {row["authorityStatus"] for row in rejected["developabilityAnalysis"]["limitComparisons"]} == {"candidate"}

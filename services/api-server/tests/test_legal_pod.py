@@ -659,8 +659,12 @@ def test_legal_pod_distinguishes_planned_height_from_parcel_designation_clues():
     height = analysis["heightReview"]
     assert height["status"] == "needs_evidence"
     assert height["jurisdictionCandidate"] == "대구광역시"
-    assert height["districtPlanNames"] == ["지구단위계획구역"]
-    assert height["parcelReviews"][0]["designationEvidence"][0]["relation"] == "접함"
+    assert height["districtPlanNames"] == []
+    parcel = height["parcelReviews"][0]
+    assert parcel["designations"] == ["고도지구"]
+    assert parcel["districtUnitPlan"] is None
+    assert parcel["designationEvidence"][0]["relation"] == "접함"
+    assert parcel["designationEvidence"][0]["appliesToSubject"] is False
     assert height["parcelReviews"][0]["zoning"] == "제3종일반주거지역"
     assert height["parcelReviews"][0]["sourceLocator"]["apiRowId"] == pnu
     assert height["plannedHeightM"] == 36

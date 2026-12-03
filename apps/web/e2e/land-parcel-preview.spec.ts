@@ -255,6 +255,7 @@ test("an empty ledger with archived documents shows the read-only representative
   await expect(row).toContainText(pnu);
   await expect(row).toContainText("준주거지역");
   await expect(row).toContainText("특별계획구역7");
+  await expect(row).toContainText("사업에 적용할 조건은 결정 고시·시행지침에서 확인합니다.");
   await expect(row).toContainText("보관 자료 2쪽에서 주소 확인");
   await expect(row.getByRole("link", { name: "토지이음 공식 열람" })).toHaveAttribute("href", new RegExp(`pnu=${pnu}$`));
   await expect(upload).toBeFocused();

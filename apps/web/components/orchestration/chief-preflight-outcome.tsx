@@ -1,5 +1,7 @@
+import Link from "next/link";
+import { projectWorkspaceHref } from "../../lib/project-navigation";
 import { ArrowRight, CheckCircle2, CircleDashed, FileText } from "lucide-react";
-import type { ChiefPreflightCashFlowReview, ChiefPreflightFundingReview, ChiefPreflightMaterial, ChiefPreflightResult, ChiefPreflightSourceLocator } from "../../lib/chief-deal-orchestration";
+import type { ChiefPreflightCashFlowReview, ChiefPreflightFundingReview, ChiefPreflightMarketPriceReview, ChiefPreflightMaterial, ChiefPreflightResult, ChiefPreflightSourceLocator } from "../../lib/chief-deal-orchestration";
 import { ProjectWorkspaceLink } from "../layout/project-workspace-link";
 import styles from "./chief-deal-room-workspace.module.css";
 
@@ -88,6 +90,47 @@ function FundingSourceReview({ review }: { review: ChiefPreflightFundingReview }
   </section>;
 }
 
+const reviewPriceLabels = { presaleOffers: "분양 공고가", presales: "분양 계약가", transactions: "신고 실거래가" };
+const areaBasisLabels: Record<string, string> = { exclusive: "전용", supply: "공급", contract: "계약" };
+
+function MarketPriceReview({ review, projectId, track }: {
+  review: ChiefPreflightMarketPriceReview;
+  projectId: string;
+  track: string;
+}) {
+  const reviewPath = projectWorkspaceHref(projectId, "documents/review", track);
+  return <section aria-label="사업성 검토에 전달된 시장 가격 근거" className="space-y-2 rounded-xl border border-re-border p-3 sm:p-4">
+    <h4 className="font-bold text-re-text">사업성 검토에 전달된 시장 가격 근거</h4>
+    <p className="text-xs leading-5 text-re-secondary">검토된 비교사례의 평당 중간값입니다. 주택형별 사업 매출은 채택한 분양가와 수금 일정으로 계산합니다.</p>
+    <ul className="grid gap-2 lg:grid-cols-2">
+      {review.subjects.map((subject, index) => <li key={index} className="min-w-0 rounded-lg bg-re-subtle p-2.5">
+        <p className="break-words text-sm font-semibold text-re-text">
+          {subject.productName || marketAssetLabels[subject.productType] || "검토 상품"} · {areaBasisLabels[subject.areaBasis] || "비교 면적"} {wholeNumber.format(subject.areaSqm)}㎡
+        </p>
+        <p className="text-xs text-re-secondary">비교 기준일 {subject.baseDate}</p>
+        <ul className="mt-2 space-y-2">
+          {subject.referencePrices.map((reference) => <li key={reference.kind}>
+            <p className="break-words text-xs text-re-text">
+              {reviewPriceLabels[reference.kind]} · {wholeNumber.format(reference.count)}건 · 평당 {amount(reference.medianPerPy)}
+            </p>
+            <div className="flex flex-wrap gap-x-2 text-xs text-re-action">
+              {reference.sourceLocators.map((source, sourceIndex) => {
+                const where = [
+                  source.pageNumber == null ? null : source.pageNumber + "쪽",
+                  source.sheetName,
+                  source.cellReference ?? (source.row == null ? null : source.row + "행"),
+                ].filter(Boolean).join(" ");
+                return <Link key={sourceIndex} href={reviewPath + (reviewPath.includes("?") ? "&" : "?") + "archiveId=" + encodeURIComponent(source.archiveId)}
+                  className="inline-flex min-h-8 items-center hover:underline">{where ? "근거 " + where : "근거 문서 " + (sourceIndex + 1)}</Link>;
+              })}
+            </div>
+          </li>)}
+        </ul>
+      </li>)}
+    </ul>
+  </section>;
+}
+
 export function ChiefPreflightOutcome({ result, projectId, podTitles, pendingLookups }: {
   result: ChiefPreflightResult;
   projectId: string;
@@ -97,6 +140,9 @@ export function ChiefPreflightOutcome({ result, projectId, podTitles, pendingLoo
   const cashFlow = result.pods.map((pod) => pod.sourceCashFlowReview).find((review) =>
     review?.status === "replayed" && review.sourceBasis === "captured_workbook_cash_flow"
     && review.analysisOnly === true && review.reportEligible === false);
+  const marketPrice = result.pods.find((pod) => pod.podKey === "feasibility_cashflow")?.marketPriceBenchmarkReview;
+  const verifiedMarketPrice = marketPrice?.status === "available" && marketPrice.analysisOnly === true
+    && marketPrice.reportEligible === false && marketPrice.subjects.length > 0;
   const funding = cashFlow?.resultHash ? result.pods.find((pod) => pod.podKey === "pf_credit")?.sourceCashFlowFundingReview : undefined;
   const verifiedFunding = funding?.status === "review_required"
     && funding.comparisonBasis === "captured_workbook_plan_limit_vs_peak_before_all_financing"
@@ -109,13 +155,14 @@ export function ChiefPreflightOutcome({ result, projectId, podTitles, pendingLoo
     if (!from || !to) continue;
     transmissions.set(from + ":" + to, { from, to, accepted: transfer.status === "accepted" });
   }
-  if (!cashFlow && !result.publicLookups.length && !transmissions.size && !pendingLookups.length) return null;
+  if (!cashFlow && !verifiedMarketPrice && !result.publicLookups.length && !transmissions.size && !pendingLookups.length) return null;
   return <section aria-labelledby="deal-auto-evidence" className={styles.panel + " space-y-4 p-4 sm:p-5"}>
     <h3 id="deal-auto-evidence" className="flex items-center gap-2 font-bold text-re-text">
       <CheckCircle2 className="h-5 w-5 text-re-action" aria-hidden="true" />자동 검토 결과
     </h3>
     {cashFlow ? <CashFlowSourceReview review={cashFlow} projectId={projectId} /> : null}
     {verifiedFunding ? <FundingSourceReview review={funding} /> : null}
+    {verifiedMarketPrice ? <MarketPriceReview review={marketPrice} projectId={projectId} track={result.workflowTrack} /> : null}
     {result.publicLookups.length ? <section aria-label="공개자료 조회 결과">
       <ul className="grid gap-2 md:grid-cols-2">
         {result.publicLookups.map((lookup) => {

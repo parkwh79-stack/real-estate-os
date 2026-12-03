@@ -67,6 +67,28 @@ export type ChiefPreflightFundingReview = {
   unconfirmedItems?: string[];
 };
 
+export type ChiefPreflightMarketPriceReview = {
+  schemaVersion: "realytics-preflight-market-price-benchmark-v1";
+  sourceAgent: "MarketProductDepthAgent";
+  status: "available";
+  analysisOnly: true;
+  reportEligible: false;
+  asOfDate: string;
+  subjects: Array<{
+    productType: string;
+    productName: string | null;
+    areaBasis: string;
+    areaSqm: number;
+    baseDate: string;
+    referencePrices: Array<{
+      kind: "presaleOffers" | "presales" | "transactions";
+      count: number;
+      medianPerPy: number;
+      sourceLocators: Array<{ archiveId: string; pageNumber?: number; row?: number; sheetName?: string; cellReference?: string }>;
+    }>;
+  }>;
+};
+
 type ChiefPreflightLookupStatus = "available" | "checked" | "unavailable" | "needs_input" | "failed" | "deferred" | "empty";
 
 export type ChiefPreflightResult = {
@@ -85,6 +107,7 @@ export type ChiefPreflightResult = {
     statutoryCostReview?: { items: StatutoryCostItem[] };
     sourceCashFlowReview?: ChiefPreflightCashFlowReview;
     sourceCashFlowFundingReview?: ChiefPreflightFundingReview;
+    marketPriceBenchmarkReview?: ChiefPreflightMarketPriceReview;
     checks: Array<{ key: string; label: string; status: "available" | "missing" | "needs_review"; sourceLocators?: ChiefPreflightSourceLocator[] }>;
   }>;
   materialRequests: ChiefPreflightMaterial[];
