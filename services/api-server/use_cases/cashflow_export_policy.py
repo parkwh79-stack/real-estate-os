@@ -26,9 +26,10 @@ def evaluate_cashflow_export_policy(
     )
     input_snapshot = anchor.get("inputSnapshot")
     statutory_review_only = isinstance(input_snapshot, dict) and input_snapshot.get("statutoryCostSelection") is not None
+    sale_price_review_only = isinstance(input_snapshot, dict) and input_snapshot.get("approvedSalePriceSelection") is not None
     eligible = (
         gate.get("pass") is True and result.get("reportEligible") is True
-        and evidence_bound and lineage_bound and not statutory_review_only
+        and evidence_bound and lineage_bound and not statutory_review_only and not sale_price_review_only
     )
     return {"exportPurpose": "approved", "downloadEligible": eligible, "reportEligible": eligible,
             "approvalStatus": "ready" if eligible else "not_ready",
@@ -39,4 +40,5 @@ def evaluate_cashflow_export_policy(
                 ("cashflow_input_evidence_required", evidence_bound),
                 ("financial_input_lineage_required", lineage_bound),
                 ("cashflow_statutory_cost_review_only", not statutory_review_only),
+                ("cashflow_approved_sale_price_review_only", not sale_price_review_only),
             ) if not passed]}

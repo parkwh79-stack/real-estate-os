@@ -9,17 +9,17 @@ import { HousingSalePriceReview } from "./housing-sale-price-review";
 import { SchoolSiteEstimateReview, type SchoolSiteEstimate, type SchoolEventRequest } from "./school-site-estimate-review";
 import {
   STATUTORY_AMOUNT_KIND, STATUTORY_COST_INCLUSION, type SavedStatutoryCostItem, type SavedStatutoryCostSelection,
-  type StatutoryAmountKind, type StatutoryCostInclusion,
+  type StatutoryAmountKind, type StatutoryCostInclusion, type StatutoryNoticeDates, type ReplaceableSchoolSiteCharge,
 } from "../../lib/statutory-cost-review";
 
 type Evidence = { label: string; sourceType: string; status: string; value?: number | string; locator?: Record<string, unknown> };
 export type StatutoryCostItem = { key: string; label: string; status: string; amountKrw: number | null; legalLookupStatus?: string; missingInputs: string[]; evidence: Evidence[] };
-type Basis = { calculationRunId: string; financialInputHash: string; createdAt: string; totalProjectCost: number; lastMonthIndex: number };
+type Basis = { calculationRunId: string; financialInputHash: string; createdAt: string; totalProjectCost: number; lastMonthIndex: number; calendarBaseMonth?: string | null; replaceableSchoolSiteCharge?: ReplaceableSchoolSiteCharge | null };
 type Review = { items: StatutoryCostItem[]; basisRuns: Basis[]; documents: { archiveId: string; fileName: string }[];
   workbookSubtotal?: { amountKrw: number | null; label: string } | null };
 type PaymentDraft = { amount: string; date: string; archiveId: string; location: string };
 type Choice = { amount: string; amountKind: StatutoryAmountKind; inclusion: StatutoryCostInclusion;
-  archiveId: string; location: string; reason: string; month: string; payment?: PaymentDraft; estimateFormula?: string };
+  archiveId: string; location: string; reason: string; month: string; payment?: PaymentDraft; noticeDates?: StatutoryNoticeDates; estimateFormula?: string };
 type SchoolEvent = { status: "unknown" | "actual" | "assumed"; kind: SchoolEventKind | "";
   eventDate: string; archiveId: string; location: string };
 const EMPTY_SCHOOL_EVENT: SchoolEvent = { status: "unknown", kind: "", eventDate: "", archiveId: "", location: "" };
@@ -31,6 +31,7 @@ const LEGAL_LOOKUP: Record<string, string> = {
   no_match: "조회 결과에서 해당 법령을 확인하지 못했습니다.",
   reference_found: "공식 법령 출처를 확인했습니다.",
 };
+const EMPTY_NOTICE: StatutoryNoticeDates = { issuedOn: "", dueOn: "" };
 const EMPTY_PAYMENT: PaymentDraft = { amount: "", date: "", archiveId: "", location: "" };
 
 function won(value: number): string {
@@ -50,6 +51,7 @@ function adoptionLabel(item: SavedStatutoryCostItem | NonNullable<SavedStatutory
     item.amountKrw == null ? "" : won(item.amountKrw),
     STATUTORY_COST_INCLUSION[item.inclusion],
     month,
+    item.noticeDates ? "고지 기한 " + item.noticeDates.dueOn : "",
   ].filter(Boolean).join(" · ");
 }
 
@@ -72,6 +74,7 @@ function SavedCostAmounts({ item, projectId }: { item: SavedStatutoryCostItem; p
         return <li key={key} className="break-words">
           {label} · {won(record.amountKrw)}
           {record.paidOn ? " · 실제 납부일 " + record.paidOn : ""}
+          {record.noticeDates ? " · 고지 " + record.noticeDates.issuedOn + " · 납부기한 " + record.noticeDates.dueOn : ""}
           {record.paymentMonthIndex == null ? "" : " · 검토 M" + record.paymentMonthIndex}
           {" · "}<Link className="underline" href={href}>{sourceLocator.fileName}</Link>{" "}{sourceLocator.location}
         </li>;
@@ -202,7 +205,8 @@ export function StatutoryCostWorkspace({ projectId, cashflow, loading, onOpenRun
       <div className="mt-4 space-y-4">
         <p className="text-sm text-slate-600">공식 근거와 기존 사업비를 확인한 뒤 채택할 금액을 선택하세요.</p>
         {saved ? <div className="rounded-lg bg-indigo-50 p-4 text-sm text-indigo-950">
-          <p className="font-bold">이 실행의 법정 비용 · 추가 {won(saved.additionalCostKrw)}</p>
+          <p className="font-bold">이 실행의 법정 비용 · {saved.netChangeKrw == null
+            ? "추가 " + won(saved.additionalCostKrw) : "사업비 변동 " + won(saved.netChangeKrw)}</p>
           {saved.previousReviewCalculationRunId ? <button type="button" className="mt-1 text-xs underline disabled:opacity-50" disabled={loading}
             onClick={() => { setOpenedPrior(true); void onOpenRun(saved.previousReviewCalculationRunId); }}>
             직전 검토안 열기 · {saved.previousReviewCalculationRunId.slice(-8)}
@@ -214,6 +218,8 @@ export function StatutoryCostWorkspace({ projectId, cashflow, loading, onOpenRun
               ? [won(item.amountKrw), STATUTORY_AMOUNT_KIND[item.amountKind],
                 item.inclusion === "additional" ? "M" + item.paymentMonthIndex + " 추가" : STATUTORY_COST_INCLUSION[item.inclusion]].join(" · ")
               : STATUTORY_COST_INCLUSION[item.inclusion]} · {item.sourceLocator.fileName} {item.sourceLocator.location}</p>
+            {item.replacement ? <p>기존 M{item.replacement.previousMonthIndex} {won(item.replacement.previousAmountKrw)} 교체
+              {" · 새 납부 M"}{item.paymentMonthIndex}{" · 차액 "}{won(item.replacement.deltaKrw)}</p> : null}
             <SavedCostAmounts item={item} projectId={projectId} />
             {item.legalBasis ? <SchoolLawBasisSummary basis={item.legalBasis} /> : null}
           </li>)}</ul>
@@ -242,7 +248,7 @@ function CostSelectionForm({ review, runId, saved, endpoint, onSaved }: {
   const [basisId, setBasisId] = useState(saved?.baseCalculationRunId ?? runId ?? "");
   const [choices, setChoices] = useState<Record<string, Choice>>(() => Object.fromEntries((saved?.items ?? []).map((item) => (
     [item.key, { amount: String(item.amountKrw ?? ""), amountKind: item.amountKind ?? "estimate", inclusion: item.inclusion,
-      archiveId: item.sourceLocator.archiveId, location: item.sourceLocator.location, reason: item.reason, month: String(item.paymentMonthIndex ?? "") }]
+      archiveId: item.sourceLocator.archiveId, location: item.sourceLocator.location, reason: item.reason, noticeDates: item.noticeDates, month: String(item.paymentMonthIndex ?? "") }]
   ))));
   const [status, setStatus] = useState<{ kind: "error" | "success"; message: string }>();
   const savedSchoolBasis = saved?.items.find((item) => item.key === "school_site_charge")?.legalBasis;
@@ -320,9 +326,12 @@ function CostSelectionForm({ review, runId, saved, endpoint, onSaved }: {
 
   const waitingForSchoolBasis = !!choices.school_site_charge && schoolEvent.status !== "unknown" && !schoolBasis;
 
+  const waitingForNoticeBasis = !basis?.calendarBaseMonth && Object.values(choices).some((choice) =>
+    (choice.inclusion === "additional" || choice.inclusion === "replace_existing") && choice.amountKind === "notified" && choice.noticeDates);
+
   async function calculate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!basis || saving || checkingBasis || waitingForSchoolBasis) return;
+    if (!basis || saving || checkingBasis || waitingForSchoolBasis || waitingForNoticeBasis) return;
     setSaving(true);
     setStatus(undefined);
     try {
@@ -343,7 +352,14 @@ function CostSelectionForm({ review, runId, saved, endpoint, onSaved }: {
             reason: choice.estimateFormula && choice.inclusion !== "not_applicable"
               ? choice.reason + " · " + choice.estimateFormula
               : choice.reason,
-            paymentMonthIndex: choice.inclusion === "additional" ? Number(choice.month) : null,
+            paymentMonthIndex: choice.inclusion === "additional" && !(choice.amountKind === "notified" && choice.noticeDates)
+              ? Number(choice.month) : null,
+            ...(choice.inclusion !== "not_applicable" && choice.amountKind === "notified" && choice.noticeDates
+              ? { noticeDates: choice.noticeDates } : {}),
+            ...(choice.inclusion === "replace_existing" && basis.replaceableSchoolSiteCharge ? { replaceExisting: {
+              expectedAmountKrw: basis.replaceableSchoolSiteCharge.previousAmountKrw,
+              expectedMonthIndex: basis.replaceableSchoolSiteCharge.previousMonthIndex,
+            } } : {}),
             ...(choice.payment && choice.inclusion !== "not_applicable" && choice.amountKind !== "paid" ? {
               paymentEvidence: {
                 amountKrw: Number(choice.payment.amount), paidOn: choice.payment.date,
@@ -389,16 +405,41 @@ function CostSelectionForm({ review, runId, saved, endpoint, onSaved }: {
             <input type="checkbox" checked={!!choice} onChange={(event) => select(item.key, event.target.checked)} />{item.label} 채택 검토
           </label>
           {choice ? <div className="mt-3 grid gap-3 text-sm text-slate-800 md:grid-cols-2 xl:grid-cols-3">
-            <label>기준 사업비 반영<select className={FIELD} value={choice.inclusion} onChange={(event) => change(item.key, { inclusion: event.target.value as Choice["inclusion"] })}>
-              <option value="included">이미 포함되어 있음</option><option value="additional" disabled={!basis}>미포함 확인 · 추가 반영</option><option value="not_applicable">비적용 근거 기록</option>
+            <label>기준 사업비 반영<select className={FIELD} value={choice.inclusion} onChange={(event) => {
+              const inclusion = event.target.value as Choice["inclusion"];
+              change(item.key, inclusion === "replace_existing"
+                ? { inclusion, amountKind: "notified", noticeDates: choice.noticeDates ?? EMPTY_NOTICE } : { inclusion });
+            }}>
+              <option value="included">이미 포함되어 있음</option><option value="additional" disabled={!basis}>미포함 확인 · 추가 반영</option>{item.key === "school_site_charge" && basis?.replaceableSchoolSiteCharge && basis.calendarBaseMonth
+                ? <option value="replace_existing">별도 확인된 추정액을 고지액으로 교체</option> : null}
+              <option value="not_applicable">비적용 근거 기록</option>
             </select></label>
             {choice.inclusion !== "not_applicable" ? <>
               <label>금액(원)<input aria-label={item.label + " 금액(원)"} className={FIELD} type="number" min="1" max="1000000000000000" step="1" required value={choice.amount} onChange={(event) => change(item.key, { amount: event.target.value })} /></label>
-            <label>금액 구분<select className={FIELD} value={choice.amountKind} onChange={(event) => change(item.key, { amountKind: event.target.value as Choice["amountKind"] })}>
+            <label>금액 구분<select className={FIELD} value={choice.amountKind} disabled={choice.inclusion === "replace_existing"} onChange={(event) => change(item.key, { amountKind: event.target.value as Choice["amountKind"] })}>
               <option value="estimate">검토 추정액</option><option value="notified">고지액</option><option value="paid">실납부액</option>
             </select></label>
             </> : null}
-            {choice.inclusion === "additional" && basis ? <label>납부 월차 (M0~M{basis.lastMonthIndex})<input className={FIELD} type="number" min="0" max={basis.lastMonthIndex} step="1" required value={choice.month} onChange={(event) => change(item.key, { month: event.target.value })} /></label> : null}
+            {choice.amountKind === "notified" && choice.inclusion !== "not_applicable" ? <div className="space-y-2 md:col-span-2">
+              <label className="flex items-center gap-2"><input type="checkbox" checked={!!choice.noticeDates} disabled={choice.inclusion === "replace_existing"}
+                onChange={(event) => change(item.key, { noticeDates: event.target.checked ? EMPTY_NOTICE : undefined })} />
+                고지서의 발행일·납부기한 연결
+              </label>
+              {choice.noticeDates ? <div className="grid gap-2 sm:grid-cols-2">
+                <label>고지 발행일<input className={FIELD} type="date" required value={choice.noticeDates.issuedOn}
+                  onChange={(event) => change(item.key, { noticeDates: { ...choice.noticeDates!, issuedOn: event.target.value } })} /></label>
+                <label>고지 납부기한<input className={FIELD} type="date" required min={choice.noticeDates.issuedOn || undefined} value={choice.noticeDates.dueOn}
+                  onChange={(event) => change(item.key, { noticeDates: { ...choice.noticeDates!, dueOn: event.target.value } })} /></label>
+                {choice.inclusion === "replace_existing" && basis?.replaceableSchoolSiteCharge ? <p className="text-xs text-slate-700 sm:col-span-2">
+                  기존 M{basis.replaceableSchoolSiteCharge.previousMonthIndex}의 {won(basis.replaceableSchoolSiteCharge.previousAmountKrw)}을 대사해 교체합니다.
+                </p> : null}
+                {choice.inclusion === "additional" || choice.inclusion === "replace_existing" ? <p className="text-xs text-slate-600 sm:col-span-2">
+                  {basis?.calendarBaseMonth ? "기준월(M0) " + basis.calendarBaseMonth + "부터 납부기한이 속한 월차를 계산합니다."
+                    : "고지 날짜로 비용을 추가하려면 달력에 연결된 기준월(M0)이 있는 계산을 선택하세요."}
+                </p> : null}
+              </div> : null}
+            </div> : null}
+            {choice.inclusion === "additional" && basis && !(choice.amountKind === "notified" && choice.noticeDates) ? <label>납부 월차 (M0~M{basis.lastMonthIndex})<input className={FIELD} type="number" min="0" max={basis.lastMonthIndex} step="1" required value={choice.month} onChange={(event) => change(item.key, { month: event.target.value })} /></label> : null}
             <label>근거 문서<select className={FIELD} value={choice.archiveId} onChange={(event) => change(item.key, { archiveId: event.target.value })} required>
               <option value="">보관 원본 선택</option>{review.documents.map((document) => <option key={document.archiveId} value={document.archiveId}>{document.fileName}</option>)}
             </select></label>
@@ -456,14 +497,14 @@ function CostSelectionForm({ review, runId, saved, endpoint, onSaved }: {
                 onClick={() => void checkSchoolBasis()}>{checkingBasis ? "조회 중…" : "사건일 법령 판본 조회"}</button>}
             {schoolBasis ? <>
               <SchoolLawBasisSummary basis={schoolBasis} />
-              {choice.inclusion !== "not_applicable" ? <SchoolSiteEstimateReview key={schoolBasis.basisHash}
+              {choice.inclusion !== "not_applicable" && choice.inclusion !== "replace_existing" ? <SchoolSiteEstimateReview key={schoolBasis.basisHash}
                 endpoint={endpoint + "/school-site-estimate"} event={schoolEventPayload()} basis={schoolBasis}
                 documents={review.documents} onPick={pickSchoolEstimate} /> : null}
             </> : null}
           </div> : null}
         </fieldset>;
       }) : null}
-      <button type="submit" disabled={saving || checkingBasis || waitingForSchoolBasis || !basis || !Object.keys(choices).length} className="rounded-lg bg-slate-950 px-4 py-2 text-sm font-bold text-white disabled:opacity-40">
+      <button type="submit" disabled={saving || checkingBasis || waitingForSchoolBasis || waitingForNoticeBasis || !basis || !Object.keys(choices).length} className="rounded-lg bg-slate-950 px-4 py-2 text-sm font-bold text-white disabled:opacity-40">
         {saving ? "저장 중…" : "법정 비용 반영·계산 저장"}
       </button>
       {status ? <p role={status.kind === "error" ? "alert" : "status"} className={status.kind === "error" ? "text-sm text-rose-700" : "text-sm text-emerald-800"}>{status.message}</p> : null}

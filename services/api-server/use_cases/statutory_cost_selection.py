@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from math import isclose, isfinite
+import re
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from agents.cash_flow_engine import cash_flow_cost_schedule_for_review
 from agents.cash_flow_mapper import statutory_cost_key_from_label
-from core.cash_flow_periods import require_monthly_financing_period
+from core.cash_flow_periods import period_basis, require_monthly_financing_period
+from core.schedule import schedule_event_map, schedule_month_indices
 from use_cases.cash_flow import CASH_FLOW_REQUEST_TYPE, _external_candidate_request
 from use_cases.cash_flow_dependencies import financial_input_hash
 from use_cases.school_site_law_basis import SchoolSiteEvent, SchoolSiteLawSelection, resolve_school_site_law_basis
@@ -21,6 +23,7 @@ RunId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, ma
 DocumentLocation = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 AmountKrw = Annotated[int, Field(gt=0, le=1_000_000_000_000_000)]
 AmountKind = Literal["estimate", "notified", "paid"]
+IsoDate = Annotated[str, StringConstraints(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
 
 
 class StatutoryCostPaymentEvidence(BaseModel):
@@ -29,7 +32,7 @@ class StatutoryCostPaymentEvidence(BaseModel):
     amountKrw: AmountKrw
     archiveId: ArchiveId
     location: DocumentLocation
-    paidOn: Annotated[str, StringConstraints(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
+    paidOn: IsoDate
 
     @model_validator(mode="after")
     def validate_payment_date(self) -> StatutoryCostPaymentEvidence:
@@ -42,18 +45,47 @@ class StatutoryCostPaymentEvidence(BaseModel):
         return self
 
 
+class StatutoryCostNoticeDates(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    issuedOn: IsoDate
+    dueOn: IsoDate
+
+    @model_validator(mode="after")
+    def validate_notice_dates(self) -> StatutoryCostNoticeDates:
+        try:
+            issue_date = date.fromisoformat(self.issuedOn)
+            due_date = date.fromisoformat(self.dueOn)
+        except ValueError as exc:
+            raise ValueError("고지일과 납부기한을 유효한 날짜로 입력하세요.") from exc
+        if issue_date > datetime.now(timezone(timedelta(hours=9))).date():
+            raise ValueError("이미 발행된 고지서의 고지일을 입력하세요.")
+        if due_date < issue_date:
+            raise ValueError("납부기한은 고지일 이전일 수 없습니다.")
+        return self
+
+
+class StatutoryCostReplacement(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    expectedAmountKrw: AmountKrw
+    expectedMonthIndex: int = Field(ge=0, le=600)
+
+
 class StatutoryCostChoice(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     key: StatutoryCostKey
     amountKrw: AmountKrw | None = None
     amountKind: AmountKind | None = None
-    inclusion: Literal["included", "additional", "not_applicable"]
+    inclusion: Literal["included", "additional", "not_applicable", "replace_existing"]
     archiveId: ArchiveId
     location: DocumentLocation
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=600)]
     paymentMonthIndex: int | None = Field(default=None, ge=0, le=600)
     paymentEvidence: StatutoryCostPaymentEvidence | None = None
+    noticeDates: StatutoryCostNoticeDates | None = None
+    replaceExisting: StatutoryCostReplacement | None = None
 
     @model_validator(mode="after")
     def validate_amount_and_timing(self) -> StatutoryCostChoice:
@@ -62,8 +94,17 @@ class StatutoryCostChoice(BaseModel):
                 raise ValueError("비적용 근거를 기록할 때는 금액과 월차를 비워 주세요.")
         elif self.amountKrw is None or self.amountKind is None:
             raise ValueError("반영할 비용의 금액과 구분을 확인하세요.")
-        if self.inclusion == "additional" and self.paymentMonthIndex is None:
-            raise ValueError("추가 비용의 납부 시점(M월)을 지정하세요.")
+        if self.noticeDates is not None and self.amountKind != "notified":
+            raise ValueError("고지서를 근거로 고지액을 채택하는 경우에만 고지일과 납부기한을 입력하세요.")
+        if self.inclusion == "additional" and self.paymentMonthIndex is None and self.noticeDates is None:
+            raise ValueError("추가 비용의 납부 시점(M월) 또는 고지서의 납부기한을 입력하세요.")
+        if self.inclusion == "replace_existing" and (
+            self.key != "school_site_charge" or self.amountKind != "notified"
+            or self.noticeDates is None or self.replaceExisting is None
+        ):
+            raise ValueError("기존 비용을 교체하려면 학교용지부담금 고지액·고지일·납부기한과 기존 금액·월차를 확인하세요.")
+        if self.inclusion != "replace_existing" and self.replaceExisting is not None:
+            raise ValueError("기존 비용 교체를 선택할 때만 기준 금액과 월차를 입력하세요.")
         if self.paymentEvidence and (self.amountKind == "paid" or self.inclusion == "not_applicable"):
             raise ValueError("실납부 증빙은 추정액이나 고지액을 채택할 때 별도로 기록하세요.")
         return self
@@ -117,6 +158,102 @@ def reviewable_statutory_basis(record: dict[str, Any]) -> bool:
     return True
 
 
+def _calendar_month_number(value: Any) -> int | None:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}(?:-[0-9]{2})?", value):
+        return None
+    try:
+        day = date.fromisoformat(value if len(value) == 10 else value + "-01")
+    except ValueError:
+        return None
+    return day.year * 12 + day.month - 1
+
+
+def statutory_cost_calendar_base_month(snapshot: dict) -> str | None:
+    """Resolve M0 from the saved dated timeline, requiring consistent calendar anchors."""
+    try:
+        basis = period_basis(snapshot) or {}
+        if basis.get("kind") == "source_sequence":
+            return None
+        schedule = snapshot.get("schedule")
+        indices = schedule_month_indices(schedule)
+        calendar_months = {
+            month - indices[key]
+            for key, value in schedule_event_map(schedule).items()
+            if key in indices and (month := _calendar_month_number(value)) is not None
+        }
+    except ValueError:
+        return None
+    if "baseMonth" in basis:
+        declared = _calendar_month_number(basis["baseMonth"])
+        if declared is None:
+            return None
+        calendar_months.add(declared)
+    if len(calendar_months) != 1:
+        return None
+    year, month = divmod(calendar_months.pop(), 12)
+    return f"{year:04d}-{month + 1:02d}" if 1 <= year <= 9999 else None
+
+
+def _notice_payment_month(
+    notice_dates: StatutoryCostNoticeDates, selected_month: int | None, calendar_base_month: str | None,
+) -> int:
+    if calendar_base_month is None:
+        raise StatutoryCostBasisConflict("고지서 납부기한을 연결하려면 기준 현금흐름에 달력 M0가 있어야 합니다.")
+    due = date.fromisoformat(notice_dates.dueOn)
+    origin = date.fromisoformat(calendar_base_month + "-01")
+    month = (due.year - origin.year) * 12 + (due.month - origin.month)
+    if selected_month is not None and selected_month != month:
+        raise ValueError("선택한 납부 월차와 고지서 납부기한의 달력 월차가 일치하지 않습니다.")
+    return month
+
+
+def _explicit_cost_rows(snapshot: dict) -> list[dict]:
+    stored = snapshot.get("costSchedule") or snapshot.get("cost_schedule") or {}
+    rows = stored.get("rows") if isinstance(stored, dict) else stored
+    return rows if isinstance(rows, list) else []
+
+
+def _single_school_charge_row(snapshot: dict) -> tuple[int, str, dict] | None:
+    """Find one separately scheduled school-site expense with an exact amount."""
+    matches = [
+        (index, label, amount) for index, row in enumerate(_explicit_cost_rows(snapshot))
+        if isinstance(row, dict) and isinstance(row.get("sourceBreakdown"), dict)
+        for label, amount in row["sourceBreakdown"].items()
+        if statutory_cost_key_from_label(str(label)) == "school_site_charge" and amount != 0
+    ]
+    if len(matches) != 1:
+        return None
+    index, label, amount = matches[0]
+    row = _explicit_cost_rows(snapshot)[index]
+    month = row.get("monthIndex")
+    if (
+        not isinstance(label, str) or "".join(label.split()) not in {"학교용지부담금", "학교용지분담금"}
+        or not isinstance(amount, (int, float)) or isinstance(amount, bool)
+        or not isfinite(amount) or not 0 < amount <= 1_000_000_000_000_000 or amount != int(amount)
+        or type(row.get("otherCost")) not in (int, float) or row["otherCost"] != amount
+        or "other_cost" in row or "indirectCost" in row
+        or type(month) is not int or not 0 <= month <= 600
+        or any(value != 0 for key, value in row["sourceBreakdown"].items() if key != label)
+    ):
+        return None
+    source_locator = row.get("sourceLocator")
+    return index, label, {
+        "previousAmountKrw": int(amount),
+        "previousMonthIndex": month,
+        **({"sourceLocator": source_locator} if isinstance(source_locator, dict) and source_locator else {}),
+    }
+
+
+def replaceable_school_site_charge(snapshot: dict, last_month_index: int) -> dict | None:
+    """Only offer replacement when the old expense and new calendar are identifiable."""
+    if not statutory_cost_calendar_base_month(snapshot):
+        return None
+    existing = _single_school_charge_row(snapshot)
+    if existing and existing[2]["previousMonthIndex"] <= last_month_index:
+        return existing[2]
+    return None
+
+
 def _previous_cost_items(previous_run: dict[str, Any] | None, selection: StatutoryCostSelection) -> dict:
     if not selection.previousReviewCalculationRunId:
         return {}
@@ -147,11 +284,12 @@ def _cost_document_locator(archive_id: str, location: str, documents: dict) -> d
 
 
 def _adoption_record(item: dict) -> dict:
-    return {field: item[field] for field in ("amountKind", "amountKrw", "inclusion", "paymentMonthIndex", "sourceLocator")}
+    return {**_amount_record(item), "amountKind": item["amountKind"], "inclusion": item["inclusion"]}
 
 
 def _amount_record(item: dict) -> dict:
-    return {field: item[field] for field in ("amountKrw", "paymentMonthIndex", "sourceLocator")}
+    fields = ("amountKrw", "paymentMonthIndex", "sourceLocator", "noticeDates", "noticeCashFlowTiming", "replacement")
+    return {field: item[field] for field in fields if field in item}
 
 
 def _reconcile_cost_amounts(item: dict, previous: dict | None, payment: StatutoryCostPaymentEvidence | None,
@@ -199,7 +337,7 @@ def review_statutory_cost_cash_flow(
 
     previous_items = _previous_cost_items(previous_run, selection)
     request = _external_candidate_request(project, source)
-    for key in ("programAreaBasis", "programRevenueBasis"):
+    for key in ("programAreaBasis", "programRevenueBasis", "approvedSalePriceSelection"):
         if key in source:
             request[key] = source[key]
     source_metadata = request["sourceMetadata"]
@@ -213,40 +351,74 @@ def review_statutory_cost_cash_flow(
     if not isclose(sum(sum(row.values()) for row in schedule), total_cost, rel_tol=1e-9, abs_tol=1e-6):
         raise StatutoryCostBasisConflict("기준 계산의 월별 지출 합계와 총사업비를 먼저 대사하세요.")
 
-    base_schedule = source.get("costSchedule") or source.get("cost_schedule") or {}
-    raw_rows = base_schedule.get("rows") if isinstance(base_schedule, dict) else base_schedule
     scheduled_statutory_costs = {
         statutory_cost_key_from_label(str(key))
-        for row in raw_rows or ()
+        for row in _explicit_cost_rows(source)
         if isinstance(row, dict) and isinstance(row.get("sourceBreakdown"), dict)
         for key, amount in row["sourceBreakdown"].items()
         if isinstance(amount, (int, float)) and not isinstance(amount, bool) and amount != 0
     }
 
     items = []
-    additions = []
+    insertions = []
+    replaced_rows: dict[int, str] = {}
+    additional_cost = 0
+    replacement_difference = 0
     included_total = 0
+    calendar_base_month = statutory_cost_calendar_base_month(source)
     for choice in sorted(selection.items, key=lambda item: item.key):
         locator = _cost_document_locator(choice.archiveId, choice.location, documents)
         month = choice.paymentMonthIndex
-        if month is not None and month >= len(schedule):
+        notice_timing = None
+        replacement = None
+        if choice.noticeDates and choice.inclusion in {"additional", "replace_existing"}:
+            month = _notice_payment_month(choice.noticeDates, month, calendar_base_month)
+            notice_timing = {"calendarBaseMonth": calendar_base_month, "paymentMonthIndex": month}
+        if month is not None and not 0 <= month < len(schedule):
             raise ValueError(f"{STATUTORY_COST_CATALOG[choice.key]} 납부 시점은 M0~M{len(schedule) - 1} 안에서 선택하세요.")
-        if choice.inclusion == "additional":
-            if choice.key in scheduled_statutory_costs:
-                raise ValueError(f"기준 일정에 {STATUTORY_COST_CATALOG[choice.key]} 항목이 있습니다. 기존 비용 포함으로 검토하세요.")
-            additions.append({
+        if choice.inclusion in {"additional", "replace_existing"}:
+            if choice.inclusion == "replace_existing":
+                existing = _single_school_charge_row(source)
+                expected = choice.replaceExisting
+                if (
+                    existing is None or provenance["sourceMode"] == "benchmark_estimate"
+                    or existing[2]["previousMonthIndex"] >= len(schedule)
+                    or expected.expectedAmountKrw != existing[2]["previousAmountKrw"]
+                    or expected.expectedMonthIndex != existing[2]["previousMonthIndex"]
+                    or not isclose(other_cost, sum(row["otherCost"] for row in schedule), rel_tol=1e-9, abs_tol=1e-6)
+                ):
+                    raise StatutoryCostBasisConflict(
+                        "기준 실행에서 월차와 금액이 일치하는 별도 학교용지부담금 행을 확인할 수 없습니다. 기존 비용을 먼저 대사하세요."
+                    )
+                row_index, label, previous = existing
+                replaced_rows[row_index] = label
+                difference = choice.amountKrw - previous["previousAmountKrw"]
+                replacement = {**previous, "deltaKrw": difference}
+                replacement_difference += difference
+            else:
+                if choice.key in scheduled_statutory_costs:
+                    raise ValueError(f"기준 일정에 {STATUTORY_COST_CATALOG[choice.key]} 항목이 있습니다. 기존 비용을 먼저 대사하세요.")
+                additional_cost += choice.amountKrw
+            insertions.append({
                 "monthIndex": month, "otherCost": choice.amountKrw, "sourceLocator": locator,
                 "sourceBreakdown": {STATUTORY_COST_CATALOG[choice.key]: choice.amountKrw},
             })
         elif choice.inclusion == "included":
             included_total += choice.amountKrw
         item = {
-            **choice.model_dump(exclude={"archiveId", "location", "paymentEvidence"}),
+            **choice.model_dump(exclude={"archiveId", "location", "paymentEvidence", "noticeDates", "replaceExisting"}),
+            "paymentMonthIndex": month,
             "label": STATUTORY_COST_CATALOG[choice.key],
             "sourceLocator": locator,
             "reviewStatus": "analyst_selected",
             "applicability": "not_applicable" if choice.inclusion == "not_applicable" else "applicable",
         }
+        if choice.noticeDates:
+            item["noticeDates"] = choice.noticeDates.model_dump()
+        if notice_timing:
+            item["noticeCashFlowTiming"] = notice_timing
+        if replacement:
+            item["replacement"] = replacement
         _reconcile_cost_amounts(item, previous_items.get(choice.key), choice.paymentEvidence, documents)
         items.append(item)
     if included_total > other_cost or included_total > sum(row["otherCost"] for row in schedule) + 0.01:
@@ -268,12 +440,10 @@ def review_statutory_cost_cash_flow(
             raise StatutoryCostBasisConflict("법령 판본 또는 사업 사건 근거가 바뀌었습니다. 사건일 판본을 다시 조회하세요.")
         school_cost.update(legalBasis=law_basis, applicability="unknown")
 
-    additional_cost = sum(row["otherCost"] for row in additions)
-    if additions:
-        # Keep every original month's allocation, including estimated baseline
-        # costs, and add each supported amount only to its selected month.
-        costs["otherCost"] = other_cost + additional_cost
-        costs["totalProjectCost"] = total_cost + additional_cost
+    net_change = additional_cost + replacement_difference
+    if insertions:
+        costs["otherCost"] = other_cost + net_change
+        costs["totalProjectCost"] = total_cost + net_change
         candidate_schedule = request.get("costSchedule") or request.get("cost_schedule") or {}
         if provenance["sourceMode"] == "benchmark_estimate":
             rows = [{"monthIndex": index, **row} for index, row in enumerate(schedule)]
@@ -282,10 +452,15 @@ def review_statutory_cost_cash_flow(
             rows, candidate_schedule = candidate_schedule, {}
         else:
             rows = candidate_schedule["rows"]
+        for index, label in replaced_rows.items():
+            row = rows[index]
+            rows[index] = {**row, "otherCost": 0, "sourceBreakdown": {
+                key: value for key, value in row["sourceBreakdown"].items() if key != label
+            }}
         request.pop("cost_schedule", None)
         request["costSchedule"] = {
             **candidate_schedule,
-            "rows": rows + additions,
+            "rows": rows + insertions,
             "approvalStatus": "unapproved",
             "sourceLocator": candidate_schedule.get("sourceLocator") or {"calculationRunId": selection.baseCalculationRunId},
         }
@@ -296,6 +471,7 @@ def review_statutory_cost_cash_flow(
         "baselineCostSchedule": provenance,
         "items": items,
         "additionalCostKrw": additional_cost,
+        **({"replacementDifferenceKrw": replacement_difference, "netChangeKrw": net_change} if replaced_rows else {}),
         "analysisOnly": True,
     }
     if selection.previousReviewCalculationRunId:

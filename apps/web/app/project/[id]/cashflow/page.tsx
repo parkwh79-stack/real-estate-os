@@ -18,6 +18,8 @@ import { DrawingAreaForm, ProgramAreaBasisPanel } from "../../../../components/f
 import type { AreaDrawing, ProgramAreaBasis } from "../../../../lib/program-area-basis";
 import type { ProgramRevenueBasis } from "../../../../lib/program-revenue-basis";
 import { ProgramRevenueReview } from "../../../../components/feasibility/program-revenue-review";
+import { ApprovedPriceSummary } from "../../../../components/feasibility/approved-sale-price-review";
+import type { SavedApprovedSalePriceSelection } from "../../../../lib/approved-sale-price-selection";
 
 const FEAS_METHOD_LABEL: Record<string, string> = {
   feasibility_workbook_v2: "사업수지 워크북(정본)",
@@ -177,6 +179,7 @@ export default function ProjectCashflowPage() {
   const areaBasis = cashflow?.inputSnapshot?.programAreaBasis as ProgramAreaBasis | undefined;
   const previewAreaBasis = feasInfo?.programBreakdown?.programAreaBasis;
   const revenueBasis = cashflow?.inputSnapshot?.programRevenueBasis as ProgramRevenueBasis | undefined;
+  const adoptedSales = cashflow?.inputSnapshot?.approvedSalePriceSelection as SavedApprovedSalePriceSelection | undefined;
   const previewRevenueBasis = feasInfo?.programBreakdown?.programRevenueBasis;
   const rows = useMemo(() => cashflow?.monthly ?? [], [cashflow]);
   const summary = cashflow?.summary ?? {};
@@ -218,7 +221,11 @@ export default function ProjectCashflowPage() {
       {areaBasis ? <ProgramAreaBasisPanel basis={areaBasis} projectId={projectId} saved /> : null}
       {previewAreaBasis && (!areaBasis || !feasInfo?.applied || !feasInfo.hasRevenueAndCost)
         ? <ProgramAreaBasisPanel basis={previewAreaBasis} projectId={projectId} saved={false} /> : null}
-      {revenueBasis ? <ProgramRevenueReview basis={revenueBasis} saved /> : null}
+      {adoptedSales ? <ApprovedPriceSummary selection={adoptedSales} projectId={projectId} /> : null}
+      {revenueBasis ? adoptedSales ? <details className="rounded-lg border border-slate-200 bg-white p-4">
+        <summary className="cursor-pointer text-sm font-semibold">기준 계산의 상품별 수입 보기</summary>
+        <ProgramRevenueReview basis={revenueBasis} saved />
+      </details> : <ProgramRevenueReview basis={revenueBasis} saved /> : null}
       {previewRevenueBasis && (!revenueBasis || !feasInfo?.applied || !feasInfo.hasRevenueAndCost)
         ? <ProgramRevenueReview basis={previewRevenueBasis} saved={false} /> : null}
       {calculationNotice ? <p role="status" className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">{calculationNotice}</p> : null}

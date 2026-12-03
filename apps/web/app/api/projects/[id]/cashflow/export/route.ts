@@ -3,6 +3,7 @@ import ExcelJS from "exceljs";
 import { createHash } from "node:crypto";
 import { fetchAuthenticatedBackend } from "../../../../../../lib/authenticated-backend-fetch";
 import { SCHOOL_EDITION_LABELS, SCHOOL_EVENT_LABELS, type SchoolSiteLawBasis } from "../../../../../../lib/school-site-law-basis";
+import type { SavedApprovedSalePriceSelection } from "../../../../../../lib/approved-sale-price-selection";
 import { STATUTORY_AMOUNT_KIND, STATUTORY_COST_INCLUSION, type SavedStatutoryCostSelection,
   type StatutoryAmountKind } from "../../../../../../lib/statutory-cost-review";
 import type { ProgramAreaBasis } from "../../../../../../lib/program-area-basis";
@@ -137,7 +138,8 @@ async function loadExportPackage(
   ) {
     throw new BackendExportError(502, "invalid_export_package_lineage");
   }
-  if (purpose === "approved" && typedRuns.cash_flow_engine.inputSnapshot?.statutoryCostSelection != null) {
+  const anchorInput = typedRuns.cash_flow_engine.inputSnapshot;
+  if (purpose === "approved" && (anchorInput?.statutoryCostSelection != null || anchorInput?.approvedSalePriceSelection != null)) {
     throw new BackendExportError(502, "invalid_export_package");
   }
   const calculationRunIds = Object.fromEntries(
@@ -318,7 +320,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     costs.addRow(["항목", "금액(원)", "금액 기준", "반영 방식", "납부 시점", "판단 이유", "원본 문서", "원본 위치"]);
     setHeader(costs.getRow(3));
     const amountKinds: Record<string, string> = { estimate: "추정", notified: "고지", paid: "납부 확인" };
-    const inclusionKinds: Record<string, string> = { included: "기존 비용에 포함", additional: "비용 추가", not_applicable: "비적용" };
+    const inclusionKinds: Record<string, string> = { included: "기존 비용에 포함", additional: "비용 추가", replace_existing: "기존 추정액 교체", not_applicable: "비적용" };
     for (const item of statutoryCosts.items) {
       const source = item.sourceLocator;
       costs.addRow([
@@ -331,12 +333,23 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
         [source?.fileName, source?.archiveId].filter(Boolean).join(" · ") || null,
         source?.location ?? null,
       ]);
+      if (item.replacement) {
+        costs.addRow([item.label, item.replacement.previousAmountKrw, "교체 전 추정액", "비용 대사", "M" + item.replacement.previousMonthIndex,
+          null, item.replacement.sourceLocator?.fileName ?? null, item.replacement.sourceLocator?.location ?? null]);
+        costs.addRow([item.label, item.replacement.deltaKrw, "교체 차액"]);
+      }
+      if (item.noticeDates) {
+        costs.addRow([item.label, null, "고지서 날짜", item.noticeDates.issuedOn, item.noticeDates.dueOn,
+          item.noticeCashFlowTiming ? "기준월 " + item.noticeCashFlowTiming.calendarBaseMonth + " · M" + item.noticeCashFlowTiming.paymentMonthIndex : null,
+          source?.fileName ?? null, source?.location ?? null]);
+      }
     }
     costs.addRows([
       ["별도 추가 합계", statutoryCosts.additionalCostKrw ?? null],
       ["기준 계산 ID", statutoryCosts.baseCalculationRunId ?? null],
       ["기준 입력 SHA-256", statutoryCosts.baseFinancialInputHash ?? null],
     ]);
+    if (statutoryCosts.netChangeKrw != null) costs.addRow(["총사업비 변동", statutoryCosts.netChangeKrw]);
     if (statutoryCosts.previousReviewCalculationRunId || statutoryCosts.items.some((item) => item.amountRecords)) {
       if (statutoryCosts.previousReviewCalculationRunId) {
         costs.addRow(["직전 검토 계산 ID", statutoryCosts.previousReviewCalculationRunId]);
@@ -348,6 +361,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
           costs.addRow([item.label, before.amountKrw, before.amountKind ? "직전 · " + STATUTORY_AMOUNT_KIND[before.amountKind] : "직전",
             STATUTORY_COST_INCLUSION[before.inclusion], before.paymentMonthIndex == null ? null : "M" + before.paymentMonthIndex,
             null, before.sourceLocator.fileName + " · " + before.sourceLocator.archiveId, before.sourceLocator.location]);
+          if (before.noticeDates) costs.addRow([item.label, null, "직전 고지서 날짜", before.noticeDates.issuedOn, before.noticeDates.dueOn]);
           if (before.amountKrw != null && item.amountKrw != null) {
             costs.addRow([item.label, item.amountKrw - before.amountKrw, "채택액 차이"]);
           }
@@ -358,6 +372,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
           costs.addRow([item.label, record.amountKrw, label, "대사 근거",
             record.paymentMonthIndex == null ? null : "M" + record.paymentMonthIndex, record.paidOn ?? null,
             record.sourceLocator.fileName + " · " + record.sourceLocator.archiveId, record.sourceLocator.location]);
+          if (record.noticeDates) costs.addRow([item.label, null, "고지 근거 날짜", record.noticeDates.issuedOn, record.noticeDates.dueOn]);
         }
       }
     }
@@ -436,12 +451,13 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     area.getColumn(8).width = 32;
   }
 
+  const approvedSalePrice = input.approvedSalePriceSelection as SavedApprovedSalePriceSelection | undefined;
   const revenueBasis = input.programRevenueBasis as ProgramRevenueBasis | undefined;
   if (purpose === "draft" && revenueBasis?.status === "estimated" && revenueBasis.rows.length) {
     const revenue = workbook.addWorksheet("08_상품별수입근거");
     const collectionLabel = revenueBasis.collectionBasis
       ? PROGRAM_REVENUE_COLLECTION_LABEL[revenueBasis.collectionBasis] : "수금 방식 미확인";
-    addTitle(revenue, "상품별 수입 근거", collectionLabel + " · 계약면적 원값을 사용");
+    addTitle(revenue, approvedSalePrice ? "기준 계산의 상품별 수입 근거" : "상품별 수입 근거", collectionLabel + " · 계약면적 원값을 사용");
     setHeader(revenue.addRow(["상품", "수량", "계약면적(평)", "평당가(원)", "추정 수입(원)", "단가 근거"]));
     for (const product of revenueBasis.rows) {
       const row = revenue.addRow([product.type, product.units, product.contractAreaPy, product.pricePerPy,
@@ -456,6 +472,36 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     for (const column of [2, 3, 4, 5]) revenue.getColumn(column).numFmt = "#,##0";
     revenue.getColumn(1).width = 30;
     revenue.getColumn(6).width = 34;
+  }
+
+  if (purpose === "draft" && approvedSalePrice?.schemaVersion === "realytics-approved-sale-price-selection-v1") {
+    const adopted = workbook.addWorksheet("09_승인분양가와수금");
+    addTitle(adopted, "승인 분양가와 수금 검토", "저장된 실행의 주택형·승인 근거·월별 수금");
+    setHeader(adopted.addRow(["주택형", "세대수", "승인 세대당 원", "승인 분양수입(원)", "공고 원본", "공고 위치", "수금 원본", "수금 위치"]));
+    for (const product of approvedSalePrice.products) {
+      const row = adopted.addRow([product.housingType, product.unitCount, product.approvedUnitPriceKrw, null,
+        product.priceSourceLocator.fileName + " · " + product.priceSourceLocator.archiveId, product.priceSourceLocator.location,
+        product.collectionSourceLocator.fileName + " · " + product.collectionSourceLocator.archiveId, product.collectionSourceLocator.location]);
+      row.getCell(4).value = { formula: "B" + row.number + "*C" + row.number, result: product.approvedRevenueKrw };
+    }
+    adopted.addRows([
+      ["기준 전체 매출", approvedSalePrice.baselineTotalRevenueKrw],
+      ["반영 전체 매출", approvedSalePrice.approvedScenarioTotalRevenueKrw],
+      ["매출 차이", approvedSalePrice.changeKrw],
+      ["기준 계산 ID", approvedSalePrice.baseCalculationRunId],
+      ["기준 입력 SHA-256", approvedSalePrice.baseFinancialInputHash],
+      ["수금 기준월(M0)", approvedSalePrice.baseMonth],
+    ]);
+    setHeader(adopted.addRow(["주택형", "수금 월차", "계약금(원)", "중도금(원)", "잔금(원)", "월 수금 합계(원)"]));
+    for (const product of approvedSalePrice.products) {
+      for (const month of product.collections) {
+        const row = adopted.addRow([product.housingType, "M" + month.monthIndex, month.contractKrw, month.interimKrw, month.balanceKrw, null]);
+        row.getCell(6).value = { formula: "SUM(C" + row.number + ":E" + row.number + ")",
+          result: month.contractKrw + month.interimKrw + month.balanceKrw };
+      }
+    }
+    for (const column of [2, 3, 4, 5, 6]) adopted.getColumn(column).numFmt = "#,##0";
+    adopted.columns.forEach((column) => { column.width = 24; column.alignment = { vertical: "top", wrapText: true }; });
   }
 
   for (const sheet of workbook.worksheets) {

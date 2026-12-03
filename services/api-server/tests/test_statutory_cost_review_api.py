@@ -117,6 +117,189 @@ def test_rejects_unbound_or_invalid_selections_without_a_saved_run(statutory_api
     assert len(saved) == before
 
 
+def _dated_notice_basis(statutory_api):
+    authority, client, saved, _base, payload = statutory_api
+    authority.row["schedule"]["construction_start"] = {"plannedDate": "2025-01-31", "monthIndex": 0}
+    result = client.post("/projects/p/cash-flow/run", json={})
+    assert result.status_code == 200, result.text
+    base = result.json()
+    payload.update(baseCalculationRunId=base["calculationRunId"], expectedFinancialInputHash=base["financialInputHash"])
+    payload["items"][0].update(
+        paymentMonthIndex=None, noticeDates={"issuedOn": "2025-01-30", "dueOn": "2025-03-01"},
+    )
+    return authority, client, saved, base, payload
+
+
+def test_noticed_charge_uses_saved_calendar_m0_and_keeps_price_selection(statutory_api):
+    authority, client, records, base, payload = _dated_notice_basis(statutory_api)
+    baseline = next(row for row in records if row["calculationRunId"] == base["calculationRunId"])
+    # This verified repository fixture stands in for the preceding approved-price review.
+    price_selection = {"schemaVersion": "realytics-approved-sale-price-selection-v1",
+                        "sourceLocator": {"archiveId": ARCHIVE, "location": "승인 분양가표"}}
+    baseline["inputSnapshot"]["approvedSalePriceSelection"] = price_selection
+    baseline["inputSnapshot"].pop("financialInputHash")
+    base_hash = financial_input_hash(baseline["inputSnapshot"])
+    baseline["inputSnapshot"]["financialInputHash"] = baseline["financialInputHash"] = base_hash
+    payload["expectedFinancialInputHash"] = base_hash
+
+    before = deepcopy(baseline)
+    before_project = deepcopy(authority.row)
+    basis_response = client.get("/projects/p/statutory-cost-review")
+    assert basis_response.status_code == 200, basis_response.text
+    assert basis_response.json()["basisRuns"][0]["calendarBaseMonth"] == "2025-01"
+
+    endpoint = "/projects/p/statutory-cost-review/calculate"
+    response = client.post(endpoint, json=payload)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    retrieved = client.get(f"/projects/p/calculation-runs/{result['calculationRunId']}").json()
+    snapshot = retrieved["inputSnapshot"]
+    item = snapshot["statutoryCostSelection"]["items"][0]
+    assert item["noticeDates"] == payload["items"][0]["noticeDates"]
+    assert item["noticeCashFlowTiming"] == {"calendarBaseMonth": "2025-01", "paymentMonthIndex": 2}
+    assert item["paymentMonthIndex"] == 2
+    assert item["amountRecords"]["notified"]["noticeDates"] == item["noticeDates"]
+    assert item["amountRecords"]["notified"]["noticeCashFlowTiming"] == item["noticeCashFlowTiming"]
+    assert snapshot["approvedSalePriceSelection"] == price_selection
+    assert snapshot["productMix"] == before["inputSnapshot"]["productMix"]
+    assert result["analysisOnly"] and not result["reportEligible"]
+    for prior_row, new_row in zip(base["monthlyCashFlow"], result["monthlyCashFlow"], strict=True):
+        assert new_row["cashIn"] == prior_row["cashIn"]
+        assert new_row["cashOut"]["otherCost"] == pytest.approx(
+            prior_row["cashOut"]["otherCost"] + (FEE if prior_row["monthIndex"] == 2 else 0)
+        )
+    assert baseline == before
+    assert authority.row == before_project
+    payload["previousReviewCalculationRunId"] = result["calculationRunId"]
+    payload["items"][0]["noticeDates"]["dueOn"] = "2025-02-28"
+    revised = client.post(endpoint, json=payload)
+    assert revised.status_code == 200, revised.text
+    revised_snapshot = client.get(f"/projects/p/calculation-runs/{revised.json()['calculationRunId']}").json()["inputSnapshot"]
+    revised_item = revised_snapshot["statutoryCostSelection"]["items"][0]
+    assert revised_item["paymentMonthIndex"] == 1
+    assert revised_item["previousAdoption"]["noticeDates"]["dueOn"] == "2025-03-01"
+    assert revised_item["previousAdoption"]["noticeCashFlowTiming"]["paymentMonthIndex"] == 2
+    assert revised_snapshot["statutoryCostSelection"]["additionalCostKrw"] == FEE
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("relative_basis", 409), ("conflicting_month", 422), ("after_schedule", 422),
+    ("before_schedule", 422), ("before_issue", 422), ("invalid_date", 422), ("not_a_notice", 422),
+])
+def test_notice_due_date_rejects_wrong_calendar_or_evidence_without_saving(statutory_api, case, expected):
+    _authority, client, saved, _base, payload = statutory_api if case == "relative_basis" else _dated_notice_basis(statutory_api)
+    item = payload["items"][0]
+    item.setdefault("noticeDates", {"issuedOn": "2025-01-30", "dueOn": "2025-03-01"})
+    if case == "relative_basis":
+        item["paymentMonthIndex"] = None
+    elif case == "conflicting_month":
+        item["paymentMonthIndex"] = 1
+    elif case == "after_schedule":
+        item["noticeDates"]["dueOn"] = "2099-03-01"
+    elif case == "before_schedule":
+        item["noticeDates"] = {"issuedOn": "2024-11-01", "dueOn": "2024-12-20"}
+    elif case == "before_issue":
+        item["noticeDates"]["dueOn"] = "2025-01-29"
+    elif case == "invalid_date":
+        item["noticeDates"]["dueOn"] = "2025-02-29"
+    elif case == "not_a_notice":
+        item["amountKind"] = "estimate"
+    before = deepcopy(saved)
+    response = client.post("/projects/p/statutory-cost-review/calculate", json=payload)
+    assert response.status_code == expected, response.text
+    assert saved == before
+
+
+def test_included_notice_records_dates_without_additional_spend_or_calendar_mapping(statutory_api):
+    _authority, client, _records, base, payload = statutory_api
+    payload["items"][0].update(
+        inclusion="included", paymentMonthIndex=None, noticeDates={"issuedOn": "2025-01-01", "dueOn": "2025-03-03"},
+    )
+    response = client.post("/projects/p/statutory-cost-review/calculate", json=payload)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["summary"] == base["summary"]
+    assert result["monthlyCashFlow"] == base["monthlyCashFlow"]
+    record = client.get(f"/projects/p/calculation-runs/{result['calculationRunId']}").json()
+    item = record["inputSnapshot"]["statutoryCostSelection"]["items"][0]
+    assert item["noticeDates"]["dueOn"] == "2025-03-03"
+    assert item["paymentMonthIndex"] is None
+    assert "noticeCashFlowTiming" not in item
+
+
+def _replaceable_school_charge_basis(statutory_api, *, source_breakdown=None, extra_other_cost=0):
+    authority, client, records, base, payload = _dated_notice_basis(statutory_api)
+    existing = 50_000
+    record = next(row for row in records if row["calculationRunId"] == base["calculationRunId"])
+    snapshot = record["inputSnapshot"]
+    schedule, _ = cash_flow_cost_schedule_for_review(snapshot)
+    rows = [{"monthIndex": index, **row} for index, row in enumerate(schedule)]
+    rows[1]["otherCost"] -= existing + extra_other_cost
+    rows.append({
+        "monthIndex": 1, "otherCost": existing + extra_other_cost,
+        "sourceBreakdown": {"학교용지부담금": existing} if source_breakdown is None else source_breakdown,
+        "sourceLocator": {"archiveId": ARCHIVE, "location": "사업수지!K116"},
+    })
+    snapshot["costSchedule"] = {"rows": rows, "approvalStatus": "unapproved"}
+    snapshot.pop("financialInputHash")
+    record["financialInputHash"] = snapshot["financialInputHash"] = financial_input_hash(snapshot)
+    payload["expectedFinancialInputHash"] = record["financialInputHash"]
+    payload["items"][0].update(
+        inclusion="replace_existing", replaceExisting={"expectedAmountKrw": existing, "expectedMonthIndex": 1},
+    )
+    return authority, client, records, base, payload, existing
+
+
+def test_separately_scheduled_school_charge_moves_to_notice_month_and_applies_only_change(statutory_api):
+    _authority, client, records, base, payload, existing = _replaceable_school_charge_basis(statutory_api)
+    baseline = next(row for row in records if row["calculationRunId"] == base["calculationRunId"])
+    intact = deepcopy(baseline)
+    listed = client.get("/projects/p/statutory-cost-review").json()["basisRuns"][0]
+    assert listed["replaceableSchoolSiteCharge"] == {
+        "previousAmountKrw": existing, "previousMonthIndex": 1,
+        "sourceLocator": {"archiveId": ARCHIVE, "location": "사업수지!K116"},
+    }
+    response = client.post("/projects/p/statutory-cost-review/calculate", json=payload)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["analysisOnly"] and not result["reportEligible"]
+    assert result["summary"]["totalProjectCost"] == pytest.approx(base["summary"]["totalProjectCost"] + FEE - existing)
+    for prior, changed in zip(base["monthlyCashFlow"], result["monthlyCashFlow"], strict=True):
+        delta = {1: -existing, 2: FEE}.get(prior["monthIndex"], 0)
+        assert changed["cashOut"]["otherCost"] == pytest.approx(prior["cashOut"]["otherCost"] + delta)
+        assert changed["cashIn"]["salesCollection"] == prior["cashIn"]["salesCollection"]
+    reopened = client.get(f"/projects/p/calculation-runs/{result['calculationRunId']}").json()
+    selection = reopened["inputSnapshot"]["statutoryCostSelection"]
+    assert selection["netChangeKrw"] == selection["replacementDifferenceKrw"] == FEE - existing
+    assert selection["additionalCostKrw"] == 0
+    assert selection["items"][0]["replacement"] == {**listed["replaceableSchoolSiteCharge"], "deltaKrw": FEE - existing}
+    assert selection["items"][0]["paymentMonthIndex"] == 2
+    assert baseline == intact
+
+
+@pytest.mark.parametrize(("source_breakdown", "extra_other_cost", "stale"), [
+    ({"제세공과금": 50_000}, 0, False),
+    ({"학교용지부담금": 50_000, "다른 비용": 1_000}, 1_000, False),
+    ({"학교용지부담금 포함 제세공과금": 50_000}, 0, False),
+    (None, 0, True),
+])
+def test_school_notice_replacement_rejects_subtotals_and_stale_existing_amount(
+    statutory_api, source_breakdown, extra_other_cost, stale,
+):
+    _authority, client, records, _base, payload, _existing = _replaceable_school_charge_basis(
+        statutory_api, source_breakdown=source_breakdown, extra_other_cost=extra_other_cost,
+    )
+    if stale:
+        payload["items"][0]["replaceExisting"]["expectedAmountKrw"] += 1
+    else:
+        assert client.get("/projects/p/statutory-cost-review").json()["basisRuns"][0]["replaceableSchoolSiteCharge"] is None
+    existing_records = deepcopy(records)
+    result = client.post("/projects/p/statutory-cost-review/calculate", json=payload)
+    assert result.status_code == 409, result.text
+    assert not result.json().get("calculationRunId")
+    assert records == existing_records
+
+
 def test_cannot_compound_selected_scenario_or_reassert_adoption_through_generic_replay(statutory_api):
     _authority, client, saved, _base, payload = statutory_api
     accepted = client.post("/projects/p/statutory-cost-review/calculate", json=payload)

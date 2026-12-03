@@ -35,6 +35,7 @@ import { CashFlowReviewWorkspace } from "../../../../components/feasibility/cash
 import { ModelReviewWorkspace } from "../../../../components/feasibility/model-review-workspace";
 import { WorkbookReconciliation } from "../../../../components/feasibility/workbook-reconciliation";
 import { StatutoryCostWorkspace } from "../../../../components/feasibility/statutory-cost-workspace";
+import { ApprovedSalePriceReview } from "../../../../components/feasibility/approved-sale-price-review";
 import { cashFlowPeriodLabel } from "../../../../components/feasibility/cash-flow-period-basis";
 import { CashFlowPeriodChart } from "../../../../components/feasibility/cash-flow-period-chart";
 import { PfFollowupStatus } from "../../../../components/feasibility/pf-followup-status";
@@ -451,6 +452,7 @@ export default function FeasibilityPage() {
           <p className="mt-1 text-re-secondary">계획 수납·비용과 조달을 반영한 결과입니다. 가용자금 산정에서 상환용 제한현금을 제외했습니다.</p>
         </section>
       )}
+      <ApprovedSalePriceReview key={"approved-price-" + projectId} projectId={projectId} cashflow={cashflow} onSaved={load} />
       <StatutoryCostWorkspace key={"statutory-" + projectId} projectId={projectId} cashflow={cashflow} loading={loading}
         onOpenRun={load} onSaved={async (result) => {
         setRecalculation({ projectId, runId: result.calculationRunId });

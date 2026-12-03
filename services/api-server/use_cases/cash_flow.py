@@ -52,6 +52,8 @@ def _cash_flow_request(project_data: Dict[str, Any], input_data: Dict[str, Any])
     direct_request = _direct_cash_flow_request(input_data)
     approved_request = _approved_canonical_cash_flow_request(project_data)
     if direct_request is not None:
+        if "approvedSalePriceSelection" in direct_request:
+            raise ValueError("승인 분양가를 채택하려면 기준 실행을 사용해 승인 분양가 검토에서 다시 계산하세요.")
         if "statutoryCostSelection" in direct_request:
             raise ValueError("선택한 법정 비용은 기준 실행을 사용해 법정 비용 검토에서 다시 계산하세요.")
         # A replay equal to the server's approved mapping cannot introduce
@@ -295,6 +297,8 @@ def _external_candidate_request(
     source_metadata.pop("programRevenueBasis", None)
     candidate.pop("statutoryCostSelection", None)
     source_metadata.pop("statutoryCostSelection", None)
+    candidate.pop("approvedSalePriceSelection", None)
+    source_metadata.pop("approvedSalePriceSelection", None)
 
     for key in (
         "source_metadata",

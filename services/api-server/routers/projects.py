@@ -6,6 +6,13 @@ from starlette.concurrency import run_in_threadpool
 from typing import Dict, Any
 from db.repositories.request_project_repository import current_project_scope
 from use_cases.housing_sale_price_review import HousingSalePriceReviewRequest, build_housing_sale_price_review
+from use_cases.approved_sale_price_adoption import (
+    ApprovedSalePriceAdoption,
+    ApprovedSalePriceBasisConflict,
+    approved_sale_price_basis,
+    review_approved_sale_price_cash_flow,
+    verify_approved_sale_price_reconciliation,
+)
 from use_cases.school_site_law_basis import (
     SchoolSiteChargeEstimate,
     SchoolSiteEvent,
@@ -3634,6 +3641,7 @@ def get_project_calculation_run(
 def get_project_statutory_cost_review(project_id: str, request: Request, response: Response,
                                       base_run_id: str | None = Query(default=None, min_length=1, max_length=200)):
     from use_cases.statutory_cost_review import build_statutory_cost_review
+    from use_cases.statutory_cost_selection import replaceable_school_site_charge, statutory_cost_calendar_base_month
 
     authorize_request(request, "project:read")
     project = authoritative_project(project_id, request)
@@ -3657,6 +3665,10 @@ def get_project_statutory_cost_review(project_id: str, request: Request, respons
             "createdAt": run.get("createdAt"),
             "totalProjectCost": run["inputSnapshot"]["sourcesAndUses"]["cost"].get("totalProjectCost"),
             "lastMonthIndex": len((run.get("resultSnapshot") or {}).get("monthlyCashFlow") or []) - 1,
+            "calendarBaseMonth": statutory_cost_calendar_base_month(run["inputSnapshot"]),
+            "replaceableSchoolSiteCharge": replaceable_school_site_charge(
+                run["inputSnapshot"], len((run.get("resultSnapshot") or {}).get("monthlyCashFlow") or []) - 1,
+            ),
         } for run in runs if reviewable_statutory_basis(run)],
     }
 
@@ -3708,6 +3720,87 @@ def preview_project_housing_sale_price_review(project_id: str, request: Request,
     )
     response.headers["Cache-Control"] = "private, no-store"
     return {**comparison, "lawResearch": law_research}
+
+
+
+@router.get("/{project_id}/approved-sale-price-adoption")
+def get_project_approved_sale_price_adoption(
+    project_id: str, request: Request, response: Response,
+    base_run_id: str | None = Query(default=None, min_length=1, max_length=200),
+):
+    authorize_request(request, "project:read")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    runs = list_project_calculation_runs(project_id, request, engine_key="cash_flow_engine", limit=30)["records"]
+    if base_run_id and all(run["calculationRunId"] != base_run_id for run in runs):
+        exact = _scoped_calculation_run(project_id, request, base_run_id)
+        if exact:
+            runs = [*runs, exact]
+    classified = [approved_sale_price_basis(run) for run in runs]
+    bases = [basis for basis, _ in classified if basis]
+    reasons = {reason for _, reason in classified if reason}
+    blocked = None if bases else next(
+        (reason for reason in ("housing_breakdown_unconfirmed", "calendar_month_unconfirmed", "basis_input_unavailable")
+         if reason in reasons), "no_saved_calculation",
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"basisRuns": bases, "basisUnavailableReason": blocked,
+            "documents": _project_review_archive_options(project_id, project)}
+
+
+def _prepare_project_approved_sale_price_adoption(
+    project_id: str, request: Request, selection: ApprovedSalePriceAdoption,
+) -> tuple[dict, dict]:
+    authorization = authorize_request(request, "project:analyze")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    baseline = _scoped_calculation_run(project_id, request, selection.baseCalculationRunId)
+    if not baseline:
+        raise HTTPException(status_code=404, detail="이 프로젝트의 기준 현금흐름 계산을 찾을 수 없습니다.")
+
+    sources = _project_archive_sources(project_id, project, selection.archive_ids())
+    try:
+        request_data = review_approved_sale_price_cash_flow(project, baseline, selection, sources)
+        request_data["approvedSalePriceSelection"]["reviewedBy"] = verified_actor_id(authorization)
+        if request_data.get("monthlyFinancing") is not None:
+            authorize_request(request, "assumption:override")
+            enforce_project_tenant_scope(request, project)
+        result = execute_cash_flow_request_use_case(request_data)
+        verify_approved_sale_price_reconciliation(request_data, result, baseline)
+    except ApprovedSalePriceBasisConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    result.update(
+        analysisOnly=True, reportEligible=False, dataStatus="partial",
+        approvedSalePriceSelection=request_data["approvedSalePriceSelection"],
+    )
+    return request_data, result
+
+
+@router.post("/{project_id}/approved-sale-price-adoption/preview")
+def preview_project_approved_sale_price_adoption(
+    project_id: str, request: Request, response: Response, selection: ApprovedSalePriceAdoption,
+):
+    _, result = _prepare_project_approved_sale_price_adoption(project_id, request, selection)
+    response.headers["Cache-Control"] = "private, no-store"
+    return result
+
+
+@router.post("/{project_id}/approved-sale-price-adoption/calculate")
+def calculate_project_approved_sale_price_adoption(
+    project_id: str, request: Request, response: Response, selection: ApprovedSalePriceAdoption,
+):
+    request_data, result = _prepare_project_approved_sale_price_adoption(project_id, request, selection)
+    response.headers["Cache-Control"] = "private, no-store"
+    saved = _save_project_cash_flow(project_id, request, request_data, result)
+    record_sensitive_project_event(
+        request, event_type="approved_sale_price_review_calculated", project_id=project_id,
+        metadata={"calculationRunId": saved["calculationRunId"],
+                  "baseCalculationRunId": selection.baseCalculationRunId,
+                  "financialInputHash": saved.get("financialInputHash")},
+    )
+    return saved
 
 
 @router.get("/{project_id}/collateral-review")
