@@ -199,13 +199,13 @@ export function MarketSaleAssumptionReview({ projectId, cashflow, onSaved }: {
               {basisRuns.map((run) => <option key={run.calculationRunId} value={run.calculationRunId}>{run.baseMonth} · {run.calculationRunId.slice(-8)}</option>)}
             </select>
           </label> : null}
-          {basis ? <label className="text-sm">주택형
+          {basis ? <label className="text-sm">비교할 주택형
             <select className={FIELD} required value={productId} onChange={(event) => setProductId(event.target.value)}>
               <option value="">주택형 선택</option>
               {basis.products.map((item) => <option key={item.productId} value={item.productId}>{item.housingType} · {item.unitCount}세대</option>)}
             </select>
           </label> : <>
-            <label className="text-sm">주택형<input required maxLength={80} className={FIELD} name="housingType" /></label>
+            <label className="text-sm">비교할 주택형<input required maxLength={80} className={FIELD} name="housingType" /></label>
             <label className="text-sm">분양 세대수<input required min={1} step={1} type="number" className={FIELD} name="units" /></label>
             <label className="text-sm">세대당 계약면적(평)<input required min={0.0001} step="any" type="number" className={FIELD} name="area" /></label>
           </>}

@@ -54,7 +54,7 @@ test("가정 모집일과 검토 비교사례를 저장한 월별 실행의 Exce
   const card = page.locator("#market-sale-assumption");
   await card.locator("summary").first().click();
   await card.getByLabel("월별 기준 계산").selectOption("base");
-  await card.getByRole("combobox", { name: "주택형", exact: true }).selectOption(product.productId);
+  await card.getByRole("combobox", { name: "비교할 주택형", exact: true }).selectOption(product.productId);
   await card.getByLabel("가정 입주자모집일").fill("2027-02-10");
   await card.getByRole("button", { name: "예상 분양가 확인" }).click();
   await expect(card.getByText("세대당 710,000,000원", { exact: false })).toBeVisible();
