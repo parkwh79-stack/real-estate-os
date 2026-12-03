@@ -20,10 +20,31 @@ _HISTORY = (
 )
 
 
+_CHARGE_TEXT = '''
+    <input id="lsId" value="000894" />
+    <input id="lsNm" value="학교용지 확보 등에 관한 특례법" />
+    <input id="lsiSeq" value="267343" />
+    <input id="ancNo" value="20568" />
+    <input id="ancYd" value="20241220" />
+    <input id="efYd" value="20250621" />
+    <a name="J5:2" id="J5:2"></a>
+    <p>제5조의2(부담금의 산정기준)</p>
+    <p class="pty1_de2h">1. 공동주택 : 세대별 공동주택 분양가격×1천분의 4</p>
+    <a name="J5:3" id="J5:3"></a>
+    <label for="chk11264293">부 칙</label><span>&lt;법률 제20568호, 2024. 12. 20.&gt;</span>
+    <div id="ar11264293">
+      <p class="pty3_dep1"><span>제2조(부담금 부과ㆍ징수 및 산정기준에 관한 적용례)</span>
+        제2조제2호, 제5조 및 제5조의2의 개정규정에 따른 부담금 부과ㆍ징수는 이 법 시행 이후 최초로
+        분양공고 승인된 개발사업분(사업계획변경에 의하여 이 법 적용대상이 된 경우를 포함한다)부터 적용한다.
+      </p>
+    </div>
+'''
+
+
 @pytest.fixture
 def official_viewer(monkeypatch):
     requests = []
-    settings = {"history": _HISTORY, "wrong_law": False, "redirect": False}
+    settings = {"history": _HISTORY, "wrong_law": False, "redirect": False, "charge_text": _CHARGE_TEXT}
 
     def send(request):
         requests.append(request.url)
@@ -33,6 +54,9 @@ def official_viewer(monkeypatch):
             if settings["redirect"]:
                 return httpx.Response(302, headers={"Location": "https://example.com/"})
             html = settings["history"]
+        elif request.url.path.endswith("lsInfoR.do"):
+            assert dict(request.url.params) == {"lsiSeq": "267343", "efYd": "20250621"}
+            html = settings["charge_text"]
         else:
             version = request.url.params["lsiSeq"]
             start = request.url.params["efYd"]
@@ -91,3 +115,44 @@ def test_public_reference_fails_closed(official_viewer, problem):
         settings["history"] = settings["history"].replace("return false;", "newFunction();")
     assert module.school_site_public_reference(date(2026, 12, 3)) is None
     assert len(requests) == (2 if problem == "wrong_law" else 1)
+
+
+def test_public_charge_rule_issues_deterministic_reference_hashes(official_viewer):
+    _, requests = official_viewer
+    as_of = date(2025, 7, 31)
+    reference = module.school_site_public_reference(as_of, include_charge_estimate=True)
+    estimate = reference["estimateRule"]
+    assert len(requests) == 3
+    assert estimate["analysisOnly"] and estimate["source"] == "public_official_text"
+    assert estimate["ratePerThousand"] == 4
+    assert estimate["article"]["url"] == str(requests[2]) + "#J5:2"
+    assert estimate["transition"]["url"] == str(requests[2]) + "#ar11264293"
+    for row in (estimate["article"], estimate["transition"]):
+        assert row["contentHash"].startswith("sha256:") and len(row["contentHash"]) == 71
+    assert module.school_site_public_reference(as_of, include_charge_estimate=True) == reference
+
+
+@pytest.mark.parametrize(("prior", "replacement"), [
+    ("1천분의 4", "1천분의 8"),
+    ("1천분의 4", "1천분의 4.5"),
+    ("분양공고 승인된", "사업계획 승인된"),
+    ('id="ar11264293"', 'id="wrong-addendum"'),
+    ('id="lsiSeq" value="267343"', 'id="lsiSeq" value="286359"'),
+    ('id="ancNo" value="20568"', 'id="ancNo" value="21901"'),
+])
+def test_public_detail_drift_retains_reference_without_calculation_rule(official_viewer, prior, replacement):
+    settings, requests = official_viewer
+    assert prior in settings["charge_text"]
+    settings["charge_text"] = settings["charge_text"].replace(prior, replacement)
+    reference = module.school_site_public_reference(date(2025, 7, 31), include_charge_estimate=True)
+    assert reference["officialVersionId"] == "267343"
+    assert "estimateRule" not in reference
+    assert len(requests) == 3
+
+
+def test_different_versions_do_not_fetch_charge_detail(official_viewer):
+    _, requests = official_viewer
+    reference = module.school_site_public_reference(date(2026, 12, 3), include_charge_estimate=True)
+    assert reference["officialVersionId"] == "286359"
+    assert "estimateRule" not in reference
+    assert len(requests) == 2

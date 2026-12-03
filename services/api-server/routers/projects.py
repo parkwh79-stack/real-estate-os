@@ -5,7 +5,13 @@ from starlette.datastructures import Headers
 from starlette.concurrency import run_in_threadpool
 from typing import Dict, Any
 from db.repositories.request_project_repository import current_project_scope
-from use_cases.school_site_law_basis import SchoolSiteEvent, resolve_school_site_law_basis
+from use_cases.housing_sale_price_review import HousingSalePriceReviewRequest, build_housing_sale_price_review
+from use_cases.school_site_law_basis import (
+    SchoolSiteChargeEstimate,
+    SchoolSiteEvent,
+    build_school_site_charge_estimate,
+    resolve_school_site_law_basis,
+)
 from use_cases.statutory_cost_selection import (
     StatutoryCostBasisConflict,
     StatutoryCostSelection,
@@ -29,7 +35,7 @@ from use_cases.land_legal_preview import (
     parcel_preview_batch,
     with_mined_representative_address,
 )
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import base64
 from copy import deepcopy
 import tempfile
@@ -3681,6 +3687,26 @@ def _project_archive_sources(project_id: str, project: dict, archive_ids: set[st
     return source_documents
 
 
+@router.post("/{project_id}/housing-sale-price-review/preview")
+def preview_project_housing_sale_price_review(project_id: str, request: Request, response: Response,
+                                              selection: HousingSalePriceReviewRequest):
+    authorize_request(request, "project:read")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    bound_source = None
+    if selection.source:
+        archive_id = selection.source.documentSourceId
+        bound_source = _project_archive_sources(project_id, project, {archive_id})[archive_id]
+    comparison = build_housing_sale_price_review(selection, bound_source)
+    law_research = None
+    if selection.researchAsOfDate:
+        from use_cases.legal_intelligence import lookup_housing_sale_price_law_research
+
+        law_research = lookup_housing_sale_price_law_research(date.fromisoformat(selection.researchAsOfDate))
+    response.headers["Cache-Control"] = "private, no-store"
+    return {**comparison, "lawResearch": law_research}
+
+
 @router.get("/{project_id}/collateral-review")
 def get_project_collateral_review(project_id: str, request: Request, response: Response):
     authorize_request(request, "project:read")
@@ -3777,6 +3803,30 @@ def preview_school_site_law_basis(project_id: str, request: Request, response: R
         source_locator = {**sources[event.archiveId], "location": event.location}
     response.headers["Cache-Control"] = "private, no-store"
     return resolve_school_site_law_basis(event, source_locator)
+
+
+@router.post("/{project_id}/statutory-cost-review/school-site-estimate")
+def preview_project_school_site_charge(
+    project_id: str, request: Request, response: Response, estimate: SchoolSiteChargeEstimate,
+):
+    authorize_request(request, "project:analyze")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    archive_ids = {estimate.archiveId}
+    if estimate.event.archiveId:
+        archive_ids.add(estimate.event.archiveId)
+    sources = _project_archive_sources(project_id, project, archive_ids)
+    event_source = (
+        {**sources[estimate.event.archiveId], "location": estimate.event.location}
+        if estimate.event.archiveId else None
+    )
+    basis = resolve_school_site_law_basis(estimate.event, event_source)
+    if basis["basisHash"] != estimate.expectedBasisHash:
+        raise HTTPException(status_code=409, detail="사건일 또는 법령 근거가 변경됐습니다. 법령 판본을 다시 확인하세요.")
+    response.headers["Cache-Control"] = "private, no-store"
+    return build_school_site_charge_estimate(
+        estimate, basis, {**sources[estimate.archiveId], "location": estimate.location},
+    )
 
 
 @router.post("/{project_id}/statutory-cost-review/calculate")

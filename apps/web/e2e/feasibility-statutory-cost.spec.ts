@@ -23,6 +23,14 @@ async function verifyStatutoryCostWorkflow(page: Page, publicOnly: boolean) {
     publicReference: publicOnly ? { officialVersionId: "267343", effectiveFrom: "2025-06-21",
       url: "https://www.law.go.kr/LSW/lsInfoP.do?efYd=20250621&lsiSeq=267343",
       amendmentUrl: "https://www.law.go.kr/LSW/lsInfoP.do?efYd=20250621&lsiSeq=267343&viewCls=lsRvsDocInfoR" } : undefined,
+    publicEstimateRule: publicOnly ? { source: "public_official_text", officialId: "000894",
+      officialVersionId: "267343", effectiveFrom: "2025-06-21", analysisOnly: true, ratePerThousand: 4,
+      requiredEvent: "sale_notice_approval",
+      article: { path: "제5조의2 제2항 제1호", contentHash: "sha256:" + "a".repeat(64),
+        url: "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=267343&efYd=20250621#J5:2" },
+      transition: { path: "법률 제20568호 부칙 제2조", contentHash: "sha256:" + "b".repeat(64),
+        url: "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=267343&efYd=20250621#ar11264293" },
+    } : undefined,
   };
   const reviewedCost = {
     key: "school_site_charge",
@@ -167,6 +175,9 @@ async function verifyStatutoryCostWorkflow(page: Page, publicOnly: boolean) {
   if (lawBasis.publicReference) {
     await expect(page.getByText(/해당 날짜의 공식 판본 미확인/)).toBeVisible();
     await expect(page.getByRole("link", { name: "원문 보기", exact: true })).toHaveAttribute("href", lawBasis.publicReference.url);
+    await expect(page.getByText("공개 시행본에서 추정 산식 확인 · 4/1,000")).toBeVisible();
+    await expect(page.getByRole("link", { name: "법률 제20568호 부칙 제2조", exact: true }))
+      .toHaveAttribute("href", lawBasis.publicEstimateRule!.transition.url);
   } else {
     await expect(page.getByText(/해당 날짜의 공식 판본 확인/)).toBeVisible();
   }
@@ -231,4 +242,97 @@ test("법정 비용을 검증 판본과 월차에 연결해 저장하고 다시 
 
 test("공개 시행본과 부칙을 같은 법정 비용 실행에서 다시 연다", async ({ page }) => {
   await verifyStatutoryCostWorkflow(page, true);
+});
+
+test("분양가와 학교용지부담금은 검토 계산 저장과 별도로 미리 본다", async ({ page }) => {
+  const archiveId = "b".repeat(64);
+  const basisHash = "d".repeat(64);
+  const approval = { archiveId, fileName: "분양공고 승인서.pdf" };
+  const basis = {
+    basisHash,
+    event: { status: "actual", kind: "sale_notice_approval", date: "2025-07-31", sourceLocator: { ...approval, location: "1쪽" } },
+    editionStatus: "edition_verified",
+    edition: { title: "학교용지 확보 등에 관한 특례법", officialVersionId: "267343", effectiveFrom: "2025-06-21", provisions: [] },
+  };
+  let saved = 0;
+  await page.route("**/api/backend/**", async (route) => {
+    const url = new URL(route.request().url());
+    let body: unknown = {};
+    if (url.pathname.endsWith("/auth/me")) {
+      body = {
+        authenticated: true, user: { userId: "analyst", role: "analyst", status: "active", tenantId: "demo" },
+        session: { userId: "analyst", tenantId: "demo" }, permissions: ["project:read", "project:analyze"],
+      };
+    } else if (url.pathname.endsWith("/statutory-cost-review")) {
+      body = {
+        items: [{ key: "school_site_charge", label: "학교용지부담금", status: "unknown", amountKrw: null, missingInputs: [], evidence: [] }],
+        basisRuns: [], documents: [approval],
+      };
+    } else if (url.pathname.endsWith("/housing-sale-price-review/preview")) {
+      expect(route.request().postDataJSON()).toEqual({
+        housingType: "84A", unitCount: 100, proposedPricePerUnitKrw: 500_000_000,
+        documentedUpperPricePerUnitKrw: 480_000_000, source: { documentSourceId: archiveId, locator: "2쪽" },
+        researchAsOfDate: "2025-07-31",
+      });
+      body = {
+        status: "exceeds_entered_limit", proposedRevenueKrw: 50_000_000_000,
+        documentedUpperRevenueKrw: 48_000_000_000, differencePerUnitKrw: 20_000_000, differenceTotalKrw: 2_000_000_000,
+        source: { documentSourceId: archiveId, filename: approval.fileName, locator: "2쪽" },
+        requiredDocuments: ["대상 사업 적용 여부 확인"],
+        lawResearch: {
+          asOfDate: "2025-07-31", lookupStatus: { 주택법: "reference_found" }, requiredProjectEvidence: [],
+          references: [{ title: "주택법", article: "제57조", url: "https://law.go.kr/lsLinkCommonInfo.do?lsJoLnkSeq=1016146401" }],
+        },
+      };
+    } else if (url.pathname.endsWith("/school-site-law-basis")) {
+      body = basis;
+    } else if (url.pathname.endsWith("/school-site-estimate")) {
+      expect(route.request().postDataJSON()).toEqual({
+        event: { status: "actual", kind: "sale_notice_approval", eventDate: "2025-07-31", archiveId, location: "1쪽" },
+        expectedBasisHash: basisHash, chargeableSalePriceKrw: 48_000_000_000,
+        archiveId, location: "3쪽", confirmChargeableBasis: true,
+      });
+      body = {
+        status: "estimated", estimatedAmountKrw: 192_000_000, chargeableSalePriceKrw: 48_000_000_000,
+        ratePerThousand: 4, sourceLocator: { ...approval, location: "3쪽" }, basis, analysisOnly: true,
+        message: "공동주택 검토 추정액",
+      };
+    } else if (url.pathname.endsWith("/statutory-cost-review/calculate")) {
+      saved += 1;
+    }
+    await route.fulfill({ json: body });
+  });
+
+  await page.goto("/project/statutory-preview/feasibility");
+  await page.locator("summary").filter({ hasText: /^법정 비용 검토/ }).click();
+  await page.getByText("분양가상한제 검토", { exact: true }).click();
+  await page.getByLabel("주택형", { exact: true }).fill("84A");
+  await page.getByLabel("해당 주택형 분양 세대수").fill("100");
+  await page.getByLabel("제안가 (세대당 원)").fill("500000000");
+  await page.getByLabel("문서 기재 상한 (세대당 원)").fill("480000000");
+  await page.getByLabel("상한 기재 문서").selectOption(archiveId);
+  await page.getByLabel("상한 기재 위치").fill("2쪽");
+  await page.getByLabel("법령 조회 기준일 (선택)").fill("2025-07-31");
+  await page.getByRole("button", { name: "분양가 검토 미리보기" }).click();
+  await expect(page.getByText(/합계 2,000,000,000원/)).toBeVisible();
+  await expect(page.getByRole("link", { name: "주택법 제57조" })).toBeVisible();
+
+  await page.getByRole("checkbox", { name: "학교용지부담금 채택 검토" }).check();
+  await page.getByLabel("사건일 상태").selectOption("actual");
+  await page.getByLabel("검토 기준 사건").selectOption("sale_notice_approval");
+  await page.getByLabel("사업 사건일", { exact: true }).fill("2025-07-31");
+  await page.getByLabel("사건 증빙 문서").selectOption(archiveId);
+  await page.getByLabel("사건 증빙 위치").fill("1쪽");
+  await page.getByRole("button", { name: "사건일 법령 판본 조회" }).click();
+  await page.getByText("학교용지부담금 추정", { exact: true }).click();
+  await page.getByLabel("부과 대상 분양가격 합계 (원)").fill("48000000000");
+  await page.getByLabel("금액 산출 원본").selectOption(archiveId);
+  await page.getByLabel("금액 산출 위치").fill("3쪽");
+  await page.getByRole("checkbox", { name: /최초 승인일과 적용례/ }).check();
+  await page.getByRole("button", { name: "추정액 미리보기" }).click();
+  await expect(page.getByText("검토 추정액 192,000,000원")).toBeVisible();
+  await page.getByRole("button", { name: "추정액을 검토 입력에 가져오기" }).click();
+  await expect(page.getByLabel("학교용지부담금 금액(원)")).toHaveValue("192000000");
+  await expect(page.getByRole("button", { name: "법정 비용 반영·계산 저장" })).toBeDisabled();
+  expect(saved).toBe(0);
 });

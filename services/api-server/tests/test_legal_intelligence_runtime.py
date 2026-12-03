@@ -245,6 +245,106 @@ def _service(
     )
 
 
+def test_housing_sale_price_law_research_keeps_discovery_and_verified_versions_apart(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from use_cases import legal_intelligence
+
+    housing = "주택법"
+    decree = "주택법 시행령"
+    rule = "공동주택 분양가격의 산정 등에 관한 규칙"
+    schedule = "분양가상한제 적용주택의 기본형건축비 및 가산비용"
+    review_date = date(2026, 7, 18)
+    effective_date = date(2026, 1, 1)
+    credential_sentinel = "law-provider-test-credential-sentinel"
+    verified_content = {"officialText": credential_sentinel}
+    schedule_content = {"행정규칙일련번호": "2100000285100"}
+    law = SearchHit(
+        title=housing,
+        stage=SearchStage.EXACT_NAME,
+        content=verified_content,
+        attestation=build_attestation(
+            content=verified_content,
+            source_authority=SourceAuthority.LAW_GO_KR,
+            source_transport=SourceTransport.LOCAL_VERIFIED_SNAPSHOT,
+            trust_level=TrustLevel.VERIFIED_SNAPSHOT,
+            resource_kind=LegalResourceKind.STATUTE,
+            official_resource_id="housing-act",
+            official_version_id="289383",
+            locator=f"https://www.law.go.kr/DRF/lawService.do?OC={credential_sentinel}&target=law&MST=289383&private={credential_sentinel}",
+            requested_as_of_date=review_date,
+            fetched_at=NOW,
+            verified_at=NOW,
+            verified_effective_date=effective_date,
+            effective_from=effective_date,
+        ),
+    )
+    schedule_candidate = _official_hit().model_copy(
+        update={
+            "title": schedule,
+            "excerpt": credential_sentinel,
+            "attestation": build_attestation(
+                content=schedule_content,
+                source_authority=SourceAuthority.CENTRAL_GOVERNMENT,
+                source_transport=SourceTransport.LAW_GO_KR_DIRECT_API,
+                trust_level=TrustLevel.SOURCE_ATTESTED,
+                resource_kind=LegalResourceKind.ADMINISTRATIVE_RULE,
+                official_resource_id=credential_sentinel,
+                locator=f"https://open.law.go.kr/DRF/lawService.do?target=admrul&OC={credential_sentinel}&ID=2100000285100#{credential_sentinel}",
+                requested_as_of_date=review_date,
+            ),
+            "content": schedule_content,
+        }
+    )
+    unbound_version = schedule_candidate.model_copy(update={
+        "attestation": schedule_candidate.attestation.model_copy(update={
+            "official_resource_id": "unbound-version",
+            "locator": f"https://www.law.go.kr/DRF/lawService.do?target=admrul&ID=999&OC={credential_sentinel}",
+        }),
+    })
+    queries = []
+
+    def search(**kwargs):
+        queries.append(kwargs)
+        title = kwargs["query"]
+        if title == decree:
+            raise OSError("provider disconnected")
+        return SimpleNamespace(
+            authoritative_hits=[law] if title == housing else [],
+            candidate_hits=[schedule_candidate, unbound_version] if title == schedule else [_official_hit()],
+            provider_trace=[SimpleNamespace(status=ProviderStatus.SUCCESS)],
+        )
+
+    def build(*, retain_provider_operations):
+        assert retain_provider_operations is False
+        return SimpleNamespace(search=search)
+
+    monkeypatch.setattr(legal_intelligence, "build_legal_intelligence_service", build)
+    research = legal_intelligence.lookup_housing_sale_price_law_research(review_date)
+
+    assert research["asOfDate"] == review_date.isoformat()
+    assert research["lookupStatus"] == {
+        housing: "reference_found",
+        decree: "unavailable",
+        rule: "no_match",
+        schedule: "unverified",
+    }
+    assert [ref["title"] for ref in research["references"]] == [housing]
+    assert research["references"][0]["verifiedEffectiveDate"] == "2026-01-01"
+    assert [ref["title"] for ref in research["candidateReferences"]] == [schedule, schedule]
+    assert research["references"][0]["url"] == "https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq=289383"
+    assert research["candidateReferences"][0]["url"] == "https://www.law.go.kr/admRulLsInfoP.do?admRulSeq=2100000285100"
+    assert research["candidateReferences"][1]["url"] == ""
+    assert research["candidateReferences"][1]["locator"] == ""
+    assert credential_sentinel not in json.dumps(research, ensure_ascii=False)
+    assert research["candidateReferences"][0]["verifiedEffectiveDate"] is None
+    assert research["requiredProjectEvidence"]
+    assert [query["query"] for query in queries] == [housing, decree, rule, schedule]
+    assert all(query["data_classification"] == DataClassification.PUBLIC for query in queries)
+    assert all(query["as_of"] == review_date for query in queries)
+    assert queries[-1]["resource_kinds"] == (LegalResourceKind.ADMINISTRATIVE_RULE,)
+
+
 def test_caller_context_is_candidate_and_never_authoritative():
     response = _service().search(
         query="건축법",

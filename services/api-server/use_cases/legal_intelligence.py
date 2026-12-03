@@ -7,10 +7,12 @@ attestations or verified local snapshots enter ``authoritativeHits``.
 from __future__ import annotations
 
 import os
+import re
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
+from urllib.parse import parse_qs, urlsplit
 
 from agents.korean_law_context import (
     build_korean_law_mcp_query_plan,
@@ -44,6 +46,7 @@ from legal_intelligence.models import (
     ProviderResult,
     ProviderStatus,
     SearchHit,
+    SourceAuthority,
     SourceTransport,
 )
 from legal_intelligence.orchestrator import LegalIntelligenceOrchestrator
@@ -931,6 +934,123 @@ def resolve_project_legal_context(
         resolution["statutoryCostAsOfDate"] = basis_date.isoformat()
         resolution["statutoryCostLookupStatus"] = lookup_statuses
     return resolution
+
+
+def _housing_sale_price_public_reference(title: str, hit: SearchHit) -> dict[str, Any]:
+    """Project only public, version-bound reference fields for the preview."""
+
+    attestation = hit.attestation
+    statute = attestation.resource_kind == LegalResourceKind.STATUTE
+    serial = attestation.official_version_id if statute else hit.content.get("행정규칙일련번호")
+    serial = str(serial or "")
+    version_id = serial if re.fullmatch(r"[1-9][0-9]{0,19}", serial) else None
+    public_url = ""
+    if version_id:
+        try:
+            locator = urlsplit(attestation.locator)
+            query = parse_qs(locator.query, max_num_fields=32)
+        except ValueError:
+            locator = None
+        if (
+            locator is not None
+            and locator.scheme == "https"
+            and locator.netloc.lower() in DEFAULT_LAW_GO_KR_ALLOWED_HOSTS
+        ):
+            path = locator.path.casefold()
+            if path == "/drf/lawservice.do":
+                target, id_key = ("law", "MST") if statute else ("admrul", "ID")
+                is_bound = query.get("target") == [target] and query.get(id_key) == [version_id]
+            elif statute and path in {"/lsw/lsinfop.do", "/lsinfop.do"}:
+                is_bound = query.get("lsiSeq") == [version_id]
+            elif not statute and path in {"/lsw/admrulinfop.do", "/admrullsinfop.do", "/admrulinfop.do"}:
+                is_bound = query.get("admRulSeq") == [version_id]
+            else:
+                is_bound = False
+            if is_bound:
+                if statute:
+                    public_url = f"https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq={version_id}"
+                else:
+                    public_url = f"https://www.law.go.kr/admRulLsInfoP.do?admRulSeq={version_id}"
+
+    article = "".join((attestation.article or "").split())
+    return {
+        "title": title,
+        "article": article if re.fullmatch(r"제[0-9]+조(?:의[0-9]+)?(?:제[0-9]+항)?", article) else "",
+        "url": public_url,
+        "locator": public_url,
+        "officialVersionId": version_id,
+        "sourceAuthority": attestation.source_authority.value,
+        "verificationStatus": attestation.trust_level.value,
+        "verifiedEffectiveDate": _iso(attestation.verified_effective_date),
+        "requestedAsOfDate": attestation.requested_as_of_date.isoformat(),
+    }
+
+
+def lookup_housing_sale_price_law_research(as_of_date: date) -> dict[str, Any]:
+    """Discover official price-cap sources without asserting project applicability."""
+
+    plan = (
+        ("주택법", LegalResourceKind.STATUTE),
+        ("주택법 시행령", LegalResourceKind.STATUTE),
+        ("공동주택 분양가격의 산정 등에 관한 규칙", LegalResourceKind.STATUTE),
+        ("분양가상한제 적용주택의 기본형건축비 및 가산비용", LegalResourceKind.ADMINISTRATIVE_RULE),
+    )
+    research: dict[str, Any] = {
+        "asOfDate": as_of_date.isoformat(),
+        "lookupStatus": {title: "unavailable" for title, _ in plan},
+        "references": [],
+        "candidateReferences": [],
+        "requiredProjectEvidence": [
+            "주택법 제54조에 따른 일반공급 공동주택 유형과 해당 주택의 범위",
+            "필지별 공공택지 근거 또는 민간택지의 적용지역 지정·해제 공고",
+            "최초 입주자모집승인 신청 또는 공고 일자와 법정 예외·경과조치 근거",
+            "공급 유형별 택지비, 지상·지하 기본형건축비, 가산비용 및 면적·선택품목 기준",
+            "승인 분양가격을 확인할 입주자모집공고 또는 심사·승인 자료",
+        ],
+    }
+    try:
+        runtime = build_legal_intelligence_service(retain_provider_operations=False)
+    except (RuntimeError, OSError, ValueError):
+        return research
+
+    authorities = {SourceAuthority.LAW_GO_KR, SourceAuthority.CENTRAL_GOVERNMENT}
+    for title, kind in plan:
+        try:
+            response = runtime.search(
+                query=title,
+                resource_kinds=(kind,),
+                as_of=as_of_date,
+                limit=4,
+                data_classification=DataClassification.PUBLIC,
+            )
+        except (RuntimeError, OSError):
+            continue
+
+        normalized_title = "".join(title.split())
+        for hit in _dedupe_hits([*response.authoritative_hits, *response.candidate_hits]):
+            attestation = hit.attestation
+            if (
+                "".join(hit.title.split()) != normalized_title
+                or attestation.resource_kind != kind
+                or attestation.source_authority not in authorities
+                or attestation.requested_as_of_date != as_of_date
+            ):
+                continue
+            if hit.is_authoritative_evidence and attestation.is_applicability_verified:
+                research["references"].append(_housing_sale_price_public_reference(title, hit))
+                research["lookupStatus"][title] = "reference_found"
+            elif attestation.source_transport == SourceTransport.LAW_GO_KR_DIRECT_API:
+                research["candidateReferences"].append(_housing_sale_price_public_reference(title, hit))
+                if research["lookupStatus"][title] != "reference_found":
+                    research["lookupStatus"][title] = "unverified"
+
+        if research["lookupStatus"][title] == "unavailable" and any(
+            trace.status in {ProviderStatus.SUCCESS, ProviderStatus.PARTIAL, ProviderStatus.NO_MATCH}
+            for trace in response.provider_trace
+        ):
+            research["lookupStatus"][title] = "no_match"
+
+    return research
 
 
 def serialize_legal_search_response(

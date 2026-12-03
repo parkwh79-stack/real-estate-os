@@ -29,6 +29,17 @@ export type SchoolSiteLawBasis = {
     sourceLocator: { archiveId: string; fileName: string; location: string } | null;
   };
   editionStatus: keyof typeof SCHOOL_EDITION_LABELS;
+  publicEstimateRule?: {
+    source: "public_official_text";
+    officialId: string;
+    officialVersionId: string;
+    effectiveFrom: string;
+    analysisOnly: true;
+    ratePerThousand: number;
+    requiredEvent: "sale_notice_approval";
+    article: { path: string; contentHash: string; url: string };
+    transition: { path: string; contentHash: string; url: string };
+  };
   publicReference?: { officialVersionId: string; effectiveFrom: string; url: string; amendmentUrl: string };
   edition: {
     title: string;

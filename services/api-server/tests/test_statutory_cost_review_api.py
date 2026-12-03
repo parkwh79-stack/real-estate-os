@@ -8,6 +8,7 @@ from routers import projects
 from test_cash_flow_normalized_route import normalized_cash_flow  # noqa: F401
 from test_feasibility_review_authorization import analysis_authority  # noqa: F401
 from test_normalized_project_events import normalized_events  # noqa: F401
+from test_school_site_public_reference import official_viewer  # noqa: F401
 from use_cases.cash_flow_dependencies import financial_input_hash
 from use_cases.cash_flow_comparison import compare_cash_flow_runs
 
@@ -304,3 +305,82 @@ def test_reconciliation_rejects_incompatible_history_and_receipts(statutory_api,
     response = client.post(endpoint, json=payload)
     assert response.status_code == expected, response.text
     assert len(records) == count
+
+
+def test_school_charge_preview_binds_project_sources_without_saving(statutory_api, monkeypatch):
+    from use_cases import school_site_law_basis as law
+    from test_school_site_law_basis import ChargeLawRuntime
+
+    authority, client, saved, _base, _payload = statutory_api
+    event_archive = "c" * 64
+    authority.row["source_documents"].append({"archiveId": event_archive, "originalFileName": "분양공고 승인서.pdf"})
+    monkeypatch.setattr(law, "build_legal_intelligence_service", lambda **kwargs: ChargeLawRuntime())
+    before_project = deepcopy(authority.row)
+    before_runs = deepcopy(saved)
+    event = {"status": "actual", "kind": "sale_notice_approval", "eventDate": "2025-07-31",
+             "archiveId": event_archive, "location": "1쪽 최초 승인일"}
+    base_path = "/projects/p/statutory-cost-review"
+    basis_response = client.post(f"{base_path}/school-site-law-basis", json=event)
+    assert basis_response.status_code == 200, basis_response.text
+    basis = basis_response.json()
+    payload = {
+        "event": event, "expectedBasisHash": basis["basisHash"], "chargeableSalePriceKrw": 5_000_000_125,
+        "archiveId": ARCHIVE, "location": "2쪽 부과 대상 분양가", "confirmChargeableBasis": True,
+    }
+    endpoint = f"{base_path}/school-site-estimate"
+    assert client.post(endpoint, headers={"x-test-role": "viewer"}, json=payload).status_code == 403
+    assert client.post(endpoint, headers={"x-test-tenant": "tenant-b"}, json=payload).status_code == 404
+    assert client.post(endpoint, json={**payload, "archiveId": "d" * 64}).status_code == 422
+    assert client.post(endpoint, json={**payload, "confirmChargeableBasis": False}).status_code == 422
+    assert client.post(endpoint, json={**payload, "expectedBasisHash": "e" * 64}).status_code == 409
+
+    response = client.post(endpoint, json=payload)
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "private, no-store"
+    result = response.json()
+    assert result["status"] == "estimated"
+    assert result["estimatedAmountKrw"] == 20_000_001
+    assert result["ratePerThousand"] == 4
+    assert result["basis"] == basis
+    assert result["basis"]["event"]["sourceLocator"]["archiveId"] == event_archive
+    assert result["sourceLocator"] == {"archiveId": ARCHIVE, "fileName": "부담금 고지서.pdf", "location": "2쪽 부과 대상 분양가"}
+    assert authority.row == before_project
+    assert saved == before_runs
+
+
+def test_school_charge_public_rule_is_analysis_only_and_revalidated(statutory_api, official_viewer, monkeypatch):
+    from use_cases import school_site_law_basis as law
+
+    authority, client, saved, _base, _payload = statutory_api
+    before_project = deepcopy(authority.row)
+    before_runs = deepcopy(saved)
+    settings, _requests = official_viewer
+    monkeypatch.setattr(law, "_school_law_edition", lambda as_of: ("edition_not_in_corpus", None))
+    event = {"status": "assumed", "kind": "sale_notice_approval", "eventDate": "2025-07-31"}
+    base_path = "/projects/p/statutory-cost-review"
+    preview = client.post(f"{base_path}/school-site-law-basis", json=event)
+    assert preview.status_code == 200, preview.text
+    basis = preview.json()
+    assert basis["editionStatus"] == "edition_unconfirmed"
+    assert basis["edition"] is None and basis["applicability"] == "unknown"
+    rule = basis["publicEstimateRule"]
+    assert rule["source"] == "public_official_text" and rule["analysisOnly"]
+    assert "estimateRule" not in basis["publicReference"]
+    endpoint = f"{base_path}/school-site-estimate"
+    payload = {
+        "event": event, "expectedBasisHash": basis["basisHash"], "chargeableSalePriceKrw": 5_000_000_125,
+        "archiveId": ARCHIVE, "location": "2쪽 부과 대상 분양가", "confirmChargeableBasis": True,
+    }
+    result = client.post(endpoint, json=payload)
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "estimated"
+    assert result.json()["estimatedAmountKrw"] == 20_000_001
+
+    settings["charge_text"] = settings["charge_text"].replace("1천분의 4", "1천분의 8")
+    assert client.post(endpoint, json=payload).status_code == 409
+    revised = client.post(f"{base_path}/school-site-law-basis", json=event).json()
+    assert revised["basisHash"] != basis["basisHash"] and "publicEstimateRule" not in revised
+    blocked = client.post(endpoint, json={**payload, "expectedBasisHash": revised["basisHash"]}).json()
+    assert blocked["status"] == "provision_unverified"
+    assert blocked["estimatedAmountKrw"] is None
+    assert authority.row == before_project and saved == before_runs
