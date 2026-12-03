@@ -50,7 +50,10 @@ def _address_candidates(address: str) -> List[str]:
     return list(dict.fromkeys([c for c in candidates if c]))
 
 
-def resolve_address_to_parcel(address: str, *, environ: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+def resolve_address_to_parcel(
+    address: str, *, environ: Optional[Dict[str, str]] = None,
+    timeout: float = 8.0, max_address_candidates: int | None = None,
+) -> Dict[str, Any]:
     """Geocode an address and resolve its cadastral parcel (PNU + 공시지가 + center).
 
     Returns {status, pnu, center, officialLandPricePerSqm, officialLandPriceBaseYear,
@@ -64,17 +67,23 @@ def resolve_address_to_parcel(address: str, *, environ: Optional[Dict[str, str]]
 
     point = None
     geo_status = "geocode_failed"
-    for cand in _address_candidates(address):
-        point, gdiag = geocode_address(cand, environ=environ)
+    from use_cases.parcel_pnu_resolution import parcel_address_lookup_mismatch, representative_jibun_address
+
+    exact = representative_jibun_address(address)
+    # Never fall back to a neighborhood centroid for a known lot.
+    candidates = [exact[0]] if exact else _address_candidates(address)
+    for cand in candidates[:max_address_candidates]:
+        point, gdiag = geocode_address(cand, environ=environ, **({} if timeout == 8.0 else {"timeout": timeout}))
         geo_status = gdiag.get("status", "error")
         if point:
             break
     if not point:
         return {"status": geo_status or "geocode_failed"}
 
-    geometry, pdiag = fetch_parcel_by_point(point["lng"], point["lat"], environ=environ)
-    props = pdiag.get("properties") or {} if pdiag.get("status") == "resolved" else {}
-    pnu = (props.get("pnu") or "").strip() or None
+    geometry, pdiag = fetch_parcel_by_point(point["lng"], point["lat"], environ=environ, **({} if timeout == 8.0 else {"timeout": timeout}))
+    props = pdiag.get("properties") if pdiag.get("status") == "resolved" else None
+    props = props if isinstance(props, dict) else {}
+    pnu = str(props.get("pnu") or "").strip() or None
 
     jiga = props.get("jiga")
     try:
@@ -82,7 +91,7 @@ def resolve_address_to_parcel(address: str, *, environ: Optional[Dict[str, str]]
     except (TypeError, ValueError):
         jiga_val = None
 
-    return {
+    result = {
         "status": "resolved" if pnu else "parcel_unresolved",
         "pnu": pnu,
         "center": {"lng": point["lng"], "lat": point["lat"]},
@@ -92,9 +101,16 @@ def resolve_address_to_parcel(address: str, *, environ: Optional[Dict[str, str]]
         "lotNumber": props.get("jibun"),
         "landCategory": props.get("jimok") or props.get("dgm_nm"),
         "areaSqm": _to_float(props.get("parea") or props.get("area") or props.get("lndpcl_ar")),
+        "cadastralAddress": props.get("addr"),
         "addressFragment": props.get("addr") or props.get("jibun") or address,
         "geometry": geometry,
     }
+    if exact and pnu:
+        resolved_address, lot = exact
+        mismatch = parcel_address_lookup_mismatch({"lotNumber": lot}, resolved_address, result)
+        if mismatch:
+            return {"status": "parcel_mismatch", "reason": mismatch}
+    return result
 
 
 def _to_float(value: Any) -> float | None:
@@ -139,15 +155,24 @@ def finalize_project_intake_use_case(
     if not address:
         from use_cases.address_mining import mine_project_address
 
-        mined = mine_project_address(project_id, project)
+        mined = mine_project_address(project_id, project, representative_only=True)
         if mined:
             address = mined["address"]
             address_provenance = mined.get("provenance")
 
     parcel = resolve_address_to_parcel(address, environ=environ)
     persisted = False
+    if parcel.get("status") == "resolved" and land.get("pnu") and str(land["pnu"]).strip() != parcel.get("pnu"):
+        parcel = {"status": "parcel_mismatch", "reason": "conflicting_existing_pnu"}
     if parcel.get("status") == "resolved":
         land["address"] = land.get("address") or address
+        if address_provenance and address_provenance.get("sourceDocumentId"):
+            land["addressDocumentLocator"] = {
+                "sourceType": "document_page",
+                "sourceDocumentId": address_provenance["sourceDocumentId"],
+                "pageNumber": address_provenance["pageNumber"],
+                "reference": address,
+            }
         land["pnu"] = parcel["pnu"]
         if parcel.get("center"):
             land["center"] = parcel["center"]

@@ -1,10 +1,11 @@
 # PDF Print Layout QA
 
-Updated: 2026-05-12
+Updated: 2026-12-03
 
 ## Scope
 
-This checklist covers the `/report` Phase 11 PF review report page.
+This checklist covers report layout. `/report` is the sample entry; actual
+project review uses `/project/[id]/report` and its saved report/export context.
 
 ## Implemented Controls
 
@@ -43,14 +44,95 @@ The visual agent automatically scans every generated PDF document for layout ano
 *   **Approval Block Integrity:** Checks for the presence of the signature block (`결재` / `approval`) on the final page, raising a warning if it's missing or detached.
 *   **Empty Page Identification:** Counts block elements to detect stray blank pages or page-break policy failures.
 
-### 2. Pixel-Level Visual Regression
-The harness supports pixel-by-pixel rendering comparison against a certified approved baseline:
-1.  **Baseline Generation:** During the initial approved execution, the PDF pages are rasterized into high-resolution images (`baseline_*.png`) in the runtime baselines storage.
-2.  **Visual Comparer:** On subsequent runs (such as after system or style modifications), pages are re-rasterized and matched pixel-by-pixel against the references.
-3.  **Visual Layout Diff:** If changes exceed a 0.05% pixel-count threshold (protecting against sub-pixel anti-aliasing), a visual diff layout is generated (`diff_page_*.png`) highlighting modifications in bright red to aid the manual review.
+### 2. Saved PDF review and formal publication
 
-### 3. Execution in Test Suite
-Automated regression tests are fully integrated into our testing suite under `tests/test_visual_regression.py` and are checked alongside compiler and structural assertions.
+1. From an orchestration-bound report, select **발행용 PDF 준비**. The API renders
+   the existing stored report ID, version and sealed content. The candidate
+   becomes a protected export with its own ID, SHA-256 and A4 page count. A new
+   candidate without a matching reviewed reference shows **기준 검토 필요**.
+2. Download and inspect every page. The screen verifies the downloaded SHA-256
+   before enabling the review attestation. A verified human with project review
+   and report export permissions confirms the pages and records a reason. The
+   configured high-risk step-up policy applies. The server supplies reviewer
+   identity, time and scope.
+3. The reference receipt lives in create-only private object storage under
+   `report-publication/references/v1/`. It points to the saved source PDF and
+   includes the renderer revision and page hashes. Scope includes tenant,
+   project and applied template revision. Verification reads both the original
+   reviewed export and the current saved export, with the same values visible
+   after an API restart. The comparison normalizes the fixed report ID and
+   version fields only. Body text, individual digits, page dimensions and
+   raster content still affect the comparison. A changed layout needs its own
+   receipt. Storage errors or a missing or changed reference block approval.
+4. The existing PF approval route repeats business readiness checks and binds
+   the approved run to the checked PDF, its export ID and the reference receipt
+   hash. It compares the run again inside the PostgreSQL write transaction.
+   Publication repeats the evidence and PDF checks and binds the same proof to
+   the sealed decision package. The report transaction verifies its attached
+   file under lock. The official download serves those exact saved bytes and
+   supplies the SHA-256 response header. The approval and publication audit
+   entries document status separately from the PDF bytes.
+5. A published report uses its stored manifest when reopened or downloaded.
+   Earlier publication manifests retain their original contract. Existing
+   analysis drafts and non-final exports are available through their usual paths.
+
+The browser print checklist and `VisualQAAgent.run_visual_regression` remain
+available for local layout development. The local fixture directory does not
+participate in the formal publication gate.
+
+The operational acceptance run requires a real reviewer and project evidence
+for all claims relied on for the final decision. A layout receipt is part of
+that process; approval decisions still use the existing maker-checker workflow.
+
+The PDF writer now uses the correctly named `HYGothic-Medium` CID font and a
+FontDescriptor. A raw UTF-16 text-operator check had not caught the previous Korean
+glyph fallback; regression coverage now also extracts and renders text with PyMuPDF.
+The actual-source six-page comparison draft was visually checked after the fix.
+The UCS-2 writer uses a code-point label such as [U+20BB7] for supplementary
+characters and the unmapped multiplication X. It renders the won sign as KRW
+and the middle-dot separator as a slash for consistent display.
+These PDF display substitutions preserve following text and amounts across
+readers. The saved report and other export formats retain the source characters.
+The first line also reserves space for the Korean font ascender within the
+34 pt printable boundary. The permit-delay appendix derives pending dates and
+requested amounts for both cases from the frozen calculation used by Excel.
+This presentation leaves the sealed report body and the saved result unchanged.
+
+### 첫 실사업 발행 확인 순서
+
+1. 실제 사업의 기준안을 정한다. 보관 원본의 버전·시트·셀과 단위를 검토하고,
+   동일한 입력 버전에서 기준 계산을 저장한다. 대출금액·금리·상환순위는 약정서를
+   대조한다. 원본에 있는 계획값은 약정 증빙과 구분한다.
+2. 전 필지의 편입 범위, PNU, 기준연도 공시지가, 등기·권리제한, 취득·잔금 근거를
+   토지 원장과 대사한다. 토지이음 미리보기 결과에는 대표 필지와 공식 열람 출처가
+   표시된다. 이 결과만으로 전체 사업부지의 권원·담보·인허가를 확정하지 않는다.
+3. 정식 PF 실행을 저장하고, 실행 상세의 자료 품질·수치 대사·법률 근거·위험 검토
+   차단 사유를 확인한다. 발행 대상은 이 실행에 연결된 보고서다.
+4. 보고서와 PF 승인 화면을 오갈 때 링크가 같은 저장 실행과 보고서 버전을 열어야
+   한다. 요청한 ID를 조회할 수 없으면 안내를 표시하고, 사용자가 다른 실행이나
+   보고서를 직접 선택한다.
+5. 담당자는 발행용 PDF 전 페이지를 열어 원본·표·출처를 확인하고 검토를 기록한다.
+   요청자와 다른 권한 있는 승인 담당자가 PF를 승인한 뒤 발행한다. 공식 파일을
+   다시 내려받아 검토 때 기록한 SHA-256과 일치하는지 대조한다.
+
+운영 PostgreSQL에서 정식 PF 실행을 만드는 동기·백그라운드 요청은 권한 확인이 끝난
+서버 프로젝트 입력을 고정한다. 요청자와 테넌트는 인증된 실행 주체에서 기록한다.
+운영에서는 자료 접수와 정식 실행을 각각 진행한다. 법률 검토, 약정 대조, PDF 검토 및
+독립 승인 기준은 발행 단계에서 확인한다.
+
+보고서 화면에서 저장된 PF 실행이 없는 경우 자료 준비와 첫 심사 화면을 연다.
+보고서에 PF 실행이 연결돼 있으면 PDF 검증 전에도 그 실행의 심사 화면을 열고
+서버가 반환한 준비도 차단 항목을 확인할 수 있다. 해당 실행 상세를 불러오지 못하면
+선택 보고서는 계속 읽을 수 있고 재조회할 수 있다. 보고서에 연결된 실행을 확인한
+경우에 발행용 PDF 검증과 정식 발행 상태를 다룬다.
+
+### 3. Automated validation
+
+The candidate tests cover A4 rendering, a changed report number/version, a
+single changed amount and attachment tampering. The reference store tests
+cover restarts, identical retries, concurrent writes and tenant isolation. The
+publication tests cover first capture, human review, a remaining business
+blocker, stale run write, final approval and identical downloaded bytes.
 
 ---
 

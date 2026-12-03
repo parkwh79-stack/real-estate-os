@@ -1,6 +1,6 @@
 # Market Data Integration (실거래가 · 제휴 데이터)
 
-Updated: 2026-07-10
+Updated: 2026-12-03
 
 Live market data for the map and the Marketability Agent. Two **legitimate**
 sources — no scraping of proprietary listing sites (that would violate both the
@@ -72,6 +72,26 @@ coordinate, and the latest deal month. `/api/market/transactions?aggregate=true`
 returns `complexes`; the page toggles 개별/단지 (Naver-style complex markers —
 "중위 X만/평 · 단지명·N건") to cut visual noise from many individual pins.
 
+## 사업지 주변 시설
+
+`GET /projects/{id}/site-access?radius_m=500&focus_pnu=`는 현재 테넌트의
+프로젝트 조회 권한으로만 실행된다. 확인된 필지 경계 범위의 중앙점을 기준으로
+500m~1km 범위의 시설을 조회한다. 경계가 없는 단일 PNU는 VWorld가 같은 PNU의
+경계를 반환할 때만 조회한다. 일부 필지 위치만 있는 경우에는 PNU를 선택해
+해당 필지 경계의 검색 결과를 열 수 있다.
+
+- 카카오맵 무료 쿼터가 확인되고 유료 API가 비활성화된 앱의 전용 키를
+  `REALYTICS_SITE_ACCESS_KAKAO_FREE_KEY`에 연결한다. 역, 편의점·대형마트,
+  학교·문화·공공시설과 공원 검색으로 구성한다. 공원은 키워드에 일치하는
+  검색 표본이다. [카카오맵 REST API](https://developers.kakao.com/docs/ko/kakaomap/rest-api) · [카카오맵 이용 정책](https://developers.kakao.com/docs/ko/kakaomap/common)
+- 국토교통부 버스정류소정보 서비스에 이용 신청한 원본 키를
+  `REALYTICS_SITE_ACCESS_TAGO_KEY`에 연결한다. 반경 1km를 선택해도 정류소는
+  제공처 조회 범위인 500m 기준으로 표시한다. 방향별 시설 ID는 보존한다.
+  [TAGO 좌표기반 근접정류소](https://www.data.go.kr/data/15096280/standard.do?recommendDataYn=Y)
+- 지도·시장성 페이지의 버튼으로 요청한 결과만 화면에 보인다. 공급처 미설정,
+  조회 실패, 일부 검색 결과, 정상 응답 0건을 구분한다. 시설 검색 결과의
+  자동 저장·분양가 보정과 도보시간 산정은 제공하지 않는다.
+
 ## Keys (gitignored)
 
 - `DATA_GO_KR_API_KEY` (or `MOLIT_API_KEY`) — 국토부 실거래가. Separate from the
@@ -127,3 +147,11 @@ pricing judgement *and* that it was made against actual closed transactions.
   hydration so the Marketability Agent prices against live comparables automatically.
 - Geocode RTMS records (VWorld geocoder) to plot transaction markers on the map.
 - Finalize the Valuemap partner payload mapping once the API spec is provided.
+
+## 운영 시장성 연결 정리 (2026-11-05)
+
+운영 시장성 심화는 프로젝트 권한을 확인한 정규화 자료 조회를 사용한다. 보관 원본, 검토된 파싱값, 제공주체 미확인을 구분한다. 파일명이나 일반 비교사례 분류만으로 시행사·매각 주관사·제휴사로 추정하지 않는다. 원본은 파싱값의 출처와 연결하고, 가격 비교에는 확인된 값만 사용한다.
+
+분양속도 근거가 없으면 흡수율과 완판 예상 기간을 산정 전으로 표시한다. 계획용 가정이 있는 기존 결과는 접힌 참고 영역에서 근거 구분과 함께 표시한다. 금액·비율은 정수로 표시하고 계산값은 보존한다.
+
+공개 실거래는 사용자가 조회를 누르면 별도로 요청한다. 단일 확인 지역과 지원 상품유형이 필요하며 혼합용도·생활숙박시설을 아파트로 대체 조회하지 않는다. 운영 화면 조회 전용 연결로 최근 한 달 최대 30건을 읽고 요약을 반환한다. 거래 원문과 조회 요약은 저장하지 않는다. 자동 분석 근거용 키·플래그는 별도 설정이며 이 화면의 조회로 활성화하지 않는다. 누락 입력, 연결 불가, 조회 실패, 정상 0건을 구분한다.

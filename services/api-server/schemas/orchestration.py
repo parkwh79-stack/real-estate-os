@@ -274,6 +274,7 @@ class AgentPodRun(BaseModel):
     pod_key: str = Field(..., alias="podKey")
     status: Literal["planned", "running", "completed", "blocked", "failed", "needs_recalculation"] = "planned"
     progress_percent: int = Field(0, ge=0, le=100, alias="progressPercent")
+    attempted: bool = False
     artifact_keys: List[str] = Field(default_factory=list, alias="artifactKeys")
     pod_ai_review_ids: List[str] = Field(default_factory=list, alias="podAiReviewIds")
     handoff_ids: List[str] = Field(default_factory=list, alias="handoffIds")
@@ -340,6 +341,9 @@ class ChiefDealOrchestrationPlan(BaseModel):
     project_id: Optional[str] = Field(None, alias="projectId")
     analysis_purpose: Optional[str] = Field(None, alias="analysisPurpose")
     shared_deal_state_graph: SharedDealStateGraph = Field(..., alias="sharedDealStateGraph")
+    preflight_input_revision: Optional[str] = Field(
+        None, alias="preflightInputRevision", pattern=r"^[0-9a-f]{64}$",
+    )
     task_graph: Dict[str, Any] = Field(default_factory=dict, alias="taskGraph")
     agent_pods: List[AgentPodPlan] = Field(default_factory=list, alias="agentPods")
     pod_runs: List[AgentPodRun] = Field(default_factory=list, alias="podRuns")
