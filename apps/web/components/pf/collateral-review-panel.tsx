@@ -23,6 +23,14 @@ type Review = {
   }[];
 };
 type Preview = Review & { previousReviewHash: string | null };
+type AppraisalOnlyReview = {
+  schemaVersion: "realytics-collateral-review-v1";
+  status: "appraisal_only";
+  appraisal: DocumentBasis;
+  rows: { pnu: string; ledgerStatus: keyof typeof LEDGER_LABEL; inAppraisal: true }[];
+  analysisOnly: true;
+  reportEligible: false;
+};
 type Workspace = { documents: ArchiveOption[]; saved: Review | null; isCurrent: boolean | null };
 type DocumentDraft = { archiveId: string; location: string; pnus: string };
 type AppraisalDraft = DocumentDraft & { valuationDate: string; amount: string };
@@ -59,22 +67,29 @@ function ArchiveLink({ projectId, source, children }: {
 }
 
 function ReviewResult({ projectId, result, title, stale = false }: {
-  projectId: string; result: Review; title: string; stale?: boolean;
+  projectId: string; result: Review | AppraisalOnlyReview; title: string; stale?: boolean;
 }) {
-  const appraised = result.appraisal.amountKrw;
+  const appraisalOnly = result.status === "appraisal_only";
+  const appraised = appraisalOnly ? null : result.appraisal.amountKrw;
+  const sources = appraisalOnly
+    ? [["감정평가서", result.appraisal]] as const
+    : [["대주 담보목록", result.lender], ["감정평가서", result.appraisal]] as const;
   return (
     <section className="space-y-3 rounded-lg border border-slate-200 p-4 dark:border-slate-700" aria-label={title}>
       <div className="flex flex-wrap items-center gap-3">
         <h3 className="font-bold">{title}</h3>
         <span className="rounded-md bg-slate-100 px-2 py-1 text-xs font-semibold dark:bg-slate-800">
-          {stale ? "다시 대사 필요" : result.status === "matched" ? "담보 필지 일치" : "필지 보완 필요"}
+          {appraisalOnly ? "감정평가 범위만 확인" : stale ? "다시 대사 필요" : result.status === "matched" ? "담보 필지 일치" : "필지 보완 필요"}
         </span>
       </div>
       {stale ? <p className="text-sm text-amber-800 dark:text-amber-200">
         저장 이후 근거가 변경되었습니다. 최신 자료로 다시 대사하세요.
       </p> : null}
+      {appraisalOnly ? <p className="text-sm text-slate-600 dark:text-slate-300">
+        이 결과는 감정평가 대상의 화면용 검토입니다. 대주 목록 확인 후 전체 대사를 진행하세요.
+      </p> : null}
       <dl className="grid gap-2 text-sm md:grid-cols-2">
-        {([["대주 담보목록", result.lender], ["감정평가서", result.appraisal]] as const).map(([label, source]) => (
+        {sources.map(([label, source]) => (
           <div key={label}>
             <dt className="font-semibold">{label}</dt>
             <dd className="break-words text-slate-600 dark:text-slate-300">
@@ -83,14 +98,17 @@ function ReviewResult({ projectId, result, title, stale = false }: {
             </dd>
           </div>
         ))}
-        <div>
+        {appraisalOnly ? <div>
+          <dt className="font-semibold">대주 담보목록</dt>
+          <dd>확인 대기</dd>
+        </div> : <><div>
           <dt className="font-semibold">평가 기준일</dt>
           <dd>{result.appraisal.valuationDate}</dd>
         </div>
         <div>
           <dt className="font-semibold">평가서 기재 금액</dt>
           <dd>{appraised == null ? "미입력" : appraised.toLocaleString("ko-KR") + "원"}</dd>
-        </div>
+        </div></>}
       </dl>
       <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="필지 대사표">
         <table className="w-full min-w-[29rem] text-left text-sm">
@@ -107,7 +125,7 @@ function ReviewResult({ projectId, result, title, stale = false }: {
               <tr key={row.pnu}>
                 <th scope="row" className="whitespace-nowrap p-2 font-mono font-medium">{row.pnu}</th>
                 <td className="p-2">{LEDGER_LABEL[row.ledgerStatus] ?? "미확인"}</td>
-                <td className="p-2">{row.inLender ? "기재" : "누락"}</td>
+                <td className="p-2">{appraisalOnly ? "확인 대기" : "inLender" in row && row.inLender ? "기재" : "누락"}</td>
                 <td className="p-2">{row.inAppraisal ? "기재" : "누락"}</td>
               </tr>
             ))}
@@ -156,6 +174,9 @@ export function CollateralReviewPanel({ projectId, artifactReview }: { projectId
   const [lender, setLender] = useState<DocumentDraft>(EMPTY_DOCUMENT);
   const [appraisal, setAppraisal] = useState<AppraisalDraft>({ ...EMPTY_DOCUMENT, valuationDate: "", amount: "" });
   const [preview, setPreview] = useState<{ input: ReviewInput; result: Preview } | null>(null);
+  const [appraisalPreview, setAppraisalPreview] = useState<AppraisalOnlyReview | null>(null);
+  const [mode, setMode] = useState<"full" | "appraisal_only">("full");
+  const modeName = useId();
   const [busy, setBusy] = useState<"load" | "preview" | "save" | null>("load");
   const [error, setError] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState(false);
@@ -192,6 +213,7 @@ export function CollateralReviewPanel({ projectId, artifactReview }: { projectId
 
   function clearPreview() {
     setPreview(null);
+    setAppraisalPreview(null);
     setSaveNotice(false);
     setError(null);
   }
@@ -201,6 +223,26 @@ export function CollateralReviewPanel({ projectId, artifactReview }: { projectId
     clearPreview();
     setBusy("preview");
     try {
+      if (mode === "appraisal_only") {
+        const selectedAppraisal = documentInput(appraisal, "감정평가서");
+        const response = await fetch(path + "/preview", {
+          method: "POST", headers: { ...authHeaders("web"), "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "appraisal_only", appraisal: selectedAppraisal }),
+        });
+        if (!response.ok) throw new Error(await backendErrorMessageForResponse(response, { action: "감정평가 범위 확인" }));
+        const result = await response.json() as AppraisalOnlyReview | null;
+        if (!result || result.schemaVersion !== "realytics-collateral-review-v1" || result.status !== "appraisal_only"
+          || result.analysisOnly !== true || result.reportEligible !== false
+          || result.appraisal?.archiveId !== selectedAppraisal.archiveId || result.appraisal.location !== selectedAppraisal.location
+          || !result.appraisal.fileName || !Array.isArray(result.appraisal.pnus) || !Array.isArray(result.rows)
+          || JSON.stringify([...result.appraisal.pnus].sort()) !== JSON.stringify([...selectedAppraisal.pnus].sort())
+          || JSON.stringify(result.rows.map((row) => row.pnu).sort()) !== JSON.stringify([...selectedAppraisal.pnus].sort())
+          || result.rows.some((row) => row.inAppraisal !== true || !Object.hasOwn(LEDGER_LABEL, row.ledgerStatus))) {
+          throw new Error("요청한 감정평가서의 원본·필지 범위와 서버 응답이 일치하지 않습니다. 다시 확인해 주세요.");
+        }
+        setAppraisalPreview(result);
+        return;
+      }
       const amount = appraisal.amount.trim();
       const amountKrw = amount ? Number(amount.replaceAll(",", "")) : undefined;
       if (amountKrw !== undefined && (!/^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(amount) ||
@@ -260,12 +302,13 @@ export function CollateralReviewPanel({ projectId, artifactReview }: { projectId
     && usedReview?.reviewHash === workspace.saved.reviewHash && usedReview.status === workspace.saved.status;
 
   return (
-    <section className="space-y-4 rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+    <section id="collateral-review" className="scroll-mt-6 space-y-4 rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
       <div>
         <h2 className="text-lg font-bold">담보 필지 대사</h2>
         <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
-          대주 담보목록과 감정평가서에 기재된 PNU를 토지 원장과 비교합니다. 저장한 결과는 PF 검토용 근거입니다.
+          대주 담보목록·감정평가서의 대상 필지를 PNU로 토지 원장과 비교합니다. 저장한 전체 대사 결과는 PF 검토용 근거입니다.
         </p>
+        <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">대주 목록이 아직 없으면 감정평가 범위만 먼저 확인할 수 있습니다. 대표 필지의 주소 확인은 전체 담보 범위의 확인과 구분합니다.</p>
       </div>
       {busy === "load" ? <p role="status" className="text-sm text-slate-600 dark:text-slate-300">담보 근거를 불러오는 중입니다.</p> : null}
       {error ? <div role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
@@ -290,12 +333,22 @@ export function CollateralReviewPanel({ projectId, artifactReview }: { projectId
         <details className="rounded-lg border border-slate-200 p-3 dark:border-slate-700">
           <summary className="cursor-pointer text-sm font-bold">담보 대사 입력</summary>
           <form className="mt-3 space-y-4" onSubmit={handlePreview}>
+            <fieldset disabled={busy !== null} className="flex flex-wrap gap-x-5 gap-y-2 text-sm">
+              <legend className="mb-2 font-semibold">확인 범위</legend>
+              <label className="flex items-center gap-2">
+                <input type="radio" name={modeName} checked={mode === "full"} onChange={() => { clearPreview(); setMode("full"); }} />대주·감정평가 전체 대사
+              </label>
+              <label className="flex items-center gap-2">
+                <input type="radio" name={modeName} checked={mode === "appraisal_only"} onChange={() => { clearPreview(); setMode("appraisal_only"); }} />감정평가 범위만 확인
+              </label>
+            </fieldset>
+            {mode === "appraisal_only" ? <p className="text-sm text-slate-600 dark:text-slate-300">감정평가서에 기재된 지번을 확인한 뒤 대조할 PNU와 원본 위치를 입력하세요. 결과는 화면에서만 확인합니다.</p> : null}
             <fieldset disabled={busy !== null} className="grid min-w-0 gap-3 lg:grid-cols-2">
-              <EvidenceFields projectId={projectId} title="대주 담보목록" documents={workspace.documents} value={lender}
-                onChange={(value) => { clearPreview(); setLender(value); }} />
+              {mode === "full" ? <EvidenceFields projectId={projectId} title="대주 담보목록" documents={workspace.documents} value={lender}
+                onChange={(value) => { clearPreview(); setLender(value); }} /> : null}
               <EvidenceFields projectId={projectId} title="감정평가서" documents={workspace.documents} value={appraisal}
                 onChange={(value) => { clearPreview(); setAppraisal(value); }}>
-                <div className="grid gap-3 sm:grid-cols-2">
+                {mode === "full" ? <div className="grid gap-3 sm:grid-cols-2">
                   <label className="block text-sm font-medium">평가 기준일
                     <input className={FIELD} required type="date" value={appraisal.valuationDate}
                       onChange={(event) => { clearPreview(); setAppraisal({ ...appraisal, valuationDate: event.target.value }); }} />
@@ -304,14 +357,17 @@ export function CollateralReviewPanel({ projectId, artifactReview }: { projectId
                     <input className={FIELD} inputMode="numeric" value={appraisal.amount}
                       onChange={(event) => { clearPreview(); setAppraisal({ ...appraisal, amount: event.target.value }); }} />
                   </label>
-                </div>
+                </div> : null}
               </EvidenceFields>
             </fieldset>
             <button type="submit" disabled={busy !== null}
               className="rounded-lg border border-indigo-200 px-4 py-2 text-sm font-bold text-indigo-700 disabled:opacity-50 dark:border-indigo-800 dark:text-indigo-300">
-              {busy === "preview" ? "대사 중…" : "필지 대사 미리보기"}
+              {busy === "preview" ? "대사 중…" : mode === "appraisal_only" ? "감정평가 범위 미리보기" : "필지 대사 미리보기"}
             </button>
           </form>
+          {appraisalPreview ? <div className="mt-4">
+            <ReviewResult projectId={projectId} result={appraisalPreview} title="감정평가 범위 미리보기" />
+          </div> : null}
           {preview ? <div className="mt-4 space-y-3">
             <ReviewResult projectId={projectId} result={preview.result} title="담보 대사 미리보기" />
             <button type="button" onClick={() => void save()} disabled={busy !== null}

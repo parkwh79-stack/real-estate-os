@@ -60,6 +60,13 @@ class CollateralReviewSelection(BaseModel):
         return self
 
 
+class CollateralAppraisalPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    mode: Literal["appraisal_only"]
+    appraisal: CollateralSourceSelection
+
+
 class CollateralReviewSave(CollateralReviewSelection):
     expectedReviewHash: _SHA256
     previousReviewHash: _SHA256 | None
@@ -118,6 +125,26 @@ def build_collateral_review(project: dict, selection: CollateralReviewSelection,
     basis = json.dumps({**review, "projectId": _project_id(project)},
                        sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return {**review, "reviewHash": sha256(basis.encode("utf-8")).hexdigest()}
+
+
+def build_appraisal_scope_preview(
+    project: dict, selection: CollateralAppraisalPreview, sources: dict[str, dict],
+) -> dict:
+    """Compare the selected appraisal scope with the ledger before receiving the lender list."""
+    appraisal = _source_evidence(selection.appraisal, sources)
+    pnus = selection.appraisal.pnus
+    ledger = _ledger_scope(project, set(pnus))
+    return {
+        "schemaVersion": COLLATERAL_REVIEW_VERSION,
+        "status": "appraisal_only",
+        "appraisal": appraisal,
+        "rows": [
+            {"pnu": pnu, "ledgerStatus": ledger.get(pnu, "unlisted"), "inAppraisal": True}
+            for pnu in pnus
+        ],
+        "analysisOnly": True,
+        "reportEligible": False,
+    }
 
 
 def is_collateral_review_current(project: dict, saved: dict) -> bool:

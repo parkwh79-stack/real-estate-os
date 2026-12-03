@@ -562,6 +562,9 @@ export default function LandAnalysisPage() {
                 {running === "pod" && !preview ? (
                   <button type="button" onClick={pauseLandPod} className={actionClass(false)}>필지 조회 중지</button>
                 ) : null}
+                <Link href={`${projectWorkspaceHref(projectId, "pf-structure", activeTrack)}#collateral-review`} className={actionClass(false)}>
+                  감정평가·담보 범위 확인
+                </Link>
               </div>
             </div>
             <dl className="grid grid-cols-2 gap-x-4 gap-y-3 border-t border-re-border bg-re-subtle px-4 py-3 sm:flex sm:flex-wrap sm:gap-x-8 sm:px-5">

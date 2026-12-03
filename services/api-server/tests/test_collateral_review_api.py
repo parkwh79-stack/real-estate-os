@@ -106,6 +106,37 @@ def test_collateral_review_checks_authority_saves_reopens_and_rechecks_sources(c
     assert authority.row["collateralReview"] == review
 
 
+def test_appraisal_scope_preview_checks_archive_and_ledger_without_saving(collateral_project):
+    authority, events, client, available = collateral_project
+    unlisted = "1111010100100030000"
+    original = deepcopy(authority.row)
+    selection = {
+        "mode": "appraisal_only",
+        "appraisal": {"archiveId": APPRAISAL, "location": "9~10쪽 감정평가명세표", "pnus": [unlisted, OTHER_PNU, PNU]},
+    }
+    assert client.post(URL + "/preview", json=selection, headers={"x-test-role": "viewer"}).status_code == 403
+    assert client.post(URL + "/preview", json=selection, headers={"x-test-tenant": "tenant-b"}).status_code == 404
+    response = client.post(URL + "/preview", json=selection)
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "private, no-store"
+    result = response.json()
+    assert result["status"] == "appraisal_only"
+    assert result["appraisal"]["fileName"] == "감정평가서.pdf"
+    assert result["analysisOnly"] is True and result["reportEligible"] is False
+    assert result["rows"] == [
+        {"pnu": PNU, "ledgerStatus": "included", "inAppraisal": True},
+        {"pnu": OTHER_PNU, "ledgerStatus": "excluded", "inAppraisal": True},
+        {"pnu": unlisted, "ledgerStatus": "unlisted", "inAppraisal": True},
+    ]
+    assert {"reviewHash", "previousReviewHash", "lender"}.isdisjoint(result)
+    assert client.put(URL, json=selection).status_code == 422
+    assert client.get(URL).json()["saved"] is None
+
+    available.remove(APPRAISAL)
+    assert client.post(URL + "/preview", json=selection).status_code == 422
+    assert authority.row == original and events == []
+
+
 def test_same_preview_cannot_replace_a_concurrent_different_review(collateral_project):
     authority, _events, client, _available = collateral_project
     original = _selection()

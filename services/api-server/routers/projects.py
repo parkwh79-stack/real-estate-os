@@ -200,8 +200,10 @@ from use_cases.feasibility_workbook_llm import (
 )
 from use_cases.collateral_review import (
     COLLATERAL_REVIEW_VERSION,
+    CollateralAppraisalPreview,
     CollateralReviewSave,
     CollateralReviewSelection,
+    build_appraisal_scope_preview,
     build_collateral_review,
     is_collateral_review_current,
 )
@@ -3709,13 +3711,17 @@ def _build_project_collateral_review(project_id: str, project: dict, selection: 
 
 @router.post("/{project_id}/collateral-review/preview")
 def preview_project_collateral_review(
-    project_id: str, request: Request, response: Response, selection: CollateralReviewSelection,
+    project_id: str, request: Request, response: Response,
+    selection: CollateralReviewSelection | CollateralAppraisalPreview,
 ):
     authorize_request(request, "project:analyze")
     project = authoritative_project(project_id, request)
     enforce_project_tenant_scope(request, project)
-    review = _build_project_collateral_review(project_id, project, selection)
     response.headers["Cache-Control"] = "private, no-store"
+    if isinstance(selection, CollateralAppraisalPreview):
+        sources = _project_archive_sources(project_id, project, {selection.appraisal.archiveId})
+        return build_appraisal_scope_preview(project, selection, sources)
+    review = _build_project_collateral_review(project_id, project, selection)
     return {**review, "previousReviewHash": (project.get("collateralReview") or {}).get("reviewHash")}
 
 
