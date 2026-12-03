@@ -16,10 +16,9 @@ import {
   type ChiefPreflightMemory, type ChiefPreflightMaterial,
 } from "../../lib/chief-deal-orchestration";
 import { TRACK_LABELS } from "../../lib/workflow-track";
-import type { ApprovalReadiness, ChiefDealOrchestrationPlan, PodKey } from "./chief-deal-room-map";
+import type { ApprovalReadiness, ChiefDealOrchestrationPlan, ChiefReanalysisResult, PodKey } from "./chief-deal-room-map";
 import styles from "./chief-deal-room-workspace.module.css";
 
-type Plan = ChiefDealOrchestrationPlan & { preflightInputRevision?: string };
 type PreflightMaterial = ChiefPreflightMaterial;
 
 type TaskGroup = { title: string; path: string; action: string; items: PreflightMaterial[] };
@@ -94,21 +93,64 @@ function approvalSummary(readiness: ApprovalReadiness) {
   return gate.pass === true && isNormalizedLegalEvidenceApprovalEligible(gate) ? "승인 준비 검토 통과" : "추가 확인 필요";
 }
 
+const runIssueLabels: Record<string, string> = {
+  pod_input_validation_failed: "이 검토에 필요한 자료나 선행 검토를 확인해 주세요.",
+  pod_execution_failed: "검토 실행을 마치지 못했습니다. 관련 화면에서 다시 확인해 주세요.",
+  pod_evidence_authority_unavailable: "저장된 증빙을 불러오지 못했습니다. 관련 화면에서 연결 상태를 확인해 주세요.",
+};
+
+function runIssue(code?: string) {
+  return code ? runIssueLabels[code] ?? "관련 화면에서 검토 상태와 필요한 자료를 확인해 주세요." : null;
+}
+
+export function ReanalysisResultNotice({ result }: { result: ChiefReanalysisResult }) {
+  const counts = [
+    { label: "해제", items: result.newlyUnblocked },
+    { label: "보완 필요", items: result.stillBlocked },
+    { label: "실패", items: result.failedPods },
+    { label: "재계산 대기", items: result.pendingRecalculation },
+    { label: "결과 대기", items: result.awaitingResult },
+    { label: "검토 대기", items: result.awaitingReview },
+  ];
+  const complete = result.cascadeComplete === true && counts.slice(1).every(({ items }) => !items?.length);
+  const noWork = result.reason === "no_prior_analysis"
+    ? "이전 분석 이력이 아직 없습니다."
+    : "변경된 근거나 다시 검토할 항목이 없습니다.";
+  return <section aria-label="재분석 결과" className={styles.panel + " p-4 sm:p-5"}>
+    <h3 className="text-base font-bold text-re-text">{result.triggered ? complete ? "재분석 완료" : "재분석 후 확인 필요" : "재분석할 항목 없음"}</h3>
+    {result.triggered ? <>
+      <p className="mt-1 flex flex-wrap gap-x-3 text-sm text-re-secondary">
+        <span>재검토 {result.rerunCount ?? 0}회</span>
+        {result.reusedCount ? <span>기존 결과 재사용 {result.reusedCount}회</span> : null}
+      </p>
+      <dl className="mt-3 grid grid-cols-2 gap-2 text-sm sm:grid-cols-3">
+        {counts.map(({ label, items }) => <div key={label} className="min-w-0 rounded-lg bg-re-subtle p-2">
+          <dt className="text-xs text-re-secondary">{label}</dt>
+          <dd className="font-bold text-re-text">{items?.length ?? 0}개</dd>
+          {items?.length ? <dd className="break-words text-xs text-re-secondary">{items.map((key) => podLabels[key]?.title).filter(Boolean).join(" · ")}</dd> : null}
+        </div>)}
+      </dl>
+    </> : <p className="mt-1 text-sm text-re-secondary">{noWork}</p>}
+  </section>;
+}
+
 const primaryButton = "inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-white px-4 py-2 text-sm font-bold text-slate-950 shadow-lg shadow-slate-950/20 transition-colors hover:bg-cyan-50 disabled:cursor-not-allowed disabled:opacity-60";
 const secondaryButton = "inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-re-border bg-re-surface px-3 py-2 text-sm font-semibold text-re-text transition-colors hover:border-re-border-strong hover:bg-re-subtle disabled:cursor-not-allowed disabled:opacity-60";
 
 export function ChiefDealRoomWorkspace({
-  projectId, plan, loading, error, readiness, executing, canAnalyze, onRefresh, onRun,
+  projectId, plan, loading, error, readiness, executing, canAnalyze, reanalysis, onRefresh, onRun, onReanalyze,
 }: {
   projectId: string;
-  plan: Plan | null;
+  plan: ChiefDealOrchestrationPlan | null;
   loading: boolean;
   error: string | null;
   readiness: ApprovalReadiness;
   executing: boolean;
   canAnalyze: boolean;
+  reanalysis: ChiefReanalysisResult | null;
   onRefresh: () => void;
   onRun: () => void;
+  onReanalyze: () => void;
 }) {
   const details = useRef<HTMLDialogElement>(null);
   const detailsTitleId = useId();
@@ -227,14 +269,12 @@ export function ChiefDealRoomWorkspace({
     onRefresh();
   }
 
-  function startAnalysis() {
-    onRun();
-  }
-
-  const loopFinished = Boolean(preflight && !preflightError && !preflightBusy
-    && ["stable", "needs_material"].includes(preflight.reviewLoop.status));
-  const missing = loopFinished ? preflight?.materialRequests ?? [] : [];
-  const groups = taskGroups(missing);
+  const loop = preflight?.reviewLoop;
+  const preflightSettled = Boolean(loop && !preflightError && !preflightBusy);
+  const loopFinished = preflightSettled && (loop?.status === "stable" || loop?.status === "needs_material");
+  const availableAnalysis = preflightSettled && loop?.status === "retry_needed"
+    && loop.canRunAvailablePods === true && loop.pendingPodKeys.length === 0;
+  const canUsePreflight = loopFinished || availableAnalysis;
 
   const pods = new Set<PodKey>();
   const order = plan?.taskGraph?.recommendedRunOrder;
@@ -249,19 +289,36 @@ export function ChiefDealRoomWorkspace({
     }
   }
   const runs = new Map(plan?.podRuns?.map((row) => [row.podKey, row]));
-  const summaryRows = new Map(plan?.runAllSummary?.rows?.map((row) => [row.podKey, row]));
+  const summary = plan?.runAllSummary;
+  const summaryRows = new Map(summary?.rows?.map((row) => [row.podKey, row]));
+  const hasAnalysis = Boolean(summary || reanalysis?.triggered || plan?.podRuns?.some((run) =>
+    run.attempted || run.status === "completed" || run.status === "failed" || run.status === "needs_recalculation"));
+  const serverMaterials = plan?.sharedDealStateGraph?.missingInputRegister ?? [];
+  const preflightMaterials = preflight?.materialRequests ?? [];
+  const missingById = new Map<string, PreflightMaterial>();
+  if (canUsePreflight) {
+    for (const item of serverMaterials) {
+      if (item.severity === "blocking" && (hasAnalysis || item.requiredFor?.includes("all_pods"))) {
+        missingById.set(item.itemId, item);
+      }
+    }
+    for (const item of preflightMaterials) missingById.set(item.itemId, item);
+  }
+  const missing = [...missingById.values()];
+  const groups = taskGroups(missing);
   const phases = [...pods].map((key) => {
     const related = missing.filter((item) => item.requiredFor?.some((target) => target === key || target === "all_pods"));
-    const run = runs.get(key)?.status;
-    const result = summaryRows.get(key)?.status;
-    const state = result === "blocked" || result === "failed" || result === "needs_recalculation"
-      ? result : run ?? result ?? "planned";
+    const run = runs.get(key);
+    const result = summaryRows.get(key);
+    const state = run?.status ?? result?.status ?? "planned";
     const blocked = related.some((item) => item.severity === "blocking");
     return {
       key,
       related,
       prepared: preflight?.pods.find((pod) => pod.podKey === key),
       state: blocked && state === "planned" ? "blocked" as const : state,
+      issue: !reanalysis && result?.status === state ? runIssue(result.error) : null,
+      handoffCount: run?.handoffIds?.length ?? 0,
     };
   });
   const completed = phases.filter((phase) => phase.state === "completed").length;
@@ -269,17 +326,21 @@ export function ChiefDealRoomWorkspace({
   const executionFailed = phases.some((phase) => phase.state === "failed");
   const activeRun = executing || phases.some((phase) => phase.state === "running");
   const next = groups[0];
-  const hardGate = missing.some((item) => item.severity === "blocking" && item.requiredFor?.includes("all_pods"));
-  const canRun = Boolean(plan) && canAnalyze && !hardGate && !activeRun && !loading && !error && !preflightBusy && loopFinished;
+  const hardGate = [...preflightMaterials, ...serverMaterials].some((item) =>
+    item.severity === "blocking" && item.requiredFor?.includes("all_pods"));
+  const canRun = Boolean(plan) && canAnalyze && !hardGate && !activeRun && !loading && !error && canUsePreflight;
   const selectedPhase = phases.find(({ key }) => key === selected);
-  const needsRetry = preflight?.reviewLoop.status === "retry_needed";
-  const needsContinuation = preflight?.reviewLoop.status === "limit_reached" && preflight.reviewLoop.canContinue;
-  const limitReached = preflight?.reviewLoop.status === "limit_reached" && !preflight.reviewLoop.canContinue;
+  const needsRetry = loop?.status === "retry_needed" && loop.canRetryFailed !== false;
+  const needsContinuation = loop?.status === "limit_reached" && loop.canContinue;
+  const limitReached = (loop?.status === "limit_reached" && !loop.canContinue) || (loop?.status === "retry_needed" && !needsRetry);
+  const analysisLabel = hasAnalysis ? "새 자료 반영 재분석" : availableAnalysis ? "가능한 분석 시작" : "분석 시작";
+  const runAnalysis = hasAnalysis ? onReanalyze : onRun;
   const title = loading ? "프로젝트 상태 확인 중"
     : !plan ? "검토 상태를 불러올 수 없습니다"
     : preflightBusy ? "각 검토가 자료를 확인하고 있습니다"
     : activeRun ? "분석을 진행하고 있습니다"
     : preflightError ? "자동 확인을 완료하지 못했습니다"
+    : availableAnalysis ? hardGate ? "필수 원본 자료를 먼저 확인하세요" : "확인된 자료로 분석을 진행할 수 있습니다"
     : needsRetry ? "다시 확인할 검토가 있습니다"
     : needsContinuation ? "진행 중인 확인을 이어가세요"
     : limitReached ? "자동 확인 범위에 도달했습니다"
@@ -294,6 +355,8 @@ export function ChiefDealRoomWorkspace({
     : preflightBusy ? "각 영역의 에이전트가 자료를 검토하고 필요한 결과를 서로 전달합니다."
     : activeRun ? "결과가 도착하면 아래 검토 현황에 반영됩니다."
     : preflightError ? "요청 연결 상태를 확인한 뒤 자동 확인을 다시 실행해 주세요."
+    : availableAnalysis ? hardGate ? "공통 검토에 필요한 원본을 확인한 뒤 분석할 수 있습니다."
+      : "일부 공개자료를 불러오지 못했습니다. 저장된 자료로 가능한 검토를 진행할 수 있습니다."
     : needsRetry ? "확인 중 실패한 영역을 다시 시도할 수 있습니다."
     : needsContinuation ? "확인한 결과를 유지하며 남은 영역을 이어서 검토합니다."
     : limitReached ? "아래에서 확인한 범위와 아직 검토가 남은 영역을 확인해 주세요."
@@ -321,7 +384,7 @@ export function ChiefDealRoomWorkspace({
                   <Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />
                   {loading ? "검토 상태 확인 중" : preflightBusy ? "사전 검토 중" : "분석 중"}
                 </span>
-              ) : plan && canAnalyze && (!loopFinished || preflightError) && !limitReached ? (
+              ) : plan && canAnalyze && !canUsePreflight && !limitReached && !error ? (
                 <button
                   type="button"
                   onClick={() => void startPreflight(needsRetry)}
@@ -335,8 +398,8 @@ export function ChiefDealRoomWorkspace({
                 <ProjectWorkspaceLink projectId={projectId} path={next.path} className={primaryButton}>
                   {next.action}<ArrowRight className="h-4 w-4" aria-hidden="true" />
                 </ProjectWorkspaceLink>
-              ) : canRun && completed === 0 && !executionFailed && blockedCount === 0 ? (
-                <button type="button" onClick={startAnalysis} className={primaryButton}>분석 시작 <ArrowRight className="h-4 w-4" aria-hidden="true" /></button>
+              ) : canRun && !hasAnalysis ? (
+                <button type="button" onClick={runAnalysis} className={primaryButton}>{analysisLabel} <ArrowRight className="h-4 w-4" aria-hidden="true" /></button>
               ) : completed ? (
                 <a href="#deal-review-progress" className={primaryButton}>검토 현황 보기 <ArrowRight className="h-4 w-4" aria-hidden="true" /></a>
               ) : (
@@ -348,7 +411,7 @@ export function ChiefDealRoomWorkspace({
             <p className="text-xs font-semibold text-cyan-100">검토 요약</p>
             <dl className="mt-3 grid grid-cols-2 gap-3">
               <div><dt className="text-xs text-slate-200">분석 완료 영역</dt><dd className="mt-1 text-2xl font-semibold text-white">{plan && phases.length ? completed + " / " + phases.length : "—"}</dd></div>
-              <div><dt className="text-xs text-slate-200">확인·보완 항목</dt><dd className="mt-1 text-2xl font-semibold text-white">{loopFinished ? missing.length + "건" : "확인 중"}</dd></div>
+              <div><dt className="text-xs text-slate-200">확인·보완 항목</dt><dd className="mt-1 text-2xl font-semibold text-white">{canUsePreflight ? missing.length + "건" : "확인 중"}</dd></div>
             </dl>
             <p className="mt-3 border-t border-white/20 pt-3 text-sm text-slate-100">승인 준비 <span className="ml-1 font-semibold">{approvalSummary(readiness)}</span></p>
           </div>
@@ -362,7 +425,7 @@ export function ChiefDealRoomWorkspace({
       {preflight ? (
         <details className={styles.panel}>
           <summary className="cursor-pointer px-4 py-4 text-sm font-bold text-re-text sm:px-5">
-            사전 검토 결과 · {preflight.pods.length}개 영역 · {loopFinished ? "제출·확인 항목 " + preflight.materialRequests.length + "건" : "확인 진행 중"}
+            사전 검토 결과 · {preflight.pods.length}개 영역 · {canUsePreflight ? "제출·확인 항목 " + missing.length + "건" : "확인 진행 중"}
           </summary>
           <div className="border-t border-re-border px-4 py-4 sm:px-5">
             <p className="mb-3 text-sm text-re-secondary">{loopFinished ? "가능한 검토를 마쳤습니다. 남은 확인·제출 항목에서 사용 목적과 관련 자료를 볼 수 있습니다." : "영역별 확인 결과를 모으고 있습니다. 아직 마치지 못한 검토는 진행 상태로 표시합니다."}</p>
@@ -402,12 +465,22 @@ export function ChiefDealRoomWorkspace({
         사전 검토를 마치지 못했습니다. 다시 실행하거나 기존 자료 상태를 확인해 주세요.
       </p> : null}
 
+      {reanalysis ? <ReanalysisResultNotice result={reanalysis} />
+        : summary ? <section aria-label="최근 분석 결과" className={styles.panel + " p-4 sm:p-5"}>
+          <h3 className="font-bold text-re-text">{summary.status === "completed" ? "분석 실행 완료" : "분석 후 확인 필요"}</h3>
+          <p className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-sm text-re-secondary">
+            <span>완료 {summary.completedCount}개</span><span>보완 필요 {summary.blockedCount}개</span>
+            <span>실패 {summary.failedCount ?? summary.rows.filter((row) => row.status === "failed").length}개</span>
+            <span>재계산 대기 {summary.pendingCount ?? summary.rows.filter((row) => row.status === "needs_recalculation").length}개</span>
+          </p>
+        </section> : null}
+
       {plan && !loading ? (
         <div className="grid min-w-0 gap-5 lg:grid-cols-[minmax(0,1.12fr)_minmax(0,1fr)]">
           <section className={styles.panel} aria-labelledby="deal-next-actions">
             <header className="border-b border-re-border px-4 py-4 sm:px-5">
               <div className="flex items-center gap-2 text-re-action"><ClipboardList className="h-5 w-5" aria-hidden="true" /><h2 id="deal-next-actions" className="text-lg font-bold text-re-text">다음 할 일</h2></div>
-              <p className="mt-1 text-sm text-re-secondary">{loopFinished ? "사전 검토 뒤 남은 확인·제출 항목입니다." : "먼저 각 검토에서 확인할 수 있는 자료와 공개 근거를 검토합니다."}</p>
+              <p className="mt-1 text-sm text-re-secondary">{availableAnalysis ? "현재까지 확인된 보완 항목입니다." : canUsePreflight ? "검토 후 남은 확인·제출 항목입니다." : "먼저 각 검토에서 확인할 수 있는 자료와 공개 근거를 검토합니다."}</p>
             </header>
             {groups.length ? (
               <ol className="divide-y divide-re-border">
@@ -439,7 +512,7 @@ export function ChiefDealRoomWorkspace({
               </ol>
             ) : (
               <p className="px-4 py-5 text-sm leading-6 text-re-secondary sm:px-5">
-                {!loopFinished
+                {!canUsePreflight
                   ? preflightError ? "자동 확인 요청을 완료하지 못했습니다. 다시 실행해 주세요."
                     : needsRetry ? "실패한 확인을 다시 시도한 뒤 필요한 자료를 정리합니다."
                       : limitReached ? "자동 확인 한도에 도달했습니다. 아래 검토 현황에서 남은 영역을 확인해 주세요."
@@ -448,15 +521,18 @@ export function ChiefDealRoomWorkspace({
               </p>
             )}
             <footer className="flex flex-wrap gap-2 border-t border-re-border px-4 py-3 sm:px-5">
-              <button type="button" onClick={refreshPlan} disabled={activeRun || preflightBusy} className={secondaryButton}><RefreshCw className="h-4 w-4" aria-hidden="true" />자료 반영 확인</button>
+              <button type="button" onClick={refreshPlan} disabled={executing || preflightBusy || loading} className={secondaryButton}><RefreshCw className="h-4 w-4" aria-hidden="true" />자료 반영 확인</button>
+              {canAnalyze && availableAnalysis && needsRetry ? (
+                <button type="button" onClick={() => void startPreflight(true)} disabled={activeRun || !planReady} className={secondaryButton}>실패한 공개자료 조회 다시 시도</button>
+              ) : null}
               {canAnalyze && loopFinished ? (
                 <button type="button" onClick={() => void startPreflight()} disabled={activeRun || preflightBusy || loading} className={secondaryButton}>
                   <ClipboardList className="h-4 w-4" aria-hidden="true" />사전 검토 다시 실행
                 </button>
               ) : null}
-              {canRun && (next || completed > 0 || executionFailed || blockedCount > 0) ? (
-                <button type="button" onClick={startAnalysis} className={secondaryButton}>
-                  <Sparkles className="h-4 w-4" aria-hidden="true" />{completed || executionFailed || blockedCount ? "분석 다시 실행" : "분석 시작"}
+              {canRun && (next || hasAnalysis) ? (
+                <button type="button" onClick={runAnalysis} className={secondaryButton}>
+                  <Sparkles className="h-4 w-4" aria-hidden="true" />{analysisLabel}
                 </button>
               ) : null}
               {!canAnalyze ? <span className="self-center text-xs text-re-secondary">현재 계정은 검토 결과를 조회할 수 있습니다.</span> : null}
@@ -520,6 +596,8 @@ export function ChiefDealRoomWorkspace({
               </div>
             ) : null}
             <p className="mt-5 rounded-lg bg-re-subtle px-3 py-2 text-sm font-semibold text-re-text">분석 · {stateLabels[selectedPhase.state] ?? "상태 확인 필요"}</p>
+            {selectedPhase.handoffCount > 0 ? <p className="mt-2 text-sm text-re-secondary">저장된 검토 전달 {selectedPhase.handoffCount}건</p> : null}
+            {selectedPhase.issue ? <p className="mt-3 text-sm text-re-secondary">{selectedPhase.issue}</p> : null}
             {selectedPhase.related.length ? (
               <ul className="mt-4 list-disc space-y-2 pl-5 text-sm leading-6 text-re-text">
                 {selectedPhase.related.map((item) => <li key={item.itemId}>{materialDescription(item.description)}</li>)}

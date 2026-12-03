@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, Dict
 
-from agents.development_feasibility_agent import DevelopmentFeasibilityAgent
+from agents.development_feasibility_agent import DEVELOPMENT_FEASIBILITY_AGENT_VERSION, DevelopmentFeasibilityAgent
 from use_cases.common import deep_merge
 
 
@@ -20,14 +20,21 @@ def development_feasibility_input_basis(
     project_data: Dict[str, Any],
     overrides: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
-    """Capture the Cost-Schedule Pod's consumed inputs, without shared outputs.
+    """Capture the development engine inputs without prior result projections.
 
     Both cache boundaries and the Agent receive this same effective input.
     Canonical source/approval data is retained verbatim; it is not promoted.
     """
-    source = deep_merge(project_data, overrides)
+    calculation_overrides = {key: value for key, value in (overrides or {}).items()
+                             if key in _DEVELOPMENT_FEASIBILITY_INPUT_KEYS}
+    source = deep_merge(project_data, calculation_overrides)
     basis = {key: deepcopy(source[key]) for key in _DEVELOPMENT_FEASIBILITY_INPUT_KEYS if key in source}
-    if not overrides and "feasibility_input_sources" in source:
+    basis["developmentFeasibilityVersion"] = DEVELOPMENT_FEASIBILITY_AGENT_VERSION
+    # Older projects store the working loan terms under pfStructure. The Pod's
+    # calculated pfStructure object is a result projection, never loan input.
+    if "pf_structure" not in basis and isinstance(source.get("pfStructure"), list):
+        basis["pf_structure"] = deepcopy(source["pfStructure"])
+    if not calculation_overrides and "feasibility_input_sources" in source:
         basis["feasibility_input_sources"] = deepcopy(source["feasibility_input_sources"])
     metadata = source.get("_meta")
     if isinstance(metadata, dict):
@@ -43,7 +50,6 @@ def analyze_development_feasibility_use_case(
     overrides: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Analyze developer/PF feasibility from project state plus request overrides."""
-    source_data = deep_merge(project_data, overrides)
-    if overrides:
-        source_data.pop("feasibility_input_sources", None)
-    return DevelopmentFeasibilityAgent().analyze(source_data)
+    return DevelopmentFeasibilityAgent().analyze(
+        development_feasibility_input_basis(project_data, overrides)
+    )

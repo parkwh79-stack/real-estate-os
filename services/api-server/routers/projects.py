@@ -203,6 +203,7 @@ from agent_platform.operational import OperationalRepository
 from use_cases.chief_deal_orchestration import (
     PodEvidenceUnavailableError,
     PodMissingInputsError,
+    PodUpstreamArtifactError,
     chief_missing_input_details,
     chief_pod_readiness,
     plan_chief_deal_orchestration_use_case,
@@ -7625,7 +7626,8 @@ def plan_chief_deal_orchestration(project_id: str, request: Request, input_data:
     plan["preflightInputRevision"] = source_revision(
         source_data, (plan.get("taskGraph") or {}).get("workflowTrack"),
     )
-    _persist_shared_deal_state_graph(project_id, plan, source="chief_orchestration_plan")
+    if not normalized:
+        _persist_shared_deal_state_graph(project_id, plan, source="chief_orchestration_plan")
     record_sensitive_project_event(
         request,
         event_type="chief_orchestration_plan_created",
@@ -7748,6 +7750,7 @@ def _chief_request_options(request: Request, payload: Dict[str, Any]) -> Dict[st
     options = dict(payload["options"]) if isinstance(payload.get("options"), dict) else {}
     options.pop("_storedChiefLandEvidence", None)
     options.pop("_chiefLandEvidenceUnavailable", None)
+    options.pop("_storedChiefInputs", None)
     track = payload.get("workflowTrack") or payload.get("workflow_track") or payload.get("track")
     if track:
         options["workflowTrack"] = track
@@ -7762,6 +7765,35 @@ def _chief_request_options(request: Request, payload: Dict[str, Any]) -> Dict[st
         role = user.get("role")
         options["actorRoles"] = [str(role)] if role else []
     return options
+
+
+def _chief_input_options(
+    project_id: str, project: Dict[str, Any], options: Dict[str, Any], *, include_land: bool,
+) -> Dict[str, Any]:
+    if include_land:
+        options = _chief_land_evidence_options(project_id, options)
+    hydrated = attach_approved_assumption_overrides(project_id, attach_persisted_parsed_facts(project_id, project))
+    overlay = {
+        key: hydrated[key] for key in (
+            "parsedFacts", "parsedFactsSummary", "parsedFactPackage", "approvedAssumptionOverrides",
+        )
+        if key in hydrated and (key not in project or hydrated[key] != project[key])
+    }
+    return _stored_chief_evidence_options(project_id, project, {**options, "_storedChiefInputs": overlay})
+
+
+def _get_chief_calculation(project_id: str, calculation_run_id: str) -> Dict[str, Any] | None:
+    records = list_calculation_run_records(project_id, calculation_run_id=calculation_run_id, limit=1)
+    return next((record for record in records if record.get("calculationRunId") == calculation_run_id), None)
+
+
+def _chief_execution_revision(project_id: str, plan: Dict[str, Any]) -> str:
+    from use_cases.chief_preflight_review import source_revision
+
+    source = _hydrated_project_source(
+        project_id, {}, include_active_cures=storage_backend() not in {"postgres", "postgresql"},
+    )
+    return source_revision(source, (plan.get("taskGraph") or {}).get("workflowTrack"))
 
 
 @router.post("/{project_id}/chief-orchestration/run-pod")
@@ -7782,14 +7814,17 @@ def run_chief_deal_pod(project_id: str, request: Request, input_data: Dict[str, 
                         if row.get("podKey") == pod_key and row.get("status") == "queued"}
     try:
         pod_runner = run_chief_deal_pod_with_cascade_use_case if options.get("autoCascade") else run_chief_deal_pod_use_case
-        if pod_key in {"land_legal", "pf_credit"} or options.get("autoCascade"):
-            options = _chief_land_evidence_options(project_id, options)
-        options = _stored_chief_evidence_options(project_id, project_data, options)
+        options = _chief_input_options(
+            project_id, project_data, options,
+            include_land=pod_key in {"land_legal", "pf_credit"} or bool(options.get("autoCascade")),
+        )
         plan = pod_runner(
             project_id,
             pod_key,
             project_data,
             options,
+            upstream_artifact_loader=lambda key: get_chief_pod_artifact_record(project_id, key),
+            upstream_calculation_loader=lambda key: _get_chief_calculation(project_id, key),
             artifact_sink=lambda record: upsert_chief_pod_artifact_record(project_id, record),
             review_sink=lambda record: upsert_pod_ai_review_record(project_id, record),
             event_sink=lambda event: _persist_chief_recalculation_event(project_id, event, request=request),
@@ -7808,6 +7843,14 @@ def run_chief_deal_pod(project_id: str, request: Request, input_data: Dict[str, 
                 "error": "pod_evidence_authority_unavailable",
                 "message": str(e),
                 "podKey": pod_key,
+            }) from e
+        if isinstance(e, PodUpstreamArtifactError):
+            raise HTTPException(status_code=409, detail={
+                "error": "pod_upstream_artifact_unverified",
+                "message": "선행 검토에 연결된 계산을 확인하지 못했습니다. 해당 검토를 다시 실행해 주세요.",
+                "podKey": pod_key,
+                "dependencies": [{"podKey": e.dependency_pod_key, "status": "needs_recalculation"}],
+                "upstreamReason": e.reason,
             }) from e
         if isinstance(e, (PodDependencyError, PodMissingInputsError)):
             readiness = chief_pod_readiness(project_data, pod_key, options)
@@ -7869,9 +7912,9 @@ def run_chief_deal_all_pods(project_id: str, request: Request, input_data: Dict[
     plan = run_chief_deal_all_pods_use_case(
         project_id,
         project_data,
-        _stored_chief_evidence_options(
-            project_id, project_data, _chief_land_evidence_options(project_id, options),
-        ),
+        _chief_input_options(project_id, project_data, options, include_land=True),
+        upstream_artifact_loader=lambda key: get_chief_pod_artifact_record(project_id, key),
+        upstream_calculation_loader=lambda key: _get_chief_calculation(project_id, key),
         artifact_sink=lambda record: upsert_chief_pod_artifact_record(project_id, record),
         review_sink=lambda record: upsert_pod_ai_review_record(project_id, record),
         event_sink=lambda event: _persist_chief_recalculation_event(project_id, event, request=request),
@@ -7906,6 +7949,7 @@ def run_chief_deal_all_pods(project_id: str, request: Request, input_data: Dict[
         },
     }
     _persist_shared_deal_state_graph(project_id, plan, source="chief_pod:run_all")
+    plan["preflightInputRevision"] = _chief_execution_revision(project_id, plan)
 
     run_all_summary = plan.get("runAllSummary") or {}
     record_sensitive_project_event(
@@ -7925,14 +7969,11 @@ def run_chief_deal_all_pods(project_id: str, request: Request, input_data: Dict[
 
 def _completed_pod_keys(project_id: str) -> set:
     """Completed artifacts excluding currently failed, blocked or stale Pod runs."""
-    keys = set()
     runs = (_project_store().get(project_id, {}).get("chief_orchestration_state") or {}).get("podRuns") or {}
-    for record in list_chief_pod_artifact_records(project_id):
-        pod_key = record.get("podKey") or record.get("pod_key")
-        current_status = (runs.get(str(pod_key)) or {}).get("status")
-        if pod_key and record.get("status", "completed") == "completed" and current_status not in {"blocked", "failed", "needs_recalculation"}:
-            keys.add(str(pod_key))
-    return keys
+    return {
+        pod_key for pod_key, run in runs.items()
+        if isinstance(run, dict) and run.get("status") == "completed" and run.get("artifactKeys")
+    }
 
 
 def _reanalyze_after_evidence(
@@ -7941,8 +7982,15 @@ def _reanalyze_after_evidence(
 ) -> Dict[str, Any]:
     """Re-run still-open + document-affected pods with the standard persistence sinks."""
     project_data = _project_store()[project_id]
+    execution_options = _chief_input_options(project_id, project_data, options or {}, include_land=True)
+
     def validated_runner(pid, pod_key, data, runner_options, **sinks):
-        plan = run_chief_deal_pod_use_case(pid, pod_key, data, runner_options, **sinks)
+        plan = run_chief_deal_pod_use_case(
+            pid, pod_key, data, runner_options,
+            upstream_artifact_loader=lambda key: get_chief_pod_artifact_record(pid, key),
+            upstream_calculation_loader=lambda key: _get_chief_calculation(pid, key),
+            **sinks,
+        )
         plan["parsedFactValidation"] = _validate_supplement_and_revalidate_parsed_facts(
             pid, pod_key, project_data=data,
             source_artifact_key=_latest_pod_artifact_key_from_plan(plan, pod_key),
@@ -7956,7 +8004,7 @@ def _reanalyze_after_evidence(
         completed_pod_keys=_completed_pod_keys(project_id),
         run_pod=validated_runner,
         changed_document_types=changed_document_types,
-        options=_stored_chief_evidence_options(project_id, project_data, options or {}),
+        options=execution_options,
         artifact_sink=lambda record: upsert_chief_pod_artifact_record(project_id, record),
         review_sink=lambda record: upsert_pod_ai_review_record(project_id, record),
         event_sink=lambda event: _persist_chief_recalculation_event(project_id, event, request=request),
@@ -7982,6 +8030,14 @@ def reanalyze_chief_deal(project_id: str, request: Request, input_data: Dict[str
     doc_types = doc_types if isinstance(doc_types, list) else None
     options = _chief_request_options(request, payload)
     summary = _reanalyze_after_evidence(project_id, changed_document_types=doc_types, options=options, request=request)
+    source = _hydrated_project_source(
+        project_id, {}, include_active_cures=storage_backend() not in {"postgres", "postgresql"},
+    )
+    from use_cases.chief_preflight_review import source_revision
+
+    plan = plan_chief_deal_orchestration_use_case(project_id, source, options)
+    plan["preflightInputRevision"] = source_revision(source, (plan.get("taskGraph") or {}).get("workflowTrack"))
+    summary["plan"] = plan
     record_sensitive_project_event(
         request,
         event_type="chief_orchestration_reanalyzed_on_evidence",
@@ -8205,7 +8261,7 @@ def list_chief_deal_events(project_id: str, request: Request, limit: int = 100):
     state_events = [e for e in (state.get("learningLoopEvents") or []) if isinstance(e, dict)]
 
     durable = list_recalculation_event_records(project_id, limit=limit)
-    if not durable:
+    if not durable and storage_backend() not in {"postgres", "postgresql"}:
         durable = [
             {
                 "eventId": (row.get("metadata") or {}).get("eventId") or row.get("eventId"),
@@ -8220,7 +8276,7 @@ def list_chief_deal_events(project_id: str, request: Request, limit: int = 100):
         ]
 
     merged: Dict[str, Dict[str, Any]] = {}
-    for event in [*state_events, *durable]:
+    for event in [*durable, *state_events]:
         key = str(event.get("eventId") or f"{event.get('trigger')}:{event.get('timestamp') or event.get('createdAt')}")
         merged.setdefault(key, event)
     events = sorted(merged.values(), key=lambda e: str(e.get("timestamp") or e.get("createdAt") or ""), reverse=True)[:limit]

@@ -56,6 +56,8 @@ export type ChiefPreflightResult = {
     reusedCount: number;
     pendingPodKeys: PodKey[];
     canContinue: boolean;
+    canRetryFailed?: boolean;
+    canRunAvailablePods?: boolean;
     totalExecutedCount?: number;
     totalRounds?: number;
     agents?: ChiefPreflightAgent[];

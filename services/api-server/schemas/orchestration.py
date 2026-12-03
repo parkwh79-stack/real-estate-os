@@ -274,6 +274,7 @@ class AgentPodRun(BaseModel):
     pod_key: str = Field(..., alias="podKey")
     status: Literal["planned", "running", "completed", "blocked", "failed", "needs_recalculation"] = "planned"
     progress_percent: int = Field(0, ge=0, le=100, alias="progressPercent")
+    attempted: bool = False
     artifact_keys: List[str] = Field(default_factory=list, alias="artifactKeys")
     pod_ai_review_ids: List[str] = Field(default_factory=list, alias="podAiReviewIds")
     handoff_ids: List[str] = Field(default_factory=list, alias="handoffIds")

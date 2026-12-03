@@ -23,7 +23,7 @@ from agents.market_product_depth_agent import MarketProductDepthAgent
 from agents.marketability_agent import MarketabilityAgent
 from agents.risk_register_agent import RiskRegisterAgent
 from agents.scenario_engine_agent import ScenarioEngineAgent
-from core.calculations import normalize_tranche_priority
+from core.calculations import normalize_tranche_priority, tranche_rates
 from domains.feasibility.regulatory import build_preliminary_buildable_envelope
 from schemas.scenario import ScenarioDrivers, ScenarioSetRequest, ScenarioSetResult
 from use_cases.chief_pod_records import stable_digest
@@ -145,12 +145,13 @@ def _scenario_request(source: dict[str, Any], run_id: str) -> tuple[ScenarioSetR
                 continue
             # Preserve the existing engine's rate/priority conventions. A zero
             # contractual rate is valid and is not replaced using truthiness.
+            interest_rate, fee_rate = tranche_rates(item)
             tranches.append({
                 "tranche": _first(item, "tranche", "name") or f"Tr.{index}",
                 "amount": amount,
                 "priority": normalize_tranche_priority(item.get("priority"), index),
-                "interestRate": _first(item, "interest_rate", "interestRate") or 0.0,
-                "feeRate": _first(item, "fee_rate", "feeRate") or 0.0,
+                "interestRate": interest_rate or 0.0,
+                "feeRate": fee_rate or 0.0,
             })
     readiness = {
         "status": "needs_input" if missing else "ready",
@@ -180,7 +181,9 @@ def _status(output: dict[str, Any]) -> str:
     return str(status or "completed")
 
 
-def _cash_flow_basis_review(source: dict, developer: dict, selected: Any, *, canonical: bool) -> dict:
+def cash_flow_basis_review(
+    source: dict, developer: dict, selected: Any, selected_request: dict | None, *, canonical: bool,
+) -> dict:
     """Keep an approved calculation and a different working basis distinguishable.
 
     These are declared totals, not accumulated monthly floating-point sums. An
@@ -217,10 +220,30 @@ def _cash_flow_basis_review(source: dict, developer: dict, selected: Any, *, can
                         "rightSource": right_path, "rightValue": right_value,
                         "message": "Approved cash-flow totals differ from the working review basis; source inputs require reconciliation before approval.",
                     })
+        selected_terms = _cash_flow_tranche_terms(selected_request)
+        working_terms = _cash_flow_tranche_terms(developer.get("cashFlowRunRequestDraft"))
+        if selected_terms is None or working_terms is None:
+            missing.extend(path for path, terms in (
+                ("cashFlowRunRequest.pfStructure", selected_terms),
+                ("developerFeasibility.cashFlowRunRequestDraft.pfStructure", working_terms),
+            ) if terms is None)
+        elif selected_terms != working_terms:
+            conflicts.append({
+                "field": "pfStructure",
+                "leftSource": "cashFlowRunRequest.pfStructure", "leftValue": selected_terms,
+                "rightSource": "developerFeasibility.cashFlowRunRequestDraft.pfStructure",
+                "rightValue": working_terms,
+                "message": "승인 사업수지와 현재 검토의 대출 금액·금리·수수료·만기·상환 조건이 다릅니다.",
+            })
     status = "blocking" if conflicts else "needs_review" if missing else "clear"
+    source_mode = "working_inputs"
+    if canonical:
+        source_mode = "approved_canonical"
+    elif isinstance(selected, dict) and selected.get("sourceBasis") == "captured_workbook_cash_flow":
+        source_mode = "captured_workbook_review"
     return {
         "schemaVersion": "realytics-cash-flow-basis-review-v1",
-        "status": status, "sourceMode": "approved_canonical" if canonical else "working_inputs",
+        "status": status, "sourceMode": source_mode,
         "comparisonRequired": canonical, "selectedArtifact": "cashFlowRunResult",
         "selectedTotals": selected_totals, "workingTotals": working_totals,
         "developerTotals": developer_totals, "conflicts": conflicts,
@@ -229,6 +252,15 @@ def _cash_flow_basis_review(source: dict, developer: dict, selected: Any, *, can
         "analysisOnly": True, "reportEligible": False,
         "humanReviewStatus": "pending" if conflicts or missing else "not_required",
     }
+
+
+def _cash_flow_tranche_terms(request: Any) -> list[dict] | None:
+    rows = request.get("pfStructure") if isinstance(request, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None
+    fields = ("amount", "interestRate", "feeRate", "repaymentPriority", "maturityMonths", "repaymentSource")
+    terms = [{field: row.get(field) for field in fields} for row in rows]
+    return sorted(terms, key=stable_digest)
 
 
 def _complete_reconciliation(reconciliation: dict, artifacts: dict) -> dict:
@@ -257,7 +289,7 @@ def _complete_reconciliation(reconciliation: dict, artifacts: dict) -> dict:
             "key": "cash_flow_input_basis_matching", "label": "Cash-flow input basis reconciliation",
             "status": state, "severity": state, "ready": False,
             "sourceArtifact": "cashFlowBasisReview", "sourceMode": basis["sourceMode"],
-            "message": "The selected approved cash-flow calculation and working review inputs use different or incomplete bases. Reconcile their source totals before approval; inputs were not overwritten.",
+            "message": "The selected approved cash-flow calculation and working review inputs use different or incomplete bases. Reconcile their source totals and financing terms before approval; inputs were not overwritten.",
             "conflicts": deepcopy(basis["conflicts"]), "missingInputs": deepcopy(basis["missingInputs"]),
         })
     for artifact, key, message in (
@@ -418,7 +450,9 @@ def recompute_consensus_cycle(
     else:
         record("CashFlowEngine", "cashFlowReadiness", "feasibility_cashflow", development_basis,
                artifacts["cashFlowReadiness"], kind="not_executed", executed=False)
-    artifacts["cashFlowBasisReview"] = _cash_flow_basis_review(source, developer, cash_flow, canonical=canonical_cash_flow)
+    artifacts["cashFlowBasisReview"] = cash_flow_basis_review(
+        source, developer, cash_flow, cash_flow_request, canonical=canonical_cash_flow,
+    )
     handoff("DevelopmentFeasibilityAgent", "CashFlowEngine", "developerFeasibility")
 
     # The existing cost/schedule boundary uses this same developer engine. Its

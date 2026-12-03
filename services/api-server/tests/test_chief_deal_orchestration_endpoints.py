@@ -8,11 +8,14 @@ from routers.projects import ORCHESTRATIONS_DB, PROJECTS_DB
 from storage import (
     get_project_record,
     upsert_calculation_run_record,
+    upsert_chief_pod_artifact_record,
     upsert_land_evidence_record,
     upsert_orchestration_run,
     upsert_project_record,
 )
 from use_cases.cash_flow_dependencies import financial_input_hash
+from use_cases.chief_pod_records import stable_digest
+from use_cases.chief_upstream_lineage import CHIEF_UPSTREAM_BINDING_VERSION
 from use_cases.report_calculation_basis import calculation_issue
 
 
@@ -66,11 +69,19 @@ def _cost_schedule_project(client):
         "feasibility_input": {"total_revenue": 1000, "total_cost": 800,
                               "construction_cost": 500, "land_cost": 200, "finance_cost": 50, "other_cost": 50},
         "schedule": {"construction_start": "M0", "completion": "M2"},
-        # This regression starts after the existing dependency gate. The
-        # Land-Legal execution itself is covered by test_chief_orchestration_endpoints.
-        "chief_orchestration_state": {"podRuns": {"land_legal": {"status": "completed"}}},
     })
+    # MOCK-DATA: Land-Legal engine execution itself is covered by the full graph test.
+    snapshot = {"dependencyArtifacts": {}, "upstreamBindingVersion": CHIEF_UPSTREAM_BINDING_VERSION}
+    result = {"artifactType": "land_legal_pod_result"}
+    key = "artifact:land_legal:cost-test"
+    lineage = {"inputHash": stable_digest(snapshot), "outputHash": stable_digest(result), "calculationRunIds": []}
+    data["chief_orchestration_state"] = {"podRuns": {"land_legal": {
+        **lineage, "status": "completed", "artifactKeys": [key],
+    }}}
     upsert_project_record(project_id, data)
+    upsert_chief_pod_artifact_record(project_id, {
+        **lineage, "artifactKey": key, "podKey": "land_legal", "inputSnapshot": snapshot, "result": result,
+    })
     return project_id
 
 
@@ -129,6 +140,7 @@ def test_cost_schedule_reexecution_publishes_latest_derived_project_value_and_ca
     upsert_project_record(project_id, PROJECTS_DB[project_id])
     replay = _run_cost_schedule(client, project_id)
     assert replay["domainAgentRuntime"]["replayed"] is True
+    assert replay["artifactKey"] == second["artifactKey"]
     assert client.get(f"/projects/{project_id}").json()["costSchedule"] == replay["result"]
 
     # A manual edit retaining the historical artifactType is still user input:

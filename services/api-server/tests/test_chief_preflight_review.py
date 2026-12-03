@@ -253,6 +253,7 @@ def test_public_failure_is_a_connection_retry_not_a_final_document_request(monke
     assert result["reviewLoop"]["status"] == "retry_needed"
     assert result["reviewLoop"]["materialRequestsFinal"] is False
     assert result["reviewLoop"]["failedPodKeys"] == ["land_legal"]
+    assert result["reviewLoop"]["canRunAvailablePods"] is True
 
 
 
@@ -266,6 +267,7 @@ def test_explicit_failed_retries_stop_at_cumulative_round_budget(monkeypatch):
         result = offline(project(), previous_state=result["resumeState"], retry_failed=True)
     assert result["reviewLoop"]["totalRounds"] == 3
     assert result["reviewLoop"]["canRetryFailed"] is False
+    assert result["reviewLoop"]["canRunAvailablePods"] is False
     capped = offline(project(), previous_state=result["resumeState"], retry_failed=True)
     assert capped["reviewLoop"]["executedCount"] == 0
     assert capped["reviewLoop"]["stopReason"] == "round_limit"
@@ -409,6 +411,7 @@ def test_unconfigured_public_lookup_is_visible_limitation_and_allows_remaining_r
     assert result["reviewLoop"]["publicLookupFailures"] == []
     assert result["reviewLoop"]["materialRequestsFinal"] is True
     assert result["reviewLoop"]["canRetryFailed"] is False
+    assert result["reviewLoop"]["canRunAvailablePods"] is False
     assert "cost_assumption_missing" in {row["itemId"] for row in result["materialRequests"]}
     assert source == before
 

@@ -5,6 +5,8 @@ from uuid import uuid4
 
 from agents.development_feasibility_agent import DevelopmentFeasibilityAgent, DEVELOPMENT_FEASIBILITY_AGENT_VERSION
 from use_cases.development_feasibility import development_feasibility_input_basis
+from use_cases.chief_pod_records import pod_input_snapshot
+from use_cases.pf_structure import PF_STRUCTURE_CALCULATION_VERSION
 from agents.ai_connection import resolve_ai_context, safe_ai_context
 from agents.ai_router import describe_selection, select_ai_context
 from agents.consensus_engine import ConsensusEngine, build_consensus_coordinator
@@ -32,6 +34,7 @@ from core.calculations import (
     calculate_pf_metrics,
     calculate_return_metrics,
     normalize_tranche_priority,
+    tranche_rates,
 )
 from agents.stress_test_agent import StressTestAgent
 from agents.credit_enhancement_agent import CreditEnhancementAgent
@@ -718,7 +721,7 @@ class OrchestrationAgent:
             agent_id="LandReadinessAgent",
             task_type="land_readiness_review",
             domain="land_legal",
-            input_snapshot={"land": data.get("land"), "landLedger": data.get("landLedger")},
+            input_snapshot=pod_input_snapshot("land_legal", data),
             executor=lambda: self._review_land_readiness(data),
             output_schema_name="LandReadinessReview",
         )
@@ -728,48 +731,42 @@ class OrchestrationAgent:
         run["nextActions"].extend(land.get("nextActions", []) or [])
 
     def _wf_feasibility(self, run, data, step, options) -> None:
+        basis = development_feasibility_input_basis(data)
         dev = self._run_domain_agent(
             run,
-            project_data=data,
+            project_data=basis,
             options=options,
             agent_id="DevelopmentFeasibilityAgent",
             task_type="development_feasibility_analysis",
             domain="feasibility_cashflow",
-            input_snapshot={
-                "feasibilityInput": data.get("feasibility_input"),
-                "feasibilityStudyV2": data.get("feasibilityStudyV2"),
-                "productMix": data.get("productMix") or data.get("product_mix"),
-                "schedule": data.get("schedule"),
-            },
-            executor=lambda: DevelopmentFeasibilityAgent().analyze(data),
+            input_snapshot=basis,
+            executor=lambda: DevelopmentFeasibilityAgent().analyze(basis),
             output_schema_name="DevelopmentFeasibilityResult",
             deterministic_authority_required=True,
         )
         step("development_feasibility_analysis", "completed",
              {"summary": dev.get("summary"), "pfStatus": dev.get("pfReadiness", {}).get("status")},
              "developerFeasibility", dev)
-        feas = self._calculate_feasibility(data)
+        feas = self._calculate_feasibility(basis)
         step("feasibility_calculation", "completed", {"status": feas.get("status")}, "feasibility", feas)
-        ret = calculate_return_metrics(data.get("feasibility_input", {}) or {})
+        ret = calculate_return_metrics(basis.get("feasibility_input") or {})
         step("return_metrics", "completed", {"summary": ret.get("summary")}, "returnMetrics", ret)
 
     def _wf_marketability(self, run, data, step, options) -> None:
+        basis = development_feasibility_input_basis(data)
         dev = self._run_domain_agent(
             run,
-            project_data=data,
+            project_data=basis,
             options=options,
             agent_id="DevelopmentFeasibilityAgent",
             task_type="marketability_feasibility_context",
             domain="feasibility_cashflow",
-            input_snapshot={
-                "feasibilityInput": data.get("feasibility_input"),
-                "productMix": data.get("productMix") or data.get("product_mix"),
-            },
-            executor=lambda: DevelopmentFeasibilityAgent().analyze(data),
+            input_snapshot=basis,
+            executor=lambda: DevelopmentFeasibilityAgent().analyze(basis),
             output_schema_name="DevelopmentFeasibilityResult",
             deterministic_authority_required=True,
         )
-        feas = self._calculate_feasibility(data)
+        feas = self._calculate_feasibility(basis)
         market_evidence = self._run_domain_agent(
             run,
             project_data=data,
@@ -778,8 +775,7 @@ class OrchestrationAgent:
             task_type="market_evidence_reconciliation",
             domain="market_product",
             input_snapshot={
-                "market": data.get("market"),
-                "marketEvidence": data.get("marketEvidence") or data.get("market_evidence"),
+                **pod_input_snapshot("market_product", data, options=options),
                 "developerFeasibility": dev,
                 "feasibility": feas,
             },
@@ -800,9 +796,8 @@ class OrchestrationAgent:
             task_type="marketability_analysis",
             domain="market_product",
             input_snapshot={
+                **pod_input_snapshot("market_product", mk_input, options=options),
                 "marketEvidenceReview": market_evidence,
-                "market": mk_input.get("market"),
-                "productMix": mk_input.get("productMix") or mk_input.get("product_mix"),
             },
             executor=lambda: MarketabilityAgent().analyze(mk_input),
             output_schema_name="MarketabilityAnalysis",
@@ -896,10 +891,14 @@ class OrchestrationAgent:
                 **deepcopy(input_snapshot),
                 "_consensusEvaluation": {"scope": execution_scope},
             }
+        agent_version = {
+            "DevelopmentFeasibilityAgent": DEVELOPMENT_FEASIBILITY_AGENT_VERSION,
+            "PFStructuringAgent": PF_STRUCTURE_CALCULATION_VERSION,
+        }.get(agent_id, "1.0.0")
         output, runtime_envelope = run_domain_agent_callable_with_contract(
             project_id=str(run.get("project_id") or project_data.get("projectId") or ""),
             agent_id=agent_id,
-            agent_version=DEVELOPMENT_FEASIBILITY_AGENT_VERSION if agent_id == "DevelopmentFeasibilityAgent" else "1.0.0",
+            agent_version=agent_version,
             task_type=task_type,
             domain=domain,
             input_snapshot=input_snapshot,
@@ -921,12 +920,13 @@ class OrchestrationAgent:
         for index, item in enumerate(data.get("pf_structure", []) or [], start=1):
             if not isinstance(item, dict):
                 continue
+            interest_rate, fee_rate = tranche_rates(item)
             tranches.append(StressTranche(
                 tranche=str(item.get("tranche") or item.get("name") or f"Tr.{index}"),
                 amount=float(item.get("amount") or 0.0),
                 priority=normalize_tranche_priority(item.get("priority"), index),
-                interestRate=float(item.get("interest_rate") or item.get("interestRate") or 0.0),
-                feeRate=float(item.get("fee_rate") or item.get("feeRate") or 0.0),
+                interestRate=float(interest_rate or 0.0),
+                feeRate=float(fee_rate or 0.0),
             ))
         total_cost = float(fi.get("total_cost") or 0.0)
         land = float(fi.get("land_cost") or 0.0)
@@ -1242,12 +1242,13 @@ class OrchestrationAgent:
             for index, item in enumerate(project_data.get("pf_structure", []) or [], start=1):
                 if not isinstance(item, dict):
                     continue
+                interest_rate, fee_rate = tranche_rates(item)
                 tranches.append(CashSweepTranche(
                     tranche=str(item.get("tranche") or item.get("name") or f"Tr.{index}"),
                     amount=float(item.get("amount") or 0.0),
                     priority=normalize_tranche_priority(item.get("priority"), index),
-                    interestRate=float(item.get("interest_rate") or item.get("interestRate") or 0.0),
-                    feeRate=float(item.get("fee_rate") or item.get("feeRate") or 0.0),
+                    interestRate=float(interest_rate or 0.0),
+                    feeRate=float(fee_rate or 0.0),
                 ))
             cash_sweep = CashSweepAgent().simulate(CashSweepRequest(
                 monthlyOperatingCashflow=[float(x) for x in monthly_ops],

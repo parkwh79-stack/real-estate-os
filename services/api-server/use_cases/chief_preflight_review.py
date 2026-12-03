@@ -635,10 +635,13 @@ def run_chief_preflight_review(
                 pod[field] = record["result"][field]
     failures = [lookup for lookup in (public_state or {}).get("lookups") or []
                 if lookup["status"] == "failed"]
-    failed = list(dict.fromkeys([
-        *(key for key in order if (cached.get(key) or {}).get("status") == "failed"),
-        *(lookup["podKey"] for lookup in failures),
-    ]))
+    agent_failures = [key for key in order if (cached.get(key) or {}).get("status") == "failed"]
+    failed = list(dict.fromkeys([*agent_failures, *(lookup["podKey"] for lookup in failures)]))
+    can_run_available_pods = bool(
+        failures and not pending and not agent_failures
+        and not any(item["itemId"] == "source_documents_missing" for item in final["materialRequests"])
+        and any(record.get("status") == "completed" for record in cached.values())
+    )
     if pending:
         status = "limit_reached"
     elif failed:
@@ -659,6 +662,7 @@ def run_chief_preflight_review(
         "executionBudget": max_executions, "roundBudget": max_rounds,
         "pendingPodKeys": pending, "failedPodKeys": failed, "canContinue": can_continue,
         "publicLookupFailures": failures, "materialRequestsFinal": not pending and not failed,
+        "canRunAvailablePods": can_run_available_pods,
         "canRetryFailed": bool(failed and total_executions < max_executions and total_rounds < max_rounds),
     }
     final["resumeState"] = {

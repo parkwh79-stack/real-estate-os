@@ -61,7 +61,7 @@ export async function executePfCreditPod(projectId: string, actor: string, workf
   if (response.status === 409) {
     const body = asRecord(await response.clone().json().catch(() => null));
     const detail = asRecord(body.detail);
-    if (detail.error === "pod_dependencies_incomplete" || detail.error === "pod_inputs_missing") {
+    if (detail.error === "pod_dependencies_incomplete" || detail.error === "pod_inputs_missing" || detail.error === "pod_upstream_artifact_unverified") {
       return readPfCreditReadiness(detail);
     }
   }

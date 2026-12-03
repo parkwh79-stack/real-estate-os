@@ -51,7 +51,7 @@ async function mockLoop(page: Page, response: (index: number, revision: string) 
     if (path.endsWith("/chief-orchestration/plan")) return route.fulfill({ json: {
       schemaVersion: "realytics-chief-deal-orchestration-v1", projectId, preflightInputRevision: state.revision,
       agentPods: [], podRuns: podKeys.map((podKey) => ({ podKey, status: "planned", progressPercent: 0 })),
-      sharedDealStateGraph: { missingInputRegister: [material] },
+      sharedDealStateGraph: { missingInputRegister: [] },
       taskGraph: { workflowTrack: "development", recommendedRunOrder: podKeys },
     } });
     if (path.endsWith("/chief-orchestration/approval-readiness")) return route.fulfill({ json: {

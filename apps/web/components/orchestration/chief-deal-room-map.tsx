@@ -26,7 +26,7 @@ import {
 import { apiBase, authHeaders } from "../../lib/auth-client";
 import { hasPermission } from "../../lib/authorization";
 import { useAuth } from "../auth/auth-context";
-import { ChiefDealRoomWorkspace } from "./chief-deal-room-workspace";
+import { ChiefDealRoomWorkspace, ReanalysisResultNotice } from "./chief-deal-room-workspace";
 import { isNormalizedLegalEvidenceApprovalEligible } from "../../lib/legal-approval-readiness";
 import { LegalIntelligencePanel } from "../legal/legal-intelligence-panel";
 import { LegalGovernanceWorkspace } from "../legal/legal-governance-workspace";
@@ -69,6 +69,7 @@ interface AgentPodRun {
   podKey: PodKey;
   status: PodStatus;
   progressPercent: number;
+  attempted?: boolean;
   artifactKeys?: string[];
   podAiReviewIds?: string[];
   handoffIds?: string[];
@@ -220,6 +221,7 @@ interface RecalculationEvent {
 export interface ChiefDealOrchestrationPlan {
   schemaVersion: string;
   projectId: string;
+  preflightInputRevision?: string;
   autoSupplements?: AutoSupplementAttempt[];
   runAllSummary?: {
     schemaVersion: string;
@@ -228,6 +230,8 @@ export interface ChiefDealOrchestrationPlan {
     requestedPodCount: number;
     completedCount: number;
     blockedCount: number;
+    failedCount?: number;
+    pendingCount?: number;
     status: "completed" | "completed_with_blockers";
     rows: Array<{
       podKey: PodKey;
@@ -496,10 +500,27 @@ export type ApprovalReadiness =
   | { state: "unavailable" }
   | { state: "loaded"; gate: ApprovalGate };
 
-function pickTrackFromUrl(): WorkflowTrack | null {
-  if (typeof window === "undefined") return null;
-  const fromQuery = new URLSearchParams(window.location.search).get("track");
-  return isWorkflowTrack(fromQuery) ? fromQuery : null;
+export interface ChiefReanalysisResult {
+  schemaVersion: "realytics-reanalyze-on-evidence-v1";
+  triggered: boolean;
+  reason?: string;
+  rerunCount?: number;
+  reusedCount?: number;
+  newlyUnblocked?: PodKey[];
+  stillBlocked?: PodKey[];
+  failedPods?: PodKey[];
+  pendingRecalculation?: PodKey[];
+  awaitingResult?: PodKey[];
+  awaitingReview?: PodKey[];
+  cascadeComplete?: boolean;
+  plan?: ChiefDealOrchestrationPlan;
+}
+
+function applyExecutionPlan(previous: ChiefDealOrchestrationPlan | null, next: ChiefDealOrchestrationPlan) {
+  return {
+    ...next,
+    preflightInputRevision: next.preflightInputRevision ?? previous?.preflightInputRevision,
+  };
 }
 
 function hasBrokenText(value: string) {
@@ -610,7 +631,7 @@ export function ChiefDealRoomMap({ projectId, view = "diagnostics" }: {
   const [executingPodKey, setExecutingPodKey] = useState<PodKey | null>(null);
   const [executingAll, setExecutingAll] = useState(false);
   const [reanalyzing, setReanalyzing] = useState(false);
-  const [reanalyzeResult, setReanalyzeResult] = useState<{ rerunCount?: number; newlyUnblocked?: string[]; stillBlocked?: string[]; triggered?: boolean } | null>(null);
+  const [reanalyzeResult, setReanalyzeResult] = useState<ChiefReanalysisResult | null>(null);
   const [executionProgress, setExecutionProgress] = useState(0);
   const [supplements, setSupplements] = useState<AutoSupplementAttempt[] | null>(null);
   const [recalculationEvents, setRecalculationEvents] = useState<RecalculationEvent[]>([]);
@@ -738,7 +759,8 @@ export function ChiefDealRoomMap({ projectId, view = "diagnostics" }: {
     planRequest.current = controller;
     setLoading(true);
     setError(null);
-    const selectedTrack = pickTrackFromUrl();
+    const routeTrack = new URLSearchParams(window.location.search).get("track");
+    const selectedTrack = isWorkflowTrack(routeTrack) ? routeTrack : null;
     setTrack(selectedTrack);
     try {
       const res = await fetch(`${apiBase}/projects/${projectId}/chief-orchestration/plan`, {
@@ -757,7 +779,10 @@ export function ChiefDealRoomMap({ projectId, view = "diagnostics" }: {
       if (!res.ok) throw new Error(`Chief Deal Room 계획을 불러오지 못했습니다. (${res.status})`);
       const nextPlan = (await res.json()) as ChiefDealOrchestrationPlan;
       if (controller.signal.aborted) return false;
-      setPlan(nextPlan);
+      setPlan((current) => ({
+        ...nextPlan,
+        runAllSummary: nextPlan.runAllSummary ?? current?.runAllSummary,
+      }));
       void loadApprovalReadiness();
       if (diagnostics) {
         void loadRecalculationEvents(controller.signal);
@@ -835,7 +860,8 @@ export function ChiefDealRoomMap({ projectId, view = "diagnostics" }: {
       setExecutionProgress(100);
       await new Promise((resolve) => window.setTimeout(resolve, 250));
       const nextPlan = body as ChiefDealOrchestrationPlan;
-      setPlan(nextPlan);
+      setPlan((current) => applyExecutionPlan(current, nextPlan));
+      setReanalyzeResult(null);
       setSupplements(nextPlan.autoSupplements?.length ? nextPlan.autoSupplements : null);
       planRequest.current?.abort();
       await Promise.all([loadApprovalReadiness(), loadRecalculationEvents(), loadPodAiReviews(), loadLegalPod()]);
@@ -876,13 +902,14 @@ export function ChiefDealRoomMap({ projectId, view = "diagnostics" }: {
       setExecutionProgress(100);
       if (diagnostics) await new Promise((resolve) => window.setTimeout(resolve, 250));
       const nextPlan = body as ChiefDealOrchestrationPlan;
-      setPlan(nextPlan);
+      setPlan((current) => applyExecutionPlan(current, nextPlan));
+      setReanalyzeResult(null);
       setSupplements(nextPlan.autoSupplements?.length ? nextPlan.autoSupplements : null);
       planRequest.current?.abort();
       if (diagnostics) {
         await Promise.all([loadApprovalReadiness(), loadRecalculationEvents(), loadPodAiReviews(), loadLegalPod()]);
       } else {
-        if (!(await loadPlan())) return;
+        void loadApprovalReadiness();
       }
       setError(null);
     } catch (err) {
@@ -892,28 +919,46 @@ export function ChiefDealRoomMap({ projectId, view = "diagnostics" }: {
       setExecutingAll(false);
       setExecutionProgress(0);
     }
-  }, [projectId, diagnostics, track, plan?.taskGraph?.workflowTrack, loadApprovalReadiness, loadRecalculationEvents, loadPodAiReviews, loadLegalPod, loadPlan]);
+  }, [projectId, diagnostics, track, plan?.taskGraph?.workflowTrack, loadApprovalReadiness, loadRecalculationEvents, loadPodAiReviews, loadLegalPod]);
 
   const reanalyzeOnEvidence = useCallback(async () => {
     setReanalyzing(true);
-    setReanalyzeResult(null);
+    setError(null);
     try {
+      const workflowTrack = plan?.taskGraph?.workflowTrack ?? track;
       const res = await fetch(`${apiBase}/projects/${projectId}/chief-orchestration/reanalyze`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders("web") },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ workflowTrack }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(cleanText(body?.detail, "새 자료 반영 재분석에 실패했습니다."));
-      setReanalyzeResult(body);
-      if (!(await loadPlan())) return;
-      setError(null);
+      const result = body as ChiefReanalysisResult;
+      if (result.schemaVersion !== "realytics-reanalyze-on-evidence-v1" || typeof result.triggered !== "boolean"
+        || (result.plan && (result.plan.projectId !== projectId
+          || (workflowTrack && result.plan.taskGraph?.workflowTrack !== workflowTrack)))) {
+        throw new Error("재분석 응답의 프로젝트와 검토 기준을 확인해 주세요.");
+      }
+      setReanalyzeResult(result);
+      if (result.plan) {
+        const reanalysisPlan = result.plan;
+        planRequest.current?.abort();
+        setPlan((current) => applyExecutionPlan(current, reanalysisPlan));
+        void loadApprovalReadiness();
+        if (diagnostics) {
+          void loadRecalculationEvents();
+          void loadPodAiReviews();
+          void loadLegalPod();
+        }
+      } else {
+        await loadPlan();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "새 자료 반영 재분석 중 오류가 발생했습니다.");
     } finally {
       setReanalyzing(false);
     }
-  }, [projectId, loadPlan]);
+  }, [projectId, plan?.taskGraph?.workflowTrack, track, diagnostics, loadApprovalReadiness, loadRecalculationEvents, loadPodAiReviews, loadLegalPod, loadPlan]);
 
   useEffect(() => {
     void loadPlan();
@@ -987,10 +1032,12 @@ export function ChiefDealRoomMap({ projectId, view = "diagnostics" }: {
       loading={loading}
       error={error}
       readiness={readiness}
-      executing={executingAll}
+      executing={executingAll || reanalyzing}
       canAnalyze={hasPermission(permissions, "project:analyze")}
+      reanalysis={reanalyzeResult}
       onRefresh={() => void loadPlan()}
       onRun={() => void runAllPods()}
+      onReanalyze={() => void reanalyzeOnEvidence()}
     />;
   }
 
@@ -1153,13 +1200,7 @@ export function ChiefDealRoomMap({ projectId, view = "diagnostics" }: {
                   <Loader2 className="h-4 w-4 animate-spin" />
                   새 자료를 반영해 막힌 Pod를 재검증·재실행하고 AI가 다시 판단하는 중입니다…
                 </div>
-              ) : reanalyzeResult ? (
-                <div className="mb-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
-                  {reanalyzeResult.triggered === false
-                    ? "재분석할 이전 분석 이력이 없습니다. ‘전체 자동 실행’을 먼저 실행하세요."
-                    : `재분석 완료 — Pod ${reanalyzeResult.rerunCount ?? 0}개 재실행 · 해제 ${reanalyzeResult.newlyUnblocked?.length ?? 0}개${(reanalyzeResult.stillBlocked?.length ?? 0) ? ` · 여전히 보강 필요 ${reanalyzeResult.stillBlocked?.length}개` : ""}`}
-                </div>
-              ) : null}
+              ) : reanalyzeResult ? <ReanalysisResultNotice result={reanalyzeResult} /> : null}
               {plan.runAllSummary ? <RunAllSummaryPanel summary={plan.runAllSummary} /> : null}
               <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
                 {plan.agentPods.map((pod) => {
@@ -2226,7 +2267,7 @@ function NoPodAIReviewNotice() {
 }
 
 function RunAllSummaryPanel({ summary }: { summary: NonNullable<ChiefDealOrchestrationPlan["runAllSummary"]> }) {
-  const blocked = summary.blockedCount > 0;
+  const blocked = summary.status !== "completed";
   return (
     <div className={`mb-4 rounded-lg border px-3 py-3 text-xs ${
       blocked
@@ -2239,7 +2280,7 @@ function RunAllSummaryPanel({ summary }: { summary: NonNullable<ChiefDealOrchest
             {blocked ? "일부 검토 보완 필요" : "전체 실행 완료"}
           </p>
           <p className="mt-1 font-semibold opacity-80">
-            완료 {summary.completedCount}개 / 차단 {summary.blockedCount}개 / 요청 {summary.requestedPodCount}개
+            완료 {summary.completedCount}개 / 차단 {summary.blockedCount}개 / 실패 {summary.failedCount ?? summary.rows.filter((row) => row.status === "failed").length}개 / 재계산 대기 {summary.pendingCount ?? summary.rows.filter((row) => row.status === "needs_recalculation").length}개
           </p>
         </div>
         <span className="rounded-full bg-white/70 px-2 py-1 font-black dark:bg-slate-950/60">

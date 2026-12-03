@@ -105,9 +105,31 @@ def test_chief_plan_reads_scoped_approved_overrides_without_legacy_state(normali
     assert [row["value"] for row in assumptions] == [100]
     assert assumptions[0]["sourceLocator"]["overrideId"] == "verified"
     assert plan["sharedDealStateGraph"]["evidenceVault"] == []
-    assert authority.row["sharedDealStateGraph"]["graph"]["assumptionBook"] == assumptions
-    assert authority.row["_meta"]["stateVersion"] == 2
+    assert "sharedDealStateGraph" not in authority.row
+    assert authority.row["_meta"]["stateVersion"] == 1
     assert calls == ["land_evidence", "parsed_fact", "assumption_overrides", "pod_ai_reviews", "chief_orchestration_plan_created"]
+
+
+@pytest.mark.parametrize("has_durable_event", [False, True])
+def test_normalized_chief_events_keep_durable_authority(normalized_chief_http, monkeypatch, has_durable_event):
+    client, authority, _calls = normalized_chief_http
+    state_event = {"eventId": "recalc-1", "status": "pending_recalculation"}
+    authority.row["chief_orchestration_state"] = {"learningLoopEvents": [state_event]}
+    durable = {"eventId": "recalc-1", "status": "completed"}
+
+    def normalized_events(project_id, *, limit):
+        assert (project_id, limit) == ("p", 100)
+        return [durable] if has_durable_event else []
+
+    def forbid_compatibility(*args, **kwargs):
+        pytest.fail("A normalized event read must not touch the legacy activity store")
+
+    monkeypatch.setattr(projects, "list_recalculation_event_records", normalized_events)
+    monkeypatch.setattr(projects, "list_user_activity_logs", forbid_compatibility)
+    response = client.get("/projects/p/chief-orchestration/events")
+    assert response.status_code == 200, response.text
+    assert response.json()["events"] == [durable if has_durable_event else state_event]
+    assert authority.row["_meta"]["stateVersion"] == 1
 
 
 def test_chief_run_all_reports_missing_material_without_legacy_state(normalized_chief_http):
@@ -201,8 +223,14 @@ def test_chief_failed_work_order_writes_scoped_status(normalized_chief_http, mon
 def test_chief_reanalysis_uses_scoped_project_and_actor(normalized_chief_http, monkeypatch):
     client, authority, calls = normalized_chief_http
 
+    land_package = {"records": [{"evidenceType": "official_land_price", "evidenceId": "saved-land-price"}]}
+    monkeypatch.setattr(projects, "_chief_land_evidence_options",
+                        lambda pid, opts: {**opts, "_storedChiefLandEvidence": land_package})
+
     def reanalyze(project_id, project_data, **kwargs):
         assert project_id == "p"
+        assert kwargs["options"]["_storedChiefLandEvidence"] == land_package
+        assert kwargs["options"]["_storedChiefInputs"]["approvedAssumptionOverrides"][0]["overrideId"] == "verified"
         assert kwargs["options"]["ai_context"]["user_id"] == "reviewer"
         assert kwargs["options"]["actorRoles"] == ["analyst"]
         assert kwargs["options"]["workflowTrack"] == "pf"
@@ -222,4 +250,6 @@ def test_chief_reanalysis_uses_scoped_project_and_actor(normalized_chief_http, m
     assert response.status_code == 200, response.text
     assert authority.row["chief_orchestration_state"]["podRuns"]["land_legal"]["status"] == "blocked"
     assert authority.row["_meta"]["stateVersion"] == 2
+    assert response.json()["plan"]["taskGraph"]["workflowTrack"] == "pf"
+    assert response.json()["plan"]["preflightInputRevision"]
     assert "chief_orchestration_reanalyzed_on_evidence" in calls

@@ -107,11 +107,7 @@ def run_domain_pod_with_contract(
         input_schema_name="ChiefPodInputSnapshot",
         input_schema_version="2.0",
         payload={"podKey": pod_key, "inputSnapshot": input_snapshot},
-        upstream_results=[
-            str(item.get("artifactKey"))
-            for item in input_snapshot.get("dependencyArtifacts") or []
-            if isinstance(item, dict) and item.get("artifactKey")
-        ],
+        upstream_results=_upstream_result_ids(input_snapshot),
         # Replaced below with the canonical AgentRequest hash. A temporary value
         # is needed only because the contract requires the field at validation.
         idempotency_key=f"pending:{input_hash}",
@@ -173,6 +169,18 @@ def run_domain_pod_with_contract(
         "inputHash": input_hash,
     }
     return artifact, envelope
+
+
+def _upstream_result_ids(snapshot: dict[str, Any]) -> list[str]:
+    references = snapshot.get("verifiedAncestorArtifacts", snapshot.get("dependencyArtifacts")) or {}
+    rows = references.values() if isinstance(references, dict) else references
+    identifiers = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        artifact_ids = row.get("artifactKeys") or [row.get("artifactKey")]
+        identifiers.extend((*artifact_ids, *(row.get("calculationRunIds") or [])))
+    return list(dict.fromkeys(value for value in identifiers if isinstance(value, str) and value))
 
 
 def _manifest(pod_key: str) -> AgentManifest:

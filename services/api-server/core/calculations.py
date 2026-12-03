@@ -364,6 +364,15 @@ def build_monthly_cash_flow(input_data: Dict[str, Any]) -> Dict[str, Any]:
     details = calculate_cashflow_max_minus_details([row["net_cashflow"] for row in rows], initial_cash)
     return _cashflow_summary(rows, details, initial_cash)
 
+def tranche_rates(tranche: Dict[str, Any]) -> tuple[Any, Any]:
+    """Read stored rate aliases in precedence order, retaining explicit zero."""
+    interest = next((tranche[key] for key in ("interest_rate", "interestRate", "rate")
+                     if tranche.get(key) not in (None, "")), None)
+    fee = next((tranche[key] for key in ("fee_rate", "feeRate")
+                if tranche.get(key) not in (None, "")), None)
+    return interest, fee
+
+
 def calculate_pf_metrics(input_data: Dict[str, Any]) -> Dict[str, Any]:
     tranches = input_data.get("tranches", [])
     total_pf = float(input_data.get("pf_amount", 0.0) or 0.0)
@@ -381,8 +390,9 @@ def calculate_pf_metrics(input_data: Dict[str, Any]) -> Dict[str, Any]:
     fee_total = 0.0
     for tranche in sorted(tranches, key=_tranche_priority_rank):
         amount = _to_float(tranche.get("amount", 0.0))
-        interest_rate = _to_float(tranche.get("interest_rate", tranche.get("rate", 0.0)))
-        fee_rate = _to_float(tranche.get("fee_rate", 0.0))
+        interest, fee = tranche_rates(tranche)
+        interest_rate = _to_float(interest)
+        fee_rate = _to_float(fee)
         interest_amount = amount * interest_rate
         fee_amount = amount * fee_rate
         dated_all_in_cost = calculate_tranche_xirr(tranche)

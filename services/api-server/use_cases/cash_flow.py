@@ -108,7 +108,10 @@ def _registered_source_cash_flow_request(project_data: Dict[str, Any]) -> Dict[s
     working_keys = ("feasibility_input", "pf_structure", "cost_assumptions", "sales_assumptions",
                     "product_mix", "productMix", "schedule", "project_schedule", "cashflow_input",
                     "sales_schedule", "salesCollectionSchedule")
-    if any(project_data.get(key) for key in working_keys):
+    legacy_terms = project_data.get("pfStructure")
+    if any(project_data.get(key) for key in working_keys) or (
+        "pf_structure" not in project_data and isinstance(legacy_terms, list) and legacy_terms
+    ):
         return None
     draft = project_data.get("feasibilityStudyV2Draft")
     if not isinstance(draft, dict):

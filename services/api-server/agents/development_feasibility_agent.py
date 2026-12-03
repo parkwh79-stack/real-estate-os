@@ -13,6 +13,7 @@ from core.calculations import (
     calculate_sales_value_ltv,
     calculate_profit_margin,
     sqm_to_py,
+    tranche_rates,
 )
 from core.logistics import (
     assess_logistics_risks,
@@ -27,7 +28,7 @@ from core.logistics import (
 from schemas.feasibility_study import FEASIBILITY_STUDY_SCHEMA_VERSION, FEASIBILITY_WORKBOOK_VERSION, ScheduleMilestone
 
 
-DEVELOPMENT_FEASIBILITY_AGENT_VERSION = "2.2.0"
+DEVELOPMENT_FEASIBILITY_AGENT_VERSION = "2.3.0"
 
 ASSET_CALCULATION_PROFILES = {
     "apartment": {
@@ -223,12 +224,14 @@ class DevelopmentFeasibilityAgent:
         program: Dict[str, Any],
         sales_assumptions: Dict[str, Any],
     ) -> Dict[str, Any]:
-        total_revenue = feasibility.get("total_revenue", 0)
+        total_revenue = feasibility.get("total_revenue")
         other_revenue = sales_assumptions.get("other_revenue", 0)
         saleable_area_sqm = program["saleableAreaSqm"]
         avg_price_per_sqm = sales_assumptions.get("avg_price_per_sqm")
-        if not total_revenue and avg_price_per_sqm and saleable_area_sqm:
-            total_revenue = avg_price_per_sqm * saleable_area_sqm + other_revenue
+        if total_revenue in (None, ""):
+            total_revenue = 0
+            if avg_price_per_sqm and saleable_area_sqm:
+                total_revenue = avg_price_per_sqm * saleable_area_sqm + other_revenue
         if not avg_price_per_sqm and saleable_area_sqm:
             avg_price_per_sqm = max(0, total_revenue - other_revenue) / saleable_area_sqm
 
@@ -247,15 +250,17 @@ class DevelopmentFeasibilityAgent:
         cost_assumptions: Dict[str, Any],
     ) -> Dict[str, Any]:
         construction_area_sqm = program["constructionAreaSqm"]
-        construction_cost = feasibility.get("construction_cost", 0)
+        construction_cost = feasibility.get("construction_cost")
         cost_per_sqm = cost_assumptions.get("construction_cost_per_sqm")
-        if not construction_cost and cost_per_sqm and construction_area_sqm:
-            construction_cost = cost_per_sqm * construction_area_sqm
+        if construction_cost in (None, ""):
+            construction_cost = cost_per_sqm * construction_area_sqm if cost_per_sqm and construction_area_sqm else 0
 
         land_cost = feasibility.get("land_cost", 0)
         finance_cost = feasibility.get("finance_cost", 0)
         other_cost = feasibility.get("other_cost", 0)
-        total_cost = feasibility.get("total_cost") or land_cost + construction_cost + finance_cost + other_cost
+        total_cost = feasibility.get("total_cost")
+        if total_cost in (None, ""):
+            total_cost = land_cost + construction_cost + finance_cost + other_cost
 
         return {
             "landCost": land_cost,
@@ -772,27 +777,20 @@ class DevelopmentFeasibilityAgent:
     def _financing_v2(self, pf_structure: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         rows = []
         for index, tranche in enumerate(pf_structure, start=1):
+            interest_rate, fee_rate = tranche_rates(tranche)
             rows.append({
                 "tranche_id": tranche.get("tranche_id") or tranche.get("tranche") or tranche.get("name") or f"tranche-{index}",
                 "name": tranche.get("name") or tranche.get("tranche") or f"Tranche {index}",
                 "priority": self._priority_label(tranche, index),
                 "amount": tranche.get("amount"),
-                "interest_rate": (
-                    tranche.get("interest_rate")
-                    if tranche.get("interest_rate") is not None
-                    else tranche.get("interestRate")
-                ),
-                "fee_rate": (
-                    tranche.get("fee_rate")
-                    if tranche.get("fee_rate") is not None
-                    else tranche.get("feeRate")
-                ),
+                "interest_rate": interest_rate,
+                "fee_rate": fee_rate,
                 "term_months": (
                     tranche.get("term_months")
                     if tranche.get("term_months") is not None
                     else tranche.get("maturityMonths")
                 ),
-                "repayment_source": tranche.get("repayment_source"),
+                "repayment_source": tranche.get("repayment_source") or tranche.get("repaymentSource"),
             })
         return rows
 

@@ -23,6 +23,19 @@ class RiskRegisterAgent:
             cash_flow = nested if isinstance(nested, dict) else {}
             cash_flow_source = "developerFeasibility.cashFlowRunResult"
         risks.extend(self._cash_flow_risks(cash_flow, cash_flow_source))
+        basis = artifacts.get("cashFlowBasisReview") or {}
+        if basis.get("status") in {"blocking", "needs_review"}:
+            risks.append(self._risk(
+                source_agent="FeasibilityCashflow",
+                source_artifact="cashFlowBasisReview",
+                category="Data Quality Risk",
+                code="CASH_FLOW_BASIS_RECONCILIATION",
+                title="현금흐름과 PF 입력 대사 필요",
+                description="선택한 승인 계산과 현재 검토의 사업수지 또는 대출 조건을 대사해야 합니다.",
+                severity="critical" if basis["status"] == "blocking" else "medium",
+                probability="medium",
+                mitigant="동일한 사업수지와 대출 조건을 확인한 뒤 각각의 검토를 다시 실행하세요.",
+            ))
         risks.extend(self._pf_structure_risks(artifacts.get("pfStructure") or {}))
         risks.extend(self._scenario_risks(artifacts.get("scenariosEvaluation") or {}))
         risks.extend(self._data_quality_risks(artifacts.get("dataQualityReview") or {}))

@@ -5,9 +5,10 @@ from core.agent_execution import require_successful_runtime
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List
 
-from core.calculations import normalize_tranche_priority
+from core.calculations import normalize_tranche_priority, tranche_rates
 from core.text_normalization import build_term_surface_record
 from agents.cash_flow_engine import run_cash_flow_engine
+from agents.consensus_review_cycle import cash_flow_basis_review
 from agents.orchestration_agent import OrchestrationAgent
 from agents.credit_review_agent import CreditReviewAgent
 from agents.market_evidence_agent import MarketEvidenceAgent
@@ -16,7 +17,7 @@ from agents.risk_register_agent import RiskRegisterAgent
 from agents.scenario_engine_agent import ScenarioEngineAgent
 from agent_platform.bootstrap import run_pod_ai_review_with_contract
 from schemas.scenario import ScenarioDrivers, ScenarioSetRequest, WaterfallRule
-from use_cases.pf_structure import build_pf_structure_input, execute_pf_structure_input
+from use_cases.pf_structure import PF_STRUCTURE_CALCULATION_VERSION, build_pf_structure_input, execute_pf_structure_input
 from schemas.orchestration import (
     AgentPodPlan,
     AgentPodRun,
@@ -29,10 +30,11 @@ from schemas.orchestration import (
     SharedDealStateGraph,
 )
 from use_cases.cash_flow import build_cash_flow_request_use_case
+from use_cases.approved_workbook_authority import has_authoritative_workbook_snapshot_binding
 from use_cases.collateral_review import is_collateral_review_current
 from use_cases.covenant_eod import evaluate_covenant_eod_use_case
 from use_cases.developability_score import score_developability_use_case
-from use_cases.statutory_cost_review import STATUTORY_COST_REVIEW_VERSION, build_statutory_cost_review
+from use_cases.statutory_cost_review import build_statutory_cost_review
 from use_cases.development_feasibility import analyze_development_feasibility_use_case, development_feasibility_input_basis
 from use_cases.product_planning import compare_product_planning_use_case
 from use_cases.land_ledger_import import enrich_land_ledger_use_case
@@ -42,6 +44,12 @@ from use_cases.marketability_review import analyze_marketability_use_case
 from use_cases.track_workflows import get_track_workflow_definition, normalize_workflow_track
 from use_cases.development_process import get_development_process
 from use_cases.pod_execution_coordinator import PodDependencyError, PodExecutionCoordinator
+from use_cases.chief_upstream_lineage import (
+    CHIEF_UPSTREAM_BINDING_VERSION,
+    PodUpstreamArtifactError,
+    SavedRecordLoader,
+    resolve_chief_upstream,
+)
 from agent_platform.domain_pod_runtime import run_domain_pod_with_contract
 from agent_platform.domain_agent_runtime import run_domain_agent_callable_with_contract
 from use_cases.chief_pod_records import (
@@ -630,6 +638,9 @@ def plan_chief_deal_orchestration_use_case(
                     podKey=pod.pod_key,
                     status=status,
                     progressPercent=stored_run.get("progressPercent", 0),
+                    attempted=bool(stored_run.get("artifactKeys") or stored_run.get("blockedAt")
+                                   or stored_run.get("failedAt") or stored_run.get("startedAt")
+                                   or stored_run.get("completedAt") or stored_run.get("domainAgentRunId")),
                     artifactKeys=stored_run.get("artifactKeys") or [],
                     podAiReviewIds=stored_run.get("podAiReviewIds") or [],
                     handoffIds=stored_run.get("handoffIds") or [],
@@ -725,9 +736,39 @@ class PodEvidenceUnavailableError(ValueError):
     """A required evidence source could not be read."""
 
 
+def _stored_chief_input_overlay(options: Dict[str, Any]) -> Dict[str, Any]:
+    allowed = {"parsedFacts", "parsedFactsSummary", "parsedFactPackage",
+               "approvedAssumptionOverrides", "activeAssumptionOverrides"}
+    saved = options.get("_storedChiefInputs") or {}
+    overlay = {key: value for key, value in saved.items() if key in allowed}
+    if options.get("_storedChiefLandEvidence"):
+        overlay["landEvidence"] = options["_storedChiefLandEvidence"]
+    return overlay
+
+
 def chief_project_evidence_basis(project_data: Dict[str, Any], options: Dict[str, Any]) -> Dict[str, Any]:
-    saved = options.get("_storedChiefLandEvidence")
-    return {**project_data, "landEvidence": saved} if saved else project_data
+    overlay = _stored_chief_input_overlay(options)
+    return {**project_data, **overlay} if overlay else project_data
+
+
+def _restore_unchanged_overlays(
+    data: Dict[str, Any], original: Dict[str, Any], bound: Dict[str, Any],
+) -> None:
+    for key, value in bound.items():
+        if data.get(key) == value:
+            if key in original:
+                data[key] = original[key]
+            else:
+                data.pop(key, None)
+
+
+def chief_pod_execution_order(
+    project_data: Dict[str, Any], options: Dict[str, Any] | None = None,
+) -> List[str]:
+    options = options or {}
+    basis = chief_project_evidence_basis(project_data, options)
+    pods = _agent_pods(_missing_inputs(basis), _workflow_track(basis, options))
+    return PodExecutionCoordinator().topological_order(pods)
 
 
 class PodMissingInputsError(ValueError):
@@ -801,16 +842,20 @@ def run_chief_deal_pod_use_case(
     event_sink: Callable[[Dict[str, Any]], Any] | None = None,
     calculation_sink: Callable[[Dict[str, Any]], Dict[str, Any]] | None = None,
     handoff_sink: Callable[[Dict[str, Any]], Dict[str, Any]] | None = None,
+    upstream_artifact_loader: SavedRecordLoader | None = None,
+    upstream_calculation_loader: SavedRecordLoader | None = None,
 ) -> Dict[str, Any]:
     """Publish the project working copy only after every Pod sink succeeds."""
     options = options or {}
-    working_copy = deepcopy(chief_project_evidence_basis(project_data, options))
-    stored_land_evidence = options.get("_storedChiefLandEvidence")
+    input_overlay = _stored_chief_input_overlay(options)
+    working_copy = deepcopy({**project_data, **input_overlay})
     try:
         result = _run_chief_deal_pod_on_copy(
             project_id, pod_key, working_copy, options,
             artifact_sink=artifact_sink, review_sink=review_sink, event_sink=event_sink,
             calculation_sink=calculation_sink, handoff_sink=handoff_sink,
+            upstream_artifact_loader=upstream_artifact_loader,
+            upstream_calculation_loader=upstream_calculation_loader,
         )
     except Exception as exc:
         # Keep business inputs/results atomic, but retain the failed attempt of
@@ -826,12 +871,8 @@ def run_chief_deal_pod_use_case(
             original_state.setdefault("podRuns", {}).setdefault(pod_key, {})["status"] = (
                 "blocked" if isinstance(exc, ValueError) else "failed")
         raise
-    if stored_land_evidence and working_copy.get("landEvidence") == stored_land_evidence:
-        # The ledger already stores these records. Keep the scoped read
-        # available to consumers without copying the package into the project.
-        working_copy.pop("landEvidence", None)
-        if "landEvidence" in project_data:
-            working_copy["landEvidence"] = project_data["landEvidence"]
+    # Keep authoritative record packages in their own repositories.
+    _restore_unchanged_overlays(working_copy, project_data, input_overlay)
     project_data.clear()
     project_data.update(working_copy)
     return result
@@ -848,6 +889,8 @@ def _run_chief_deal_pod_on_copy(
     event_sink: Callable[[Dict[str, Any]], Any] | None = None,
     calculation_sink: Callable[[Dict[str, Any]], Dict[str, Any]] | None = None,
     handoff_sink: Callable[[Dict[str, Any]], Dict[str, Any]] | None = None,
+    upstream_artifact_loader: SavedRecordLoader | None = None,
+    upstream_calculation_loader: SavedRecordLoader | None = None,
 ) -> Dict[str, Any]:
     """Execute a single agent pod, update its state, run the Event Bus triggers,
     and persist the updated orchestration state and derived metrics into the project.
@@ -901,6 +944,26 @@ def _run_chief_deal_pod_on_copy(
             ) or "자동 보강 가능 항목 없음"
             raise PodMissingInputsError(pod_key, still_needed, tried)
 
+    # Bind the actual outputs before capturing the input or calling a child.
+    # Both loaders use the same verified request/project scope as the sinks.
+    dependency_refs = _dependency_artifact_refs(target_pod, pod_runs)
+    ancestors: Dict[str, Any] = {}
+    bound_fields: Dict[str, Any] = {}
+    if (upstream_artifact_loader is None) != (upstream_calculation_loader is None):
+        raise RuntimeError("Chief Pod ancestry requires both scoped record loaders")
+    verified_lineage = upstream_artifact_loader is not None and upstream_calculation_loader is not None
+    if verified_lineage:
+        ancestors, bound_fields = resolve_chief_upstream(
+            project_id, target_pod, pods, pod_runs, upstream_artifact_loader, upstream_calculation_loader,
+        )
+        dependency_refs = {key: ancestors[key] for key in target_pod.dependencies}
+    original_bound_fields = {key: project_data[key] for key in bound_fields if key in project_data}
+    for key, value in bound_fields.items():
+        if value is None:
+            project_data.pop(key, None)
+        else:
+            project_data[key] = deepcopy(value)
+
     # 3. Execute the real domain use case and persist calculation/handoff records.
     now = datetime.now(timezone.utc).isoformat()
     finish_work_orders(incoming_orders, now=now, status="running")
@@ -915,9 +978,12 @@ def _run_chief_deal_pod_on_copy(
     input_snapshot = pod_input_snapshot(
         pod_key,
         project_data,
-        _dependency_artifact_refs(target_pod, pod_runs),
+        dependency_refs,
         options=options,
     )
+    if verified_lineage:
+        input_snapshot["upstreamBindingVersion"] = CHIEF_UPSTREAM_BINDING_VERSION
+        input_snapshot["verifiedAncestorArtifacts"] = ancestors
     input_hash = stable_digest(input_snapshot)
     try:
         artifact, domain_runtime = run_domain_pod_with_contract(
@@ -930,51 +996,74 @@ def _run_chief_deal_pod_on_copy(
         )
         require_successful_runtime(domain_runtime, label=pod_key)
         output_hash = stable_digest(artifact)
-        calculation_records = calculation_records_for_pod(
-            project_id=project_id,
-            pod_key=pod_key,
-            artifact_key=artifact_key,
-            artifact=artifact,
-            input_snapshot=input_snapshot,
-            project_data=project_data,
-            run_id=state.get("runId") or options.get("runId") or options.get("run_id"),
-            agent_run_id=domain_runtime.get("agentRunId"),
-        )
-        persisted_calculations = [
-            calculation_sink(record) if calculation_sink else record
-            for record in calculation_records
-        ]
-        calculation_run_ids = [
-            str(record.get("calculationRunId"))
-            for record in persisted_calculations
-            if record.get("calculationRunId")
-        ]
-        handoff_records = build_pod_handoffs(
-            project_id=project_id,
-            pod_key=pod_key,
-            artifact_key=artifact_key,
-            downstream_pods=coordinator.downstream_pods(pod_key, pods),
-            artifact=artifact,
-            calculation_run_ids=calculation_run_ids,
-            input_hash=input_hash,
-            output_hash=output_hash,
-            run_id=state.get("runId"),
-        )
-        persisted_handoffs = [
-            handoff_sink(record) if handoff_sink else record
-            for record in handoff_records
-        ]
-        handoff_ids = [
-            str(record.get("handoffId"))
-            for record in persisted_handoffs
-            if record.get("handoffId")
-        ]
+        replayed_artifact = None
+        if (
+            verified_lineage and domain_runtime.get("replayed") is True
+            and previous_run.get("inputHash") == input_hash
+            and previous_run.get("outputHash") == output_hash
+            and previous_run.get("domainAgentRunId") == domain_runtime.get("agentRunId")
+        ):
+            # An exact durable replay must keep the same published identities.
+            # Otherwise unchanged facts invalidate all existing dependents.
+            try:
+                own_refs, _ = resolve_chief_upstream(
+                    project_id, target_pod.model_copy(update={"dependencies": [pod_key]}),
+                    pods, pod_runs, upstream_artifact_loader, upstream_calculation_loader,
+                )
+            except PodUpstreamArtifactError:
+                pass  # Re-publish from the already verified execution if the stored record is unavailable.
+            else:
+                replayed_artifact = upstream_artifact_loader(own_refs[pod_key]["artifactKeys"][0])
+        if replayed_artifact:
+            artifact_key = replayed_artifact["artifactKey"]
+            calculation_run_ids = replayed_artifact.get("calculationRunIds") or []
+            handoff_ids = replayed_artifact.get("handoffIds") or []
+        else:
+            calculation_records = calculation_records_for_pod(
+                project_id=project_id,
+                pod_key=pod_key,
+                artifact_key=artifact_key,
+                artifact=artifact,
+                input_snapshot=input_snapshot,
+                project_data=project_data,
+                run_id=state.get("runId") or options.get("runId") or options.get("run_id"),
+                agent_run_id=domain_runtime.get("agentRunId"),
+            )
+            persisted_calculations = [
+                calculation_sink(record) if calculation_sink else record
+                for record in calculation_records
+            ]
+            calculation_run_ids = [
+                str(record.get("calculationRunId"))
+                for record in persisted_calculations
+                if record.get("calculationRunId")
+            ]
+            handoff_records = build_pod_handoffs(
+                project_id=project_id,
+                pod_key=pod_key,
+                artifact_key=artifact_key,
+                downstream_pods=coordinator.downstream_pods(pod_key, pods),
+                artifact=artifact,
+                calculation_run_ids=calculation_run_ids,
+                input_hash=input_hash,
+                output_hash=output_hash,
+                run_id=state.get("runId"),
+            )
+            persisted_handoffs = [
+                handoff_sink(record) if handoff_sink else record
+                for record in handoff_records
+            ]
+            handoff_ids = [
+                str(record.get("handoffId"))
+                for record in persisted_handoffs
+                if record.get("handoffId")
+            ]
         term_surface_metadata = _pod_term_surface_metadata(pod_key, artifact)
         artifact_record = {
             "projectId": project_id,
             "artifactKey": artifact_key,
             "podKey": pod_key,
-            "createdAt": now,
+            "createdAt": (artifacts.get(artifact_key) or {}).get("createdAt") or now,
             "schemaVersion": "realytics-chief-pod-artifact-v2",
             "termSurfaceMetadata": term_surface_metadata,
             "inputHash": input_hash,
@@ -986,10 +1075,14 @@ def _run_chief_deal_pod_on_copy(
             "domainAgentRuntime": domain_runtime,
             "result": artifact,
         }
+        if replayed_artifact:
+            # A verified artifact already owns its successful review. Do not
+            # start another review with the same ID and today's project context.
+            artifact_record = {**replayed_artifact, "domainAgentRuntime": domain_runtime}
         persisted_artifact = artifact_sink(artifact_record) if artifact_sink else artifact_record
         dispatched_orders: List[Dict[str, Any]] = []
-        pod_ai_review_ref: Dict[str, Any] | None = None
-        if pod_key in {"land_legal", "market_product", "pf_credit", "cost_schedule", "feasibility_cashflow", "public_policy"}:
+        pod_ai_review_ref = artifact_record.get("podAiReview")
+        if not replayed_artifact and pod_key in {"land_legal", "market_product", "pf_credit", "cost_schedule", "feasibility_cashflow", "public_policy"}:
             pod_ai_review = run_pod_ai_review_with_contract(
                 project_id=project_id,
                 pod_key=pod_key,
@@ -1026,6 +1119,7 @@ def _run_chief_deal_pod_on_copy(
         _transition_recalculation_events(incoming_events, "failed", event_sink, error="pod_execution_failed")
         raise
 
+    _restore_unchanged_overlays(project_data, original_bound_fields, bound_fields)
     _transition_recalculation_events(incoming_events, "completed", event_sink)
     finish_work_orders(incoming_orders, now=datetime.now(timezone.utc).isoformat(), status="executed", artifact_key=artifact_key)
     for order in incoming_orders:
@@ -1106,10 +1200,23 @@ def _run_chief_deal_pod_on_copy(
     for order in dispatched_orders:
         event_specs.append((f"pod_work_order:{order['workOrderId']}", [order["podKey"]]))
     previous_output_hash = previous_run.get("outputHash")
-    if previous_output_hash and previous_output_hash != output_hash:
-        event_specs.append(
-            (f"{pod_key}_output_changed", coordinator.downstream_pods(pod_key, pods))
-        )
+    output_changed = bool(previous_output_hash and previous_output_hash != output_hash)
+    published_keys = previous_run.get("artifactKeys") or []
+    lineage_changed = bool(verified_lineage and published_keys and artifact_key not in published_keys)
+    if output_changed or lineage_changed:
+        downstream = coordinator.downstream_pods(pod_key, pods)
+        if verified_lineage:
+            by_key = {pod.pod_key: pod for pod in pods}
+            # Ancestors are checked transitively at execution. Mark the same
+            # descendants stale immediately so their old packages are visible as such.
+            affected = {pod_key}
+            downstream = []
+            for key in coordinator.topological_order(pods):
+                if affected.intersection(by_key[key].dependencies):
+                    affected.add(key)
+                    downstream.append(key)
+        change = "output_changed" if output_changed else "lineage_rebound"
+        event_specs.append((f"{pod_key}_{change}", downstream))
     for trigger in dict.fromkeys(triggers):
         rule = next((r for r in recalc_rules if r["trigger"] == trigger), None)
         if rule:
@@ -1157,6 +1264,8 @@ def _run_chief_deal_pod_on_copy(
     plan = plan_chief_deal_orchestration_use_case(project_id, project_data, options)
     if supplement_log:
         plan["autoSupplements"] = supplement_log
+    if replayed_artifact:
+        plan["reusedPodArtifact"] = artifact_key
     return plan
 
 
@@ -1170,6 +1279,8 @@ def run_chief_deal_all_pods_use_case(
     event_sink: Callable[[Dict[str, Any]], Any] | None = None,
     calculation_sink: Callable[[Dict[str, Any]], Dict[str, Any]] | None = None,
     handoff_sink: Callable[[Dict[str, Any]], Dict[str, Any]] | None = None,
+    upstream_artifact_loader: SavedRecordLoader | None = None,
+    upstream_calculation_loader: SavedRecordLoader | None = None,
     max_recalculation_rounds: int = 2,
 ) -> Dict[str, Any]:
     """Execute the current track's pod graph in recommended order.
@@ -1189,10 +1300,7 @@ def run_chief_deal_all_pods_use_case(
 
     options = options or {}
     initial = plan_chief_deal_orchestration_use_case(project_id, project_data, options)
-    workflow_track = _workflow_track(project_data, options)
-    pods = _agent_pods(_missing_inputs(project_data), workflow_track)
-    preferred_order = list((initial.get("taskGraph") or {}).get("recommendedRunOrder") or [])
-    order = PodExecutionCoordinator().topological_order(pods, preferred_order)
+    order = chief_pod_execution_order(project_data, options)
 
     summary_rows: List[Dict[str, Any]] = []
     auto_supplements: List[Dict[str, Any]] = []
@@ -1212,6 +1320,8 @@ def run_chief_deal_all_pods_use_case(
                 event_sink=event_sink,
                 calculation_sink=calculation_sink,
                 handoff_sink=handoff_sink,
+                upstream_artifact_loader=upstream_artifact_loader,
+                upstream_calculation_loader=upstream_calculation_loader,
             )
             auto_supplements.extend(last_plan.get("autoSupplements") or [])
             run = next((item for item in last_plan.get("podRuns", []) if item.get("podKey") == pod_key), {})
@@ -1291,6 +1401,8 @@ def run_chief_deal_all_pods_use_case(
                     event_sink=event_sink,
                     calculation_sink=calculation_sink,
                     handoff_sink=handoff_sink,
+                    upstream_artifact_loader=upstream_artifact_loader,
+                    upstream_calculation_loader=upstream_calculation_loader,
                 )
                 recalculation_rows.append(
                     {
@@ -1364,6 +1476,8 @@ def run_chief_deal_pod_with_cascade_use_case(
     event_sink: Callable[[Dict[str, Any]], Any] | None = None,
     calculation_sink: Callable[[Dict[str, Any]], Dict[str, Any]] | None = None,
     handoff_sink: Callable[[Dict[str, Any]], Dict[str, Any]] | None = None,
+    upstream_artifact_loader: SavedRecordLoader | None = None,
+    upstream_calculation_loader: SavedRecordLoader | None = None,
     max_rounds: int = 2,
 ) -> Dict[str, Any]:
     """Run one Pod and automatically consume its recalculation events.
@@ -1385,12 +1499,14 @@ def run_chief_deal_pod_with_cascade_use_case(
         event_sink=event_sink,
         calculation_sink=calculation_sink,
         handoff_sink=handoff_sink,
+        upstream_artifact_loader=upstream_artifact_loader,
+        upstream_calculation_loader=upstream_calculation_loader,
     )
     rows: List[Dict[str, Any]] = []
     for round_index in range(1, max(0, max_rounds) + 1):
         state = project_data.get("chief_orchestration_state") or {}
         pod_runs = state.get("podRuns") or {}
-        order = list((plan.get("taskGraph") or {}).get("recommendedRunOrder") or [])
+        order = chief_pod_execution_order(project_data, options)
         pending = [
             key for key in order
             if key and (pod_runs.get(str(key)) or {}).get("status") == "needs_recalculation"
@@ -1414,6 +1530,8 @@ def run_chief_deal_pod_with_cascade_use_case(
                     event_sink=event_sink,
                     calculation_sink=calculation_sink,
                     handoff_sink=handoff_sink,
+                    upstream_artifact_loader=upstream_artifact_loader,
+                    upstream_calculation_loader=upstream_calculation_loader,
                 )
                 rows.append({
                     "podKey": target_key,
@@ -1484,13 +1602,16 @@ def _execute_pod_artifact(
         llm_required: bool = False,
     ) -> Any:
         from agents.development_feasibility_agent import DEVELOPMENT_FEASIBILITY_AGENT_VERSION
-        if agent_id == "DevelopmentFeasibilityAgent":
-            input_snapshot = development_feasibility_input_basis(project_data, options)
+
+        agent_version = {
+            "DevelopmentFeasibilityAgent": DEVELOPMENT_FEASIBILITY_AGENT_VERSION,
+            "PFStructuringAgent": PF_STRUCTURE_CALCULATION_VERSION,
+        }.get(agent_id, "1.0.0")
         try:
             output, envelope = run_domain_agent_callable_with_contract(
                 project_id=project_id,
                 agent_id=agent_id,
-                agent_version=DEVELOPMENT_FEASIBILITY_AGENT_VERSION if agent_id == "DevelopmentFeasibilityAgent" else "1.0.0",
+                agent_version=agent_version,
                 task_type=task_type,
                 domain=domain,
                 input_snapshot=input_snapshot,
@@ -1527,18 +1648,13 @@ def _execute_pod_artifact(
     if pod_key == "land_legal":
         workflow_run = _run_domain_workflow(project_id, "land_review", project_data, options)
         workflow_artifacts = workflow_run.get("artifacts") or {}
+        legal_options = {**options, "statutoryCostResearch": True}
         legal_pod_result = run_child_agent(
             agent_id="LegalReviewAgent",
             task_type="legal_permit_review",
             domain="land_legal",
-            input_snapshot={
-                "land": project_data.get("land"),
-                "landLedger": project_data.get("landLedger"),
-                "legalContext": project_data.get("legalContext"),
-                "sourceDocuments": project_data.get("source_documents"),
-                "statutoryCostReviewVersion": STATUTORY_COST_REVIEW_VERSION,
-            },
-            executor=lambda: run_legal_pod_use_case(project_id, project_data, {**options, "statutoryCostResearch": True}),
+            input_snapshot=pod_input_snapshot("land_legal", project_data, options=legal_options),
+            executor=lambda: run_legal_pod_use_case(project_id, project_data, legal_options),
             output_schema_name="LegalPodResult",
         )
         legal_review = legal_pod_result.get("legalReview") if isinstance(legal_pod_result, dict) else None
@@ -1552,13 +1668,7 @@ def _execute_pod_artifact(
             agent_id="DevelopabilityScoreAgent",
             task_type="developability_score",
             domain="land_legal",
-            input_snapshot={
-                "land": project_data.get("land"),
-                "landLedger": project_data.get("landLedger"),
-                "regulation": project_data.get("regulation"),
-                "legal": legal_review,
-                "buildableEnvelope": buildable_envelope,
-            },
+            input_snapshot=pod_input_snapshot("public_policy", developability_project_data),
             executor=lambda: score_developability_use_case(developability_project_data),
             output_schema_name="DevelopabilityScore",
         )
@@ -1621,10 +1731,7 @@ def _execute_pod_artifact(
                 agent_id="MarketEvidenceAgent",
                 task_type="market_evidence_reconciliation",
                 domain="market_product",
-                input_snapshot={
-                    "market": project_data.get("market"),
-                    "marketEvidence": project_data.get("marketEvidence") or project_data.get("market_evidence"),
-                },
+                input_snapshot=pod_input_snapshot("market_product", project_data, options=options),
                 executor=lambda: MarketEvidenceAgent().review(project_data),
                 output_schema_name="MarketEvidenceReview",
             )
@@ -1643,10 +1750,12 @@ def _execute_pod_artifact(
                 task_type="marketability_analysis",
                 domain="market_product",
                 input_snapshot={
+                    **pod_input_snapshot("market_product", project_data, options=options),
                     "marketEvidenceReview": market_evidence_review,
-                    "productMix": project_data.get("productMix") or project_data.get("product_mix"),
                 },
-                executor=lambda: analyze_marketability_use_case(project_data, options),
+                executor=lambda: analyze_marketability_use_case({
+                    **project_data, "marketEvidenceReview": market_evidence_review,
+                }),
                 output_schema_name="MarketabilityAnalysis",
             ),
         }
@@ -1663,11 +1772,7 @@ def _execute_pod_artifact(
                 agent_id="ProductPlanningAgent",
                 task_type="product_planning_comparison",
                 domain="market_product",
-                input_snapshot={
-                    "assetType": project_data.get("assetType"),
-                    "productMix": project_data.get("productMix") or project_data.get("product_mix"),
-                    "marketability": artifact["marketabilityAnalysis"],
-                },
+                input_snapshot=pod_input_snapshot("market_product", project_data, options=options),
                 executor=lambda: compare_product_planning_use_case(project_data),
                 output_schema_name="ProductPlanningComparison",
             )
@@ -1680,8 +1785,8 @@ def _execute_pod_artifact(
                 task_type="market_product_depth_analysis",
                 domain="market_product",
                 input_snapshot={
+                    **pod_input_snapshot("market_product", project_data, options=options),
                     "marketability": artifact["marketabilityAnalysis"],
-                    "productMix": project_data.get("productMix") or project_data.get("product_mix"),
                 },
                 executor=lambda: MarketProductDepthAgent().analyze(
                     project_data, artifact["marketabilityAnalysis"], options=options,
@@ -1728,17 +1833,13 @@ def _execute_pod_artifact(
         workflow_artifacts = workflow_run.get("artifacts") or {}
         feasibility = workflow_artifacts.get("developerFeasibility")
         if not isinstance(feasibility, dict):
+            development_basis = development_feasibility_input_basis(project_data)
             feasibility = run_child_agent(
                 agent_id="DevelopmentFeasibilityAgent",
                 task_type="development_feasibility_analysis",
                 domain="feasibility_cashflow",
-                input_snapshot={
-                    "feasibilityInput": project_data.get("feasibility_input"),
-                    "feasibilityStudyV2": project_data.get("feasibilityStudyV2"),
-                    "productMix": project_data.get("productMix") or project_data.get("product_mix"),
-                    "schedule": project_data.get("schedule"),
-                },
-                executor=lambda: analyze_development_feasibility_use_case(project_data, options),
+                input_snapshot=development_basis,
+                executor=lambda: analyze_development_feasibility_use_case(development_basis),
                 output_schema_name="DevelopmentFeasibilityResult",
                 deterministic_authority_required=True,
             )
@@ -1770,6 +1871,13 @@ def _execute_pod_artifact(
                 "message": "월별 현금흐름을 계산하지 못했습니다. 입력 근거와 계산 상태를 확인해 주세요.",
                 "reason": "cash_flow_engine_input_not_ready",
             }
+        if artifact.get("cashFlowRunResult"):
+            canonical_study = project_data.get("canonicalFeasibilityStudyV2")
+            artifact["cashFlowBasisReview"] = cash_flow_basis_review(
+                project_data, artifact["developerFeasibility"], artifact["cashFlowRunResult"],
+                artifact["cashFlowRunRequest"],
+                canonical=isinstance(canonical_study, dict) and has_authoritative_workbook_snapshot_binding(canonical_study),
+            )
         project_data["developerFeasibility"] = artifact["developerFeasibility"]
         if artifact.get("returnMetrics"):
             project_data["returnMetrics"] = artifact["returnMetrics"]
@@ -1777,7 +1885,6 @@ def _execute_pod_artifact(
             project_data["feasibility"] = artifact["feasibility"]
         if isinstance(artifact.get("cashFlowRunResult"), dict):
             project_data["cashFlowRunResult"] = artifact["cashFlowRunResult"]
-        _apply_feasibility_summary_to_project(project_data, feasibility)
         artifact["statutoryCostReview"] = build_statutory_cost_review(
             project_data,
             legal_review=project_data.get("legalPermitReview"),
@@ -1911,16 +2018,17 @@ def _execute_pod_artifact(
                 agent_id="PublicFeasibilityAgent",
                 task_type="public_policy_developability_review",
                 domain="public_policy",
-                input_snapshot={
-                    "land": project_data.get("land"),
-                    "legalContext": project_data.get("legalContext"),
-                    "developabilityScore": project_data.get("developabilityScore"),
-                },
+                input_snapshot=pod_input_snapshot("public_policy", project_data),
                 executor=lambda: score_developability_use_case(project_data),
                 output_schema_name="PublicPolicyDevelopabilityReview",
             ),
+            "reviewScope": "preliminary_developability",
+            "analysisOnly": True,
+            "reportEligible": False,
+            "unsupportedTasks": ["dedicated_policy_simulation", "public_contribution_optimization"],
             "policyNotes": [
-                "Public-policy pod currently reuses developability and regulation evidence until dedicated policy simulation agents are implemented.",
+                "토지·규제·사업성·시장성 근거로 개발가능성을 예비 검토했습니다.",
+                "공공기여 조건 산정과 정책 시뮬레이션은 추가 검토가 필요합니다.",
             ],
         }
         project_data["publicPolicyReview"] = artifact
@@ -2150,6 +2258,7 @@ def _current_standard_artifacts(project_data: Dict[str, Any]) -> Dict[str, Any]:
         "developerFeasibility",
         "feasibility",
         "cashFlowRunResult",
+        "cashFlowBasisReview",
         "returnMetrics",
         "pfStructure",
         "legalPermitReview",
@@ -2245,6 +2354,7 @@ def _scenario_pf_structure(project_data: Dict[str, Any], options: Dict[str, Any]
         amount = _number(item.get("amount", item.get("loanAmount", item.get("principal")))) or 0.0
         if amount <= 0:
             continue
+        interest_rate, fee_rate = tranche_rates(item)
         tranches.append(
             {
                 "tranche": str(item.get("tranche") or item.get("name") or f"Tr.{index}"),
@@ -2253,8 +2363,8 @@ def _scenario_pf_structure(project_data: Dict[str, Any], options: Dict[str, Any]
                     item.get("priority") or item.get("repaymentPriority"),
                     index,
                 ),
-                "interestRate": _number(item.get("interestRate", item.get("interest_rate"))) or 0.0,
-                "feeRate": _number(item.get("feeRate", item.get("fee_rate"))) or 0.0,
+                "interestRate": _number(interest_rate) or 0.0,
+                "feeRate": _number(fee_rate) or 0.0,
             }
         )
     if tranches:
@@ -2270,37 +2380,6 @@ def _number(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
-
-
-def _apply_feasibility_summary_to_project(project_data: Dict[str, Any], feasibility: Dict[str, Any]) -> None:
-    """Sync computed feasibility totals back into feasibility_input so downstream
-    engines (cash flow, PF) read them. DevelopmentFeasibilityAgent.analyze returns
-    the totals under ``revenue``/``costs``/``developerReturns`` (not
-    revenueAssumptions/costBreakdown) — reading the wrong keys previously left
-    feasibility_input un-synced. Only fills a field when it has a positive value
-    and is missing/zero in feasibility_input (never overwrites real input)."""
-    feasibility_input = project_data.setdefault("feasibility_input", {})
-    revenue = feasibility.get("revenue") or feasibility.get("revenueAssumptions") or {}
-    costs = feasibility.get("costs") or feasibility.get("costBreakdown") or {}
-    returns = feasibility.get("developerReturns") or feasibility.get("summary") or {}
-
-    def _fill(key: str, value: Any) -> None:
-        if value in (None, "") or not isinstance(value, (int, float)) or value <= 0:
-            return
-        if not feasibility_input.get(key):
-            feasibility_input[key] = value
-
-    if isinstance(revenue, dict):
-        _fill("total_revenue", revenue.get("totalRevenue") or revenue.get("total_revenue"))
-    if isinstance(costs, dict):
-        _fill("total_cost", costs.get("totalCost") or costs.get("total_cost"))
-        _fill("construction_cost", costs.get("constructionCost") or costs.get("construction_cost"))
-        _fill("land_cost", costs.get("landCost") or costs.get("land_cost"))
-        _fill("finance_cost", costs.get("financeCost") or costs.get("finance_cost"))
-    if isinstance(returns, dict):
-        profit_margin = returns.get("profitMargin") or returns.get("developerProfitMargin")
-        if profit_margin not in (None, ""):
-            project_data.setdefault("expected_results", {})["profit_margin"] = profit_margin
 
 
 def _documents(project_data: Dict[str, Any]) -> List[Dict[str, Any]]:

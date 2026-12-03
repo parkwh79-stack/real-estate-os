@@ -92,6 +92,9 @@ def test_chief_stores_executed_request_hash_and_reopens_comparable_run(monkeypat
     assert "sourcesAndUses" in request and "productMix" in request
     assert "monthlyFinancing" not in request
     assert child_inputs == [request]
+    assert request["pfStructure"] == artifact["developerFeasibility"]["cashFlowRunRequestDraft"]["pfStructure"]
+    assert artifact["cashFlowBasisReview"]["sourceMode"] == "working_inputs"
+    assert artifact["cashFlowBasisReview"]["status"] == "clear"
     replay = run_cash_flow_engine(request)
     assert replay["summary"] == artifact["cashFlowRunResult"]["summary"]
     assert replay["monthlyCashFlow"] == artifact["cashFlowRunResult"]["monthlyCashFlow"]
@@ -251,3 +254,127 @@ def test_cf_pod_binds_consumed_parsing_source_without_other_project_metadata():
     second = pod_input_snapshot("feasibility_cashflow", data)
     assert analyze_development_feasibility_use_case(data)["dataQuality"]["source"] == "second-workbook"
     assert stable_digest(first) != stable_digest(second)
+
+
+@pytest.mark.parametrize(("pod_key", "field"), [
+    ("land_legal", "land_evidence"),
+    ("land_legal", "covenants"),
+    ("market_product", "document_market_evidence"),
+    ("market_product", "parsedFacts"),
+    ("market_product", "rental_assumptions"),
+    ("market_product", "parserApprovedInputBindings"),
+    ("cost_schedule", "legalPermitReview"),
+    ("feasibility_cashflow", "costSchedule"),
+    ("feasibility_cashflow", "feasibilityStudyV2Draft"),
+    ("public_policy", "regulation"),
+    ("public_policy", "returnMetrics"),
+    ("public_policy", "marketabilityAnalysis"),
+])
+def test_chief_pod_snapshot_changes_when_consumed_input_changes(pod_key, field):
+    data = project()
+    before = stable_digest(pod_input_snapshot(pod_key, data))
+    data[field] = {"sourceVersion": "next"}
+    assert stable_digest(pod_input_snapshot(pod_key, data)) != before
+
+
+def test_market_snapshot_tracks_verified_comparison_rows_without_actor_churn():
+    data = project()
+    original = {"_reviewedMarketEvidence": [{"evidenceId": "verified-price-1"}], "user_id": "first"}
+    restated = {**original, "user_id": "second"}
+    changed = {**restated, "_reviewedMarketEvidence": [{"evidenceId": "verified-price-2"}]}
+    snapshot = pod_input_snapshot("market_product", data, options=original)
+    assert pod_input_snapshot("market_product", data, options=restated) == snapshot
+    assert pod_input_snapshot("market_product", data, options=changed) != snapshot
+
+
+@pytest.mark.parametrize("approved_rate", [0.04, 0.07])
+def test_approved_cash_flow_distinguishes_conflicting_loan_terms_with_same_totals(monkeypatch, approved_rate):
+    data = project()
+    data["pf_structure"][0].update(interest_rate=0.04, fee_rate=0.02, term_months=12)
+    canonical = approved_study()
+    canonical["metrics"] = {"total_revenue": 1000, "total_cost": 600}
+    canonical["monthly_cash_flow"][0]["cash_out"]["other_cost"] = 600
+    canonical["financing"] = [{
+        "tranche_id": "senior", "name": "Senior", "priority": "senior", "amount": 900,
+        "interest_rate": approved_rate, "fee_rate": 0.02, "term_months": 12,
+    }]
+    data["canonicalFeasibilityStudyV2"] = deepcopy(canonical)
+    artifact, child_inputs = execute(monkeypatch, data)
+    request = artifact["cashFlowRunRequest"]
+    basis = artifact["cashFlowBasisReview"]
+
+    assert child_inputs == [request]
+    assert request["pfStructure"][0]["interestRate"] == approved_rate
+    assert artifact["developerFeasibility"]["cashFlowRunRequestDraft"]["pfStructure"][0]["interestRate"] == 0.04
+    assert data["pf_structure"][0]["interest_rate"] == 0.04
+    assert data["canonicalFeasibilityStudyV2"] == canonical
+    assert basis["status"] == ("clear" if approved_rate == 0.04 else "blocking")
+    assert [conflict["field"] for conflict in basis["conflicts"]] == ([] if approved_rate == 0.04 else ["pfStructure"])
+
+
+def test_market_agent_recomputes_when_document_terms_change(monkeypatch):
+    monkeypatch.setenv("REALYTICS_LIVE_MARKET_COMPARABLES", "false")
+    data = project()
+    data["document_market_evidence"] = {"proposedPricePerPy": 8_000_000}
+    agent = chief.OrchestrationAgent()
+    baseline = agent.run_workflow(data["id"], data, "marketability")
+    data["document_market_evidence"]["proposedPricePerPy"] = 9_000_000
+    changed = agent.run_workflow(data["id"], data, "marketability")
+
+    for run, price in ((baseline, 8_000_000), (changed, 9_000_000)):
+        evidence = run["artifacts"]["marketEvidenceReview"]
+        assert evidence["marketPayloadPatch"]["market"]["proposedPricePerPy"] == price
+    baseline_evidence_run = next(run for run in baseline["agentRuntimeExecutions"] if run["taskType"] == "market_evidence_reconciliation")
+    changed_evidence_run = next(run for run in changed["agentRuntimeExecutions"] if run["taskType"] == "market_evidence_reconciliation")
+    assert baseline_evidence_run["agentRunId"] != changed_evidence_run["agentRunId"]
+    assert changed_evidence_run.get("replayed") is False
+
+
+def test_chief_feasibility_workflow_records_its_effective_working_inputs():
+    data = project()
+    data["pf_structure"][0].update(interest_rate=0.05, fee_rate=0.01, term_months=9)
+    basis = pod_input_snapshot("feasibility_cashflow", data)["developmentFeasibilityInput"]
+    artifact = chief._execute_pod_artifact(data["id"], "feasibility_cashflow", data, {})
+    development_run, cash_flow_run = records(data, artifact)
+
+    assert development_run["inputSnapshot"] == basis
+    assert development_run["resultSnapshot"]["cashFlowRunRequestDraft"]["pfStructure"] == cash_flow_run["inputSnapshot"]["pfStructure"]
+    assert cash_flow_run["inputSnapshot"]["pfStructure"][0]["interestRate"] == 0.05
+    assert artifact["cashFlowBasisReview"]["status"] == "clear"
+
+
+def test_chief_feasibility_keeps_explicit_zero_and_does_not_promote_calculated_totals():
+    data = project(construction=0)
+    data["feasibility_input"].pop("total_cost")
+    data["architectural_plan"] = {"gross_floor_area_sqm": 100}
+    data["cost_assumptions"] = {"construction_cost_per_sqm": 9}
+    original_inputs = deepcopy(data["feasibility_input"])
+    data["expected_results"] = {"profit_margin": 0}
+
+    artifact = chief._execute_pod_artifact(data["id"], "feasibility_cashflow", data, {})
+
+    costs = artifact["developerFeasibility"]["costs"]
+    assert costs["constructionCost"] == 0
+    assert costs["totalCost"] == 200
+    assert data["feasibility_input"] == original_inputs
+    assert data["expected_results"]["profit_margin"] == 0
+
+
+def test_legacy_input_tranches_feed_chief_cash_flow_and_pf_without_reclassifying_results():
+    data = project()
+    data["pfStructure"] = data.pop("pf_structure")
+    data["pfStructure"][0]["interest_rate"] = 0.06
+
+    cash_flow = build_cash_flow_request_use_case(data)
+    pf_input = pod_input_snapshot("pf_credit", data)["pfStructureInput"]
+    assert cash_flow["pfStructure"][0]["amount"] == pf_input["tranches"][0]["amount"] == 900
+    assert cash_flow["pfStructure"][0]["interestRate"] == pf_input["tranches"][0]["interest_rate"] == 0.06
+    assert "pf_structure" not in data
+
+    data["pf_structure"] = []
+    assert build_cash_flow_request_use_case(data)["pfStructure"] == []
+    assert pod_input_snapshot("pf_credit", data)["pfStructureInput"]["tranches"] == []
+    del data["pf_structure"]
+    data["pfStructure"] = {"total_pf_amount": 900, "tranches": [{"amount": 900}]}
+    assert build_cash_flow_request_use_case(data)["pfStructure"] == []
+    assert pod_input_snapshot("pf_credit", data)["pfStructureInput"]["tranches"] == []

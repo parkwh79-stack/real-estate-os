@@ -92,9 +92,13 @@ def test_explicit_zero_rates_and_removed_lists_are_not_restored_from_project():
     data = project()
     for overrides in ({"tranches": []}, {"productMix": []}):
         assert _build_scenario_request("p", data, overrides) is None
-    request = _build_scenario_request("p", data, {"tranches": [{"tranche": "A", "amount": 100,
-        "interestRate": 0, "interest_rate": .08, "feeRate": 0, "fee_rate": .01}]})
+    overrides = {"tranches": [{"tranche": "A", "amount": 100,
+        "interestRate": 0, "interest_rate": .08, "feeRate": 0, "fee_rate": .01}]}
+    request = _build_scenario_request("p", data, overrides)
     assert request.pfStructure[0].interestRate == request.pfStructure[0].feeRate == 0
+    pf_result = execute_pf_structure_input(build_pf_structure_input(data, overrides))
+    assert pf_result["tranches"][0]["interest_rate"] == pf_result["tranches"][0]["fee_rate"] == 0
+    assert overrides["tranches"][0]["interest_rate"] == .08
 
 
 @pytest.mark.parametrize("overrides", [
@@ -202,3 +206,27 @@ def test_pf_pod_refers_to_review_scope_without_replacing_loan_or_valuation_input
     assert stale["collateralReview"]["status"] == "stale"
     assert stale["collateralReview"]["matchedParcelCount"] is None
     assert stale["pfStructureInput"] == scoped["pfStructureInput"]
+
+
+@pytest.mark.parametrize(
+    ("terms", "annual_interest", "fees"),
+    [
+        ({"interestRate": 0.05, "feeRate": 0.01}, 30, 6),
+        ({"interest_rate": 0, "interestRate": 0.05, "fee_rate": 0, "feeRate": 0.01}, 0, 0),
+        ({"rate": 0.05, "fee_rate": 0.01}, 30, 6),
+    ],
+)
+def test_pf_metrics_use_same_alias_values_as_cash_flow(terms, annual_interest, fees):
+    from use_cases.cash_flow import build_cash_flow_request_use_case
+
+    data = project()
+    data["pf_structure"] = [{"tranche": "Senior", "amount": 600, "priority": 1, **terms}]
+    cash_flow_terms = build_cash_flow_request_use_case(data)["pfStructure"][0]
+    pf_terms = execute_pf_structure_input(build_pf_structure_input(data))["tranches"][0]
+    assert pf_terms["interest_rate"] == cash_flow_terms["interestRate"]
+    assert pf_terms["fee_rate"] == cash_flow_terms["feeRate"]
+    scenario_terms = _build_scenario_request("pf-input-capture", data, {}).model_dump(mode="json")["pfStructure"][0]
+    assert scenario_terms["interestRate"] == cash_flow_terms["interestRate"]
+    assert scenario_terms["feeRate"] == cash_flow_terms["feeRate"]
+    assert pf_terms["annual_interest"] == annual_interest
+    assert pf_terms["fee_amount"] == fees

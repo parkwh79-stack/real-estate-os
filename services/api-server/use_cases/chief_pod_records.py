@@ -18,45 +18,46 @@ from agents.development_feasibility_agent import DEVELOPMENT_FEASIBILITY_AGENT_V
 from use_cases.cash_flow_dependencies import financial_input_hash
 from use_cases.development_feasibility import development_feasibility_input_basis
 from use_cases.statutory_cost_review import STATUTORY_COST_REVIEW_VERSION, build_statutory_cost_review
-from use_cases.pf_structure import build_pf_structure_input
+from use_cases.pf_structure import PF_STRUCTURE_CALCULATION_VERSION, build_pf_structure_input
 from use_cases.calculation_run_capture import (
     scenario_engine_run_payloads,
     stress_test_run_payload,
 )
 
 
+_LAND_CONSTRAINT_KEYS = (
+    "land", "site", "pnu", "landLedger", "land_ledger", "land_acquisition", "land_acquisition_ratio",
+    "landEvidence", "land_evidence", "regulation", "zoning", "regulatoryConstraintSnapshot",
+    "regulatory_constraint_snapshot", "siteParcelSnapshotId", "site_parcel_snapshot_id",
+)
+
+_DOCUMENT_KEYS = ("source_documents", "sourceDocuments", "parsedFacts", "parsed_facts")
+_DEVELOPABILITY_KEYS = (
+    "feasibility_input", "returnMetrics", "marketability", "marketabilityAnalysis",
+)
+
 _POD_INPUT_KEYS: Dict[str, tuple[str, ...]] = {
     "land_legal": (
-        "land", "landLedger", "landEvidence", "regulation", "regulatoryConstraintSnapshot",
-        "schedule", "covenants", "legalContext", "source_documents",
+        *_LAND_CONSTRAINT_KEYS, *_DOCUMENT_KEYS, *_DEVELOPABILITY_KEYS,
+        "project", "assetType", "architectural_plan", "schedule", "project_schedule",
+        "businessEvents", "business_events", "covenants", "legalContext", "legal_context",
+        "parserApprovedInputBindings", "landLedgerSources",
     ),
     "market_product": (
-        "market", "marketEvidence", "product_mix", "productMix", "land", "landLedger",
-        "regulation", "regulatoryConstraintSnapshot", "buildableEnvelope", "source_documents",
+        *_LAND_CONSTRAINT_KEYS, *_DOCUMENT_KEYS,
+        "project", "assetType", "asset_type", "architectural_plan",
+        "market", "marketEvidence", "market_evidence", "document_market_evidence",
+        "documentMarketEvidence", "rental_assumptions", "rentalAssumptions", "product_mix",
+        "productMix", "buildableEnvelope", "parserApprovedInputBindings",
     ),
-    "cost_schedule": ("feasibility_input", "costs", "schedule", "project_schedule", "source_documents"),
+    "cost_schedule": (
+        *_DOCUMENT_KEYS, "costs", "legalPermitReview", "parserApprovedInputBindings",
+    ),
     "feasibility_cashflow": (
-        "project",
-        "land",
-        "regulation",
-        "architectural_plan",
-        "feasibility_input",
-        "feasibilityStudyV2",
-        "canonicalFeasibilityStudyV2",
-        "cost_assumptions",
-        "sales_assumptions",
-        "cashflow_input",
-        "sales_schedule",
-        "salesCollectionSchedule",
-        "logistics",
-        "version",
-        "product_mix",
-        "productMix",
-        "schedule",
-        "pf_structure",
-        "marketabilityAnalysis",
-        "regulatoryConstraintSnapshot",
-        "buildableEnvelope",
+        *_DOCUMENT_KEYS, "id", "feasibilityStudyV2Draft", "feasibilityInputReview",
+        "landLedger", "land_ledger", "landEvidence", "regulatoryConstraintSnapshot",
+        "buildableEnvelope", "marketabilityAnalysis", "marketEvidenceReview", "costSchedule",
+        "legalPermitReview", "parserApprovedInputBindings",
     ),
     "pf_credit": (
         "pf_structure",
@@ -70,7 +71,19 @@ _POD_INPUT_KEYS: Dict[str, tuple[str, ...]] = {
         "regulatoryConstraintSnapshot",
         "buildableEnvelope",
     ),
-    "public_policy": ("land", "landLedger", "legalContext", "developabilityScore", "source_documents"),
+    "public_policy": (
+        *_LAND_CONSTRAINT_KEYS, *_DOCUMENT_KEYS, *_DEVELOPABILITY_KEYS,
+        "legalContext", "legalPermitReview", "publicContribution", "public_contribution", "policy",
+    ),
+}
+
+_POD_OPTION_KEYS = {
+    "land_legal": (
+        "landLedgerOptions", "autoEnrichLand", "forceRefreshLandEvidence",
+        "officialLandPriceBaseYear", "parsedDocuments", "lawContext", "law_context",
+        "permitEvidenceStatus",
+    ),
+    "market_product": ("_reviewedMarketEvidence", "allowPlanningBenchmark", "podAiReviewMode", "pod_ai_review_mode"),
 }
 
 
@@ -93,25 +106,45 @@ def pod_input_snapshot(
     }
     snapshot["dependencyArtifacts"] = dependency_artifacts or {}
     snapshot["activeAssumptionOverrides"] = project_data.get("activeAssumptionOverrides") or []
-    if pod_key in {"cost_schedule", "feasibility_cashflow"}:
+    analysis_options = {key: options[key] for key in _POD_OPTION_KEYS.get(pod_key, ()) if options and key in options}
+    if analysis_options:
+        snapshot["analysisOptions"] = analysis_options
+    if pod_key in {"cost_schedule", "feasibility_cashflow", "market_product"}:
         snapshot["developmentFeasibilityVersion"] = DEVELOPMENT_FEASIBILITY_AGENT_VERSION
+        snapshot["developmentFeasibilityInput"] = development_feasibility_input_basis(
+            project_data, options if pod_key == "cost_schedule" else None,
+        )
     if pod_key in {"land_legal", "cost_schedule", "feasibility_cashflow"}:
         snapshot["statutoryCostReviewVersion"] = STATUTORY_COST_REVIEW_VERSION
     if pod_key in {"cost_schedule", "feasibility_cashflow"}:
         snapshot["statutoryCostEvidenceProjection"] = build_statutory_cost_review(
             project_data, legal_review={},
         )
-    if pod_key == "cost_schedule":
-        snapshot["developmentFeasibilityInput"] = development_feasibility_input_basis(project_data, options)
     if pod_key == "feasibility_cashflow":
         metadata = project_data.get("_meta")
-        if isinstance(metadata, dict) and "parsing_source" in metadata:
-            snapshot["parsingSource"] = metadata["parsing_source"]
+        if isinstance(metadata, dict):
+            if "parsing_source" in metadata:
+                snapshot["parsingSource"] = metadata["parsing_source"]
+            if isinstance(project_data.get("feasibilityStudyV2Draft"), dict):
+                snapshot["workbookCandidateRegistration"] = {
+                    key: metadata[key] for key in (
+                        "feasibilityWorkbookCandidates", "latestFeasibilityWorkbookCandidateId",
+                    ) if key in metadata
+                }
+        # The calculation records the saved reviews of working inputs, including
+        # provenance changes where the numeric inputs themselves are unchanged.
+        from use_cases.feasibility_workbook_llm import feasibility_review_state
+
+        review = feasibility_review_state(project_data)
+        snapshot["workingInputReviews"] = {
+            key: review[key] for key in ("fieldReviews", "termReviews")
+        }
     if pod_key == "pf_credit":
         # Risk/credit agents consume the project as well as the PF request.
         # Exclude only the orchestration bookkeeping that this run itself writes.
         snapshot["pfReviewInput"] = {key: value for key, value in project_data.items()
                                      if key != "chief_orchestration_state"}
+        snapshot["pfStructureCalculationVersion"] = PF_STRUCTURE_CALCULATION_VERSION
         snapshot["pfStructureInput"] = build_pf_structure_input(project_data, options)
         snapshot["scenarioOptions"] = {key: (options or {}).get(key) for key in
             ("productMix", "pfStructure", "tranches", "totalRevenue", "total_revenue", "units", "scenarioDrivers", "waterfallRule")
@@ -253,7 +286,7 @@ def calculation_records_for_pod(
                     artifact_key=artifact_key,
                     engine_key="development_feasibility",
                     result=feasibility,
-                    input_snapshot=input_snapshot,
+                    input_snapshot=input_snapshot.get("developmentFeasibilityInput", input_snapshot),
                 )
             )
         cash_flow = artifact.get("cashFlowRunResult")

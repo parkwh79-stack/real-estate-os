@@ -85,6 +85,33 @@ def test_manual_refresh_is_not_noop_after_all_pods_completed():
     assert result["triggered"] is True
 
 
+def test_manual_reanalysis_respects_selected_fund_order():
+    calls = []
+
+    def run(pid, pod, project, options, **kwargs):
+        calls.append(pod)
+        return {"status": "completed"}
+
+    result = reanalyze_after_evidence_use_case(
+        "p", {}, completed_pod_keys=set(ALL_PODS),
+        options={"workflowTrack": "fund"}, run_pod=run,
+    )
+    assert calls == ["market_product", "pf_credit", "feasibility_cashflow", "land_legal", "cost_schedule", "public_policy"]
+    assert result["targets"] == calls
+
+
+def test_proven_exact_replay_is_reported_without_invalidating_current_artifact():
+    data = {"chief_orchestration_state": {"podRuns": {"market_product": {
+        "status": "completed", "inputHash": "exact", "artifactKeys": ["saved-market"],
+    }}}}
+    result = reanalyze_after_evidence_use_case(
+        "p", data, completed_pod_keys=set(ALL_PODS), changed_document_types=["market"],
+        run_pod=lambda *args, **kwargs: {"reusedPodArtifact": "saved-market"},
+    )
+    assert result["cascadeComplete"] is True
+    assert result["reusedCount"] == 1
+
+
 def test_execution_error_not_misreported_as_missing_evidence():
     def fail(*args, **kwargs):
         raise RuntimeError("private connection details")

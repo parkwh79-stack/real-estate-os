@@ -22,6 +22,7 @@ test("opening the deal room loads its plan and execution starts only after a cli
       requestedPodCount: 1,
       completedCount: 1,
       blockedCount: 0,
+      status: "completed",
       rows: [],
     },
   };
