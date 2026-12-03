@@ -248,11 +248,20 @@ test("분양가와 학교용지부담금은 검토 계산 저장과 별도로 �
   const archiveId = "b".repeat(64);
   const basisHash = "d".repeat(64);
   const approval = { archiveId, fileName: "분양공고 승인서.pdf" };
+  const componentRows = [
+    { key: "landCost", label: "택지비 합계", amountPerUnitKrw: 300_000_000 },
+    { key: "aboveGroundBasicConstructionCost", label: "지상층 기본형건축비", amountPerUnitKrw: 190_000_000 },
+    { key: "belowGroundBasicConstructionCost", label: "지하층 기본형건축비", amountPerUnitKrw: 40_000_000 },
+    { key: "constructionAddOns", label: "건축비 가산비", amountPerUnitKrw: 0 },
+  ].map((row) => ({ ...row, source: { documentSourceId: archiveId, locator: "원가표 4쪽" } }));
+  const amendmentTransition = { path: "법률 제21722호 부칙 제2조부터 제4조", contentHash: "sha256:" + "e".repeat(64),
+    url: "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=286359&efYd=20261203" };
   const basis = {
     basisHash,
-    event: { status: "actual", kind: "sale_notice_approval", date: "2025-07-31", sourceLocator: { ...approval, location: "1쪽" } },
+    event: { status: "actual", kind: "sale_notice_approval", date: "2026-12-03", sourceLocator: { ...approval, location: "1쪽" } },
     editionStatus: "edition_verified",
-    edition: { title: "학교용지 확보 등에 관한 특례법", officialVersionId: "267343", effectiveFrom: "2025-06-21", provisions: [] },
+    edition: { title: "학교용지 확보 등에 관한 특례법", officialVersionId: "286359", effectiveFrom: "2026-12-03", provisions: [],
+      chargeEstimateRule: { amendmentTransition } },
   };
   let saved = 0;
   await page.route("**/api/backend/**", async (route) => {
@@ -267,6 +276,26 @@ test("분양가와 학교용지부담금은 검토 계산 저장과 별도로 �
       body = {
         items: [{ key: "school_site_charge", label: "학교용지부담금", status: "unknown", amountKrw: null, missingInputs: [], evidence: [] }],
         basisRuns: [], documents: [approval],
+      };
+    } else if (url.pathname.endsWith("/housing-sale-price-review/preview") && route.request().postDataJSON().costBreakdown) {
+      expect(route.request().postDataJSON()).toEqual({
+        housingType: "84A", unitCount: 100, researchAsOfDate: "2026-12-03",
+        costBreakdown: {
+          basisEvent: "recruitment_approval_application", confirmedSameScope: true,
+          ...Object.fromEntries(componentRows.map(({ key, amountPerUnitKrw, source }) => [key, { amountPerUnitKrw, source }])),
+        },
+      });
+      body = {
+        status: "documents_required", proposedRevenueKrw: null, documentedUpperRevenueKrw: null,
+        differencePerUnitKrw: null, differenceTotalKrw: null, source: null, requiredDocuments: [],
+        costEstimate: {
+          status: "calculated", analysisOnly: true, basisDate: "2026-12-03",
+          estimatedPricePerUnitKrw: 530_000_000, estimatedRevenueKrw: 53_000_000_000,
+          differencePerUnitKrw: null, differenceTotalKrw: null, missingLawTitles: [],
+          components: componentRows.map(({ key, amountPerUnitKrw, source }) => ({ key, amountPerUnitKrw, source: { ...source, filename: approval.fileName } })),
+          formulaReference: { title: "공동주택 분양가격의 산정 등에 관한 규칙", article: "제7조", officialVersionId: "288503",
+            url: "https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq=288503" },
+        },
       };
     } else if (url.pathname.endsWith("/housing-sale-price-review/preview")) {
       expect(route.request().postDataJSON()).toEqual({
@@ -291,14 +320,14 @@ test("분양가와 학교용지부담금은 검토 계산 저장과 별도로 �
       body = basis;
     } else if (url.pathname.endsWith("/school-site-estimate")) {
       expect(route.request().postDataJSON()).toEqual({
-        event: { status: "actual", kind: "sale_notice_approval", eventDate: "2025-07-31", archiveId, location: "1쪽" },
+        event: { status: "actual", kind: "sale_notice_approval", eventDate: "2026-12-03", archiveId, location: "1쪽" },
         expectedBasisHash: basisHash, chargeableSalePriceKrw: 48_000_000_000,
-        archiveId, location: "3쪽", confirmChargeableBasis: true,
+        archiveId, location: "3쪽", confirmChargeableBasis: true, confirmApplicableTransitionalRules: true,
       });
       body = {
         status: "estimated", estimatedAmountKrw: 192_000_000, chargeableSalePriceKrw: 48_000_000_000,
         ratePerThousand: 4, sourceLocator: { ...approval, location: "3쪽" }, basis, analysisOnly: true,
-        message: "공동주택 검토 추정액",
+        message: "공동주택 검토 추정액", transitionReviewConfirmed: true,
       };
     } else if (url.pathname.endsWith("/statutory-cost-review/calculate")) {
       saved += 1;
@@ -322,10 +351,26 @@ test("분양가와 학교용지부담금은 검토 계산 저장과 별도로 �
   await expect(page.getByText("주택법 시행령 · 공개 시행본 확인")).toBeVisible();
   await expect(page.getByRole("link", { name: "주택법 시행령", exact: true })).toHaveAttribute("href", "https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq=291993");
 
+  await page.getByLabel("분양가 검토 방식").selectOption("components");
+  await page.getByLabel("제안가 (세대당 원)").fill("");
+  await page.getByRole("combobox", { name: "산정 기준 사건", exact: true }).selectOption("recruitment_approval_application");
+  await page.getByLabel("산정 기준 사건일", { exact: true }).fill("2026-12-03");
+  for (const row of componentRows) {
+    await page.getByLabel(row.label + " (세대당 원)", { exact: true }).fill(String(row.amountPerUnitKrw));
+    await page.getByRole("combobox", { name: row.label + " 원본", exact: true }).selectOption(archiveId);
+    await page.getByLabel(row.label + " 위치", { exact: true }).fill(row.source.locator);
+  }
+  await page.getByRole("checkbox", { name: /택지비를 함께 산정하는 일반 공동주택/ }).check();
+  await page.getByRole("button", { name: "분양가 검토 미리보기" }).click();
+  await expect(page.getByText(/세대당 530,000,000원 · 전체 검토 분양수입 53,000,000,000원/)).toBeVisible();
+  await expect(page.getByRole("link", { name: "공동주택 분양가격의 산정 등에 관한 규칙 제7조" })).toBeVisible();
+  await page.getByText("비용별 금액과 보관 근거", { exact: true }).click();
+  await expect(page.getByText(/건축비 가산비 · 0원/)).toBeVisible();
+
   await page.getByRole("checkbox", { name: "학교용지부담금 채택 검토" }).check();
   await page.getByLabel("사건일 상태").selectOption("actual");
   await page.getByLabel("검토 기준 사건").selectOption("sale_notice_approval");
-  await page.getByLabel("사업 사건일", { exact: true }).fill("2025-07-31");
+  await page.getByLabel("사업 사건일", { exact: true }).fill("2026-12-03");
   await page.getByLabel("사건 증빙 문서").selectOption(archiveId);
   await page.getByLabel("사건 증빙 위치").fill("1쪽");
   await page.getByRole("button", { name: "사건일 법령 판본 조회" }).click();
@@ -334,6 +379,8 @@ test("분양가와 학교용지부담금은 검토 계산 저장과 별도로 �
   await page.getByLabel("금액 산출 원본").selectOption(archiveId);
   await page.getByLabel("금액 산출 위치").fill("3쪽");
   await page.getByRole("checkbox", { name: /최초 승인일과 적용례/ }).check();
+  await expect(page.getByRole("button", { name: "추정액 미리보기" })).toBeDisabled();
+  await page.getByRole("checkbox", { name: /제21722호 부칙 제2~4조/ }).check();
   await page.getByRole("button", { name: "추정액 미리보기" }).click();
   await expect(page.getByText("검토 추정액 192,000,000원")).toBeVisible();
   await page.getByRole("button", { name: "추정액을 검토 입력에 가져오기" }).click();

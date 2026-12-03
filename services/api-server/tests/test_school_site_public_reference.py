@@ -41,10 +41,35 @@ _CHARGE_TEXT = '''
 '''
 
 
+_CHANGE_APPLICATION = "(사업계획변경에 따라 같은 개정규정의 적용대상이 된 경우를 포함한다)부터 적용한다."
+_AMENDED_TRANSITION_TEXT = f"""
+    제2조(특수학교용 학교용지 확보 등에 관한 적용례) 제1조, 제2조, 제4조의 개정규정
+    (특수학교용 학교용지의 확보 등에 관한 부분에 한정한다) 및 제8조의 개정규정은
+    이 법 시행 이후 허가ㆍ인가 또는 승인을 받은 개발사업{_CHANGE_APPLICATION}
+    제3조(리모델링사업에 관한 적용례) 제3조의 개정규정은 이 법 시행 이후 허가ㆍ인가 또는
+    승인을 받은 리모델링사업{_CHANGE_APPLICATION}
+    제4조(현금 기부채납에 관한 적용례) 제4조의 개정규정(현금 기부채납에 관한 부분에 한정한다)
+    및 제5조의 개정규정은 이 법 시행 이후 허가ㆍ인가 또는 승인을 받은 개발사업{_CHANGE_APPLICATION}
+"""
+
+_AMENDED_CHARGE_TEXT = (
+    _CHARGE_TEXT.replace('value="267343"', 'value="286359"')
+    .replace('value="20568"', 'value="21722"')
+    .replace('value="20241220"', 'value="20260602"')
+    .replace('value="20250621"', 'value="20261203"')
+    .replace("11264293", "12668597")
+    + f"""<label for="chk12668599">부 칙</label><span>&lt;법률 제21722호, 2026. 6. 2.&gt;</span>
+    <div id="ar12668599"><p>{_AMENDED_TRANSITION_TEXT}</p></div>"""
+)
+
+
 @pytest.fixture
 def official_viewer(monkeypatch):
     requests = []
-    settings = {"history": _HISTORY, "wrong_law": False, "redirect": False, "charge_text": _CHARGE_TEXT}
+    settings = {
+        "history": _HISTORY, "wrong_law": False, "redirect": False,
+        "charge_text": _CHARGE_TEXT, "amended_charge_text": _AMENDED_CHARGE_TEXT,
+    }
 
     def send(request):
         requests.append(request.url)
@@ -55,8 +80,12 @@ def official_viewer(monkeypatch):
                 return httpx.Response(302, headers={"Location": "https://example.com/"})
             html = settings["history"]
         elif request.url.path.endswith("lsInfoR.do"):
-            assert dict(request.url.params) == {"lsiSeq": "267343", "efYd": "20250621"}
-            html = settings["charge_text"]
+            params = dict(request.url.params)
+            if params == {"lsiSeq": "267343", "efYd": "20250621"}:
+                html = settings["charge_text"]
+            else:
+                assert params == {"lsiSeq": "286359", "efYd": "20261203"}
+                html = settings["amended_charge_text"]
         else:
             version = request.url.params["lsiSeq"]
             start = request.url.params["efYd"]
@@ -150,9 +179,38 @@ def test_public_detail_drift_retains_reference_without_calculation_rule(official
     assert len(requests) == 3
 
 
-def test_different_versions_do_not_fetch_charge_detail(official_viewer):
+@pytest.mark.parametrize("day", [date(2026, 12, 3), date(2027, 9, 8)])
+def test_amended_charge_rule_requires_both_application_provisions(official_viewer, day):
     _, requests = official_viewer
+    rule = module.school_site_public_reference(day, include_charge_estimate=True)["estimateRule"]
+    assert len(requests) == 3
+    assert rule["officialVersionId"] == "286359"
+    assert rule["ratePerThousand"] == 4
+    assert rule["transition"]["url"] == str(requests[2]) + "#ar12668597"
+    assert rule["amendmentTransition"]["url"] == str(requests[2]) + "#ar12668599"
+    assert rule["transition"]["contentHash"] != rule["amendmentTransition"]["contentHash"]
+
+
+@pytest.mark.parametrize(("prior", "replacement"), [
+    ("1천분의 4", "1천분의 8"),
+    ("분양공고 승인된", "사업계획 승인된"),
+    ("승인을 받은 리모델링사업", "신청을 한 리모델링사업"),
+    ("및 제5조의 개정규정은", "및 제6조의 개정규정은"),
+    ('id="ar12668599"', 'id="wrong-addendum"'),
+])
+def test_amended_text_drift_retains_only_a_reference(official_viewer, prior, replacement):
+    settings, requests = official_viewer
+    assert prior in settings["amended_charge_text"]
+    settings["amended_charge_text"] = settings["amended_charge_text"].replace(prior, replacement)
     reference = module.school_site_public_reference(date(2026, 12, 3), include_charge_estimate=True)
     assert reference["officialVersionId"] == "286359"
+    assert "estimateRule" not in reference
+    assert len(requests) == 3
+
+
+def test_different_versions_do_not_fetch_charge_detail(official_viewer):
+    _, requests = official_viewer
+    reference = module.school_site_public_reference(date(2027, 9, 9), include_charge_estimate=True)
+    assert reference["officialVersionId"] == "289395"
     assert "estimateRule" not in reference
     assert len(requests) == 2

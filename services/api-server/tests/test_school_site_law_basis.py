@@ -5,6 +5,7 @@ import pytest
 
 from legal_intelligence.models import DataClassification, SourceAuthority
 from use_cases import school_site_law_basis as module
+from test_school_site_public_reference import _AMENDED_TRANSITION_TEXT
 
 
 class LawRuntime:
@@ -100,7 +101,7 @@ def test_public_reference_is_saved_separately_when_the_corpus_has_no_match(monke
     }
     empty_corpus = NS(search=lambda **kwargs: NS(authoritative_hits=[]))
     monkeypatch.setattr(module, "build_legal_intelligence_service", lambda **kwargs: empty_corpus)
-    monkeypatch.setattr(module, "school_site_public_reference", lambda day: reference)
+    monkeypatch.setattr(module, "school_site_public_reference", lambda day, **kwargs: reference)
     event = module.SchoolSiteEvent(status="assumed", kind="sale_notice_approval", eventDate="2026-12-03")
 
     basis = module.resolve_school_site_law_basis(event)
@@ -108,7 +109,7 @@ def test_public_reference_is_saved_separately_when_the_corpus_has_no_match(monke
     assert basis["editionStatus"] == "edition_unconfirmed"
     assert basis["edition"] is None and basis["applicability"] == "unknown"
 
-    monkeypatch.setattr(module, "school_site_public_reference", lambda day: None)
+    monkeypatch.setattr(module, "school_site_public_reference", lambda day, **kwargs: None)
     assert basis["basisHash"] != module.resolve_school_site_law_basis(event)["basisHash"]
 
 
@@ -172,3 +173,43 @@ def test_charge_estimate_requires_verified_formula_version_and_transition(monkey
     else:
         assert estimate["estimatedAmountKrw"] is None
         assert estimate["ratePerThousand"] is None
+
+
+@pytest.mark.parametrize(("checked", "has_addendum", "status"), [
+    (False, True, "transition_review_required"),
+    (True, True, "estimated"),
+    (True, False, "provision_unverified"),
+])
+def test_current_corpus_estimate_requires_independent_amendment_review(monkeypatch, checked, has_addendum, status):
+    class AmendedLawRuntime(ChargeLawRuntime):
+        version = "286359"
+
+        def get_resource(self, resource_id, *, as_of, provision_limit):
+            result = super().get_resource(resource_id, as_of=as_of, provision_limit=provision_limit)
+            result.update(effectiveFrom="2026-12-03", effectiveTo="2027-09-08")
+            if has_addendum:
+                result["provisions"].append({
+                    "displayPath": "부칙 <법률 제21722호>",
+                    "provisionType": "addendum",
+                    "contentHash": "sha256:" + "f" * 64,
+                    "officialText": _AMENDED_TRANSITION_TEXT,
+                })
+            return result
+
+    monkeypatch.setattr(module, "build_legal_intelligence_service", lambda **kwargs: AmendedLawRuntime())
+    event = module.SchoolSiteEvent(status="assumed", kind="sale_notice_approval", eventDate="2026-12-03")
+    basis = module.resolve_school_site_law_basis(event)
+    selection = module.SchoolSiteChargeEstimate(
+        event=event, expectedBasisHash=basis["basisHash"], chargeableSalePriceKrw=5_000_000_125,
+        archiveId="a" * 64, location="3쪽", confirmChargeableBasis=True,
+        confirmApplicableTransitionalRules=checked,
+    )
+    estimate = module.build_school_site_charge_estimate(selection, basis, {})
+    assert estimate["status"] == status
+    assert estimate["analysisOnly"] and basis["applicability"] == "unknown"
+    assert estimate["estimatedAmountKrw"] == (20_000_001 if status == "estimated" else None)
+    assert estimate.get("transitionReviewConfirmed") is (True if status == "estimated" else None)
+    if has_addendum:
+        assert basis["edition"]["chargeEstimateRule"]["amendmentTransition"]["path"] == "부칙 <법률 제21722호>"
+    else:
+        assert "chargeEstimateRule" not in basis["edition"]

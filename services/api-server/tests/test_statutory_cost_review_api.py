@@ -384,3 +384,32 @@ def test_school_charge_public_rule_is_analysis_only_and_revalidated(statutory_ap
     assert blocked["status"] == "provision_unverified"
     assert blocked["estimatedAmountKrw"] is None
     assert authority.row == before_project and saved == before_runs
+
+
+def test_amended_school_charge_requires_explicit_transition_review_without_saving(statutory_api, official_viewer, monkeypatch):
+    from use_cases import school_site_law_basis as law
+
+    authority, client, saved, _base, _payload = statutory_api
+    before_project, before_runs = deepcopy(authority.row), deepcopy(saved)
+    settings, _requests = official_viewer
+    monkeypatch.setattr(law, "_school_law_edition", lambda as_of: ("edition_not_in_corpus", None))
+    event = {"status": "assumed", "kind": "sale_notice_approval", "eventDate": "2026-12-03"}
+    base_path = "/projects/p/statutory-cost-review"
+    basis = client.post(f"{base_path}/school-site-law-basis", json=event).json()
+    assert basis["publicEstimateRule"]["amendmentTransition"]["path"] == "법률 제21722호 부칙 제2~4조"
+    payload = {
+        "event": event, "expectedBasisHash": basis["basisHash"], "chargeableSalePriceKrw": 5_000_000_125,
+        "archiveId": ARCHIVE, "location": "2쪽", "confirmChargeableBasis": True,
+    }
+    endpoint = f"{base_path}/school-site-estimate"
+    blocked = client.post(endpoint, json=payload)
+    assert blocked.status_code == 200 and blocked.json()["status"] == "transition_review_required"
+    assert blocked.json()["estimatedAmountKrw"] is None
+    payload["confirmApplicableTransitionalRules"] = True
+    estimate = client.post(endpoint, json=payload).json()
+    assert estimate["estimatedAmountKrw"] == 20_000_001
+    assert estimate["transitionReviewConfirmed"] is True and estimate["analysisOnly"]
+    assert estimate["basis"]["applicability"] == "unknown"
+    settings["amended_charge_text"] = settings["amended_charge_text"].replace("및 제5조의 개정규정은", "및 제6조의 개정규정은")
+    assert client.post(endpoint, json=payload).status_code == 409
+    assert authority.row == before_project and saved == before_runs

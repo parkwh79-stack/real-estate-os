@@ -11,10 +11,11 @@ export type SchoolEventRequest = {
 };
 
 export type SchoolSiteEstimate = {
-  status: "estimated" | "event_unsupported" | "edition_unsupported" | "provision_unverified";
+  status: "estimated" | "event_unsupported" | "edition_unsupported" | "provision_unverified" | "transition_review_required";
   estimatedAmountKrw: number | null;
   chargeableSalePriceKrw: number;
   ratePerThousand: number | null;
+  transitionReviewConfirmed?: true;
   sourceLocator: { archiveId: string; fileName: string; location: string };
   message: string;
 };
@@ -36,9 +37,11 @@ export function SchoolSiteEstimateReview({ endpoint, event, basis, documents, on
   const [archiveId, setArchiveId] = useState("");
   const [location, setLocation] = useState("");
   const [confirmed, setConfirmed] = useState(false);
+  const [transitionConfirmed, setTransitionConfirmed] = useState(false);
   const [result, setResult] = useState<SchoolSiteEstimate>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const amendmentTransition = basis.publicEstimateRule?.amendmentTransition ?? basis.edition?.chargeEstimateRule?.amendmentTransition;
   const chargeableSalePriceKrw = Number(price);
   const validPrice = /^\d+$/.test(price) && Number.isSafeInteger(chargeableSalePriceKrw) && chargeableSalePriceKrw > 0
     && chargeableSalePriceKrw <= 1_000_000_000_000_000;
@@ -54,6 +57,7 @@ export function SchoolSiteEstimateReview({ endpoint, event, basis, documents, on
         body: JSON.stringify({
           event, expectedBasisHash: basis.basisHash, chargeableSalePriceKrw,
           archiveId, location, confirmChargeableBasis: confirmed,
+          ...(amendmentTransition ? { confirmApplicableTransitionalRules: transitionConfirmed } : {}),
         }),
       });
       const body = await response.json().catch(() => null);
@@ -82,8 +86,12 @@ export function SchoolSiteEstimateReview({ endpoint, event, basis, documents, on
         <label className="flex items-center gap-2 md:col-span-3"><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
           최초 승인일과 적용례, 제외·면제를 검토해 부과 대상 세대와 금액을 확인했습니다.
         </label>
+        {amendmentTransition ? <label className="flex items-center gap-2 md:col-span-3">
+          <input type="checkbox" checked={transitionConfirmed} onChange={(e) => setTransitionConfirmed(e.target.checked)} />
+          사업의 허가·인가·승인(변경 포함) 일자를 기준으로 제21722호 부칙 제2~4조의 특수학교용지·리모델링·현금 기부채납 적용 여부를 확인했습니다.
+        </label> : null}
       </fieldset>
-      <button type="button" disabled={busy || !validPrice || !archiveId || !location.trim() || !confirmed}
+      <button type="button" disabled={busy || !validPrice || !archiveId || !location.trim() || !confirmed || (!!amendmentTransition && !transitionConfirmed)}
         onClick={() => void estimate()} className="mt-3 rounded border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold disabled:opacity-50">
         {busy ? "추정 중…" : "추정액 미리보기"}
       </button>

@@ -52,6 +52,7 @@ def test_missing_document_keeps_difference_unknown_and_does_not_research(housing
     assert result["differenceTotalKrw"] is None
     assert result["source"] is None
     assert result["lawResearch"] is None
+    assert result["costEstimate"] is None
     assert len(result["requiredDocuments"]) == 2
     assert authority.row == before and events == []
 
@@ -138,3 +139,217 @@ def test_lookup_date_is_optional_research_and_does_not_set_applicability(housing
     assert response.json()["applicabilityStatus"] == "unverified"
     assert calls == [date(2025, 2, 28)]
     assert authority.row == before and events == []
+
+
+BASIS_DATE = "2026-12-03"
+COST_KEYS_AND_AMOUNTS = (
+    ("landCost", 240_000_000),
+    ("aboveGroundBasicConstructionCost", 300_000_000),
+    ("belowGroundBasicConstructionCost", 60_000_000),
+    ("constructionAddOns", 0),
+)
+OFFICIAL_LAW_VERSIONS = (
+    ("주택법", "289171", "LSW/lsInfoP.do?lsiSeq="),
+    ("주택법 시행령", "291993", "LSW/lsInfoP.do?lsiSeq="),
+    ("공동주택 분양가격의 산정 등에 관한 규칙", "288503", "LSW/lsInfoP.do?lsiSeq="),
+    ("분양가상한제 적용주택의 기본형건축비 및 가산비용", "2100000285100", "admRulLsInfoP.do?admRulSeq="),
+)
+
+
+def _cost_breakdown():
+    return {
+        "basisEvent": "recruitment_approval_application",
+        "confirmedSameScope": True,
+        **{
+            key: {
+                "amountPerUnitKrw": amount,
+                "source": {"documentSourceId": ARCHIVE_ID, "locator": f"산정표 {index}쪽"},
+            }
+            for index, (key, amount) in enumerate(COST_KEYS_AND_AMOUNTS, start=1)
+        },
+    }
+
+
+def _dated_law_research():
+    return {
+        "asOfDate": BASIS_DATE,
+        "lookupStatus": {title: "published_edition" for title, _, _ in OFFICIAL_LAW_VERSIONS},
+        "publicReferences": [
+            {
+                "title": title,
+                "officialVersionId": version,
+                "url": f"https://www.law.go.kr/{route}{version}",
+                "requestedAsOfDate": BASIS_DATE,
+            }
+            for title, version, route in OFFICIAL_LAW_VERSIONS
+        ],
+    }
+
+
+def test_cost_components_are_evidenced_and_calculation_changes_no_project_data(housing_price_api, monkeypatch):
+    authority, events, client, proposal = housing_price_api
+    before = deepcopy(authority.row)
+    requested = []
+    research = _dated_law_research()
+
+    def lookup(as_of):
+        requested.append(as_of)
+        return research
+
+    monkeypatch.setattr(legal_intelligence, "lookup_housing_sale_price_law_research", lookup)
+    breakdown = _cost_breakdown()
+    response = client.post(PREVIEW_URL, json={
+        **proposal, "researchAsOfDate": BASIS_DATE, "costBreakdown": breakdown,
+    })
+    assert response.status_code == 200, response.text
+    result = response.json()
+    estimate = result["costEstimate"]
+    assert estimate == {
+        "status": "calculated",
+        "provisionalReason": None,
+        "ruleEditionId": "288503",
+        "analysisOnly": True,
+        "amountVerification": "user_entered",
+        "basisEvent": "recruitment_approval_application",
+        "basisDate": BASIS_DATE,
+        "estimatedPricePerUnitKrw": 600_000_000,
+        "estimatedRevenueKrw": 15_000_000_000,
+        "differencePerUnitKrw": 25_000_000,
+        "differenceTotalKrw": 625_000_000,
+        "missingLawTitles": [],
+        "formulaReference": {
+            "title": OFFICIAL_LAW_VERSIONS[2][0],
+            "article": "제7조",
+            "officialVersionId": "288503",
+            "url": "https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq=288503",
+        },
+        "components": [
+            {
+                "key": key,
+                "amountPerUnitKrw": amount,
+                "source": {**breakdown[key]["source"], "filename": "분양가격 승인.pdf"},
+            }
+            for key, amount in COST_KEYS_AND_AMOUNTS
+        ],
+    }
+    assert result["applicabilityStatus"] == "unverified"
+    assert result["documentedUpperPricePerUnitKrw"] is None
+    assert result["lawResearch"] == research
+    assert requested == [date(2026, 12, 3)]
+    assert authority.row == before and events == []
+
+
+@pytest.mark.parametrize("missing_reason", ["empty_link", "ambiguous_edition", "wrong_date", "candidate"])
+def test_component_sum_remains_provisional_without_a_dated_law_source(housing_price_api, monkeypatch, missing_reason):
+    _authority, _events, client, proposal = housing_price_api
+    research = _dated_law_research()
+    notice = research["publicReferences"][-1]
+    if missing_reason == "empty_link":
+        notice["url"] = ""
+    elif missing_reason == "ambiguous_edition":
+        research["publicReferences"].append({**notice, "officialVersionId": "2100000255562"})
+    elif missing_reason == "wrong_date":
+        notice["requestedAsOfDate"] = "2026-12-02"
+    else:
+        research["lookupStatus"][notice["title"]] = "unverified"
+        research["candidateReferences"] = [notice]
+    monkeypatch.setattr(legal_intelligence, "lookup_housing_sale_price_law_research", lambda _as_of: research)
+
+    result = client.post(PREVIEW_URL, json={
+        **proposal, "researchAsOfDate": BASIS_DATE, "costBreakdown": _cost_breakdown(),
+    })
+    assert result.status_code == 200, result.text
+    estimate = result.json()["costEstimate"]
+    assert estimate["status"] == "provisional"
+    assert estimate["missingLawTitles"] == [notice["title"]]
+    assert estimate["provisionalReason"] == "law_editions_unverified"
+    assert estimate["estimatedPricePerUnitKrw"] == 600_000_000
+
+
+def test_an_official_but_unreviewed_formula_edition_keeps_a_provisional_sum(housing_price_api, monkeypatch):
+    _authority, _events, client, proposal = housing_price_api
+    research = _dated_law_research()
+    rule = research["publicReferences"][2]
+    rule.update(officialVersionId="243945", url="https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq=243945")
+    monkeypatch.setattr(legal_intelligence, "lookup_housing_sale_price_law_research", lambda _as_of: research)
+    response = client.post(PREVIEW_URL, json={
+        **proposal, "researchAsOfDate": BASIS_DATE, "costBreakdown": _cost_breakdown(),
+    })
+    assert response.status_code == 200, response.text
+    estimate = response.json()["costEstimate"]
+    assert estimate["status"] == "provisional"
+    assert estimate["provisionalReason"] == "formula_edition_unsupported"
+    assert estimate["ruleEditionId"] == "243945"
+    assert estimate["missingLawTitles"] == []
+    assert estimate["formulaReference"] is None
+    assert estimate["estimatedPricePerUnitKrw"] == 600_000_000
+    assert estimate["differenceTotalKrw"] == 625_000_000
+
+
+def test_cost_estimate_without_proposal_does_not_invent_a_gap(housing_price_api, monkeypatch):
+    _authority, _events, client, proposal = housing_price_api
+    monkeypatch.setattr(legal_intelligence, "lookup_housing_sale_price_law_research", lambda _as_of: _dated_law_research())
+    proposal.pop("proposedPricePerUnitKrw")
+
+    legacy = client.post(PREVIEW_URL, json=proposal)
+    assert legacy.status_code == 422
+    response = client.post(PREVIEW_URL, json={
+        **proposal, "researchAsOfDate": BASIS_DATE, "costBreakdown": _cost_breakdown(),
+    })
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["proposedRevenueKrw"] is None
+    assert result["costEstimate"]["estimatedRevenueKrw"] == 15_000_000_000
+    assert result["costEstimate"]["differencePerUnitKrw"] is None
+    assert result["costEstimate"]["differenceTotalKrw"] is None
+
+
+@pytest.mark.parametrize(
+    ("component_key", "changes"),
+    [
+        ("landCost", {"amountPerUnitKrw": 0}),
+        ("aboveGroundBasicConstructionCost", {"amountPerUnitKrw": 0}),
+        ("landCost", {"amountPerUnitKrw": 2**53 - 1}),
+        ("constructionAddOns", {"amountPerUnitKrw": True}),
+        ("constructionAddOns", {"amountPerUnitKrw": -1}),
+        ("constructionAddOns", {"source": {"documentSourceId": "b" * 64, "locator": "1쪽"}}),
+        ("constructionAddOns", {"source": {"documentSourceId": ARCHIVE_ID, "locator": " "}}),
+    ],
+)
+def test_invalid_components_fail_before_law_lookup(housing_price_api, monkeypatch, component_key, changes):
+    authority, events, client, proposal = housing_price_api
+    before = deepcopy(authority.row)
+
+    def unexpected_lookup(_as_of):
+        pytest.fail("An invalid or unbound amount must fail before the law lookup.")
+
+    monkeypatch.setattr(legal_intelligence, "lookup_housing_sale_price_law_research", unexpected_lookup)
+    breakdown = _cost_breakdown()
+    breakdown[component_key].update(changes)
+    response = client.post(PREVIEW_URL, json={
+        **proposal, "researchAsOfDate": BASIS_DATE, "costBreakdown": breakdown,
+    })
+    assert response.status_code == 422, response.text
+    assert authority.row == before and events == []
+
+
+def test_breakdown_configuration_requires_complete_components_confirmation_and_date(housing_price_api, monkeypatch):
+    _authority, _events, client, proposal = housing_price_api
+
+    def unexpected_lookup(_as_of):
+        pytest.fail("Someday dates and incomplete scope cannot resolve law editions.")
+
+    monkeypatch.setattr(legal_intelligence, "lookup_housing_sale_price_law_research", unexpected_lookup)
+    complete = _cost_breakdown()
+    absent = {key: value for key, value in complete.items() if key != "belowGroundBasicConstructionCost"}
+    for date_value, breakdown in (
+        (None, complete),
+        (BASIS_DATE, absent),
+        (BASIS_DATE, {**complete, "confirmedSameScope": False}),
+        (BASIS_DATE, {**complete, "confirmedSameScope": 1}),
+        (BASIS_DATE, {**complete, "basisEvent": "construction_start"}),
+    ):
+        response = client.post(PREVIEW_URL, json={
+            **proposal, "researchAsOfDate": date_value, "costBreakdown": breakdown,
+        })
+        assert response.status_code == 422, response.text

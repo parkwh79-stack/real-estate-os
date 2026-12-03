@@ -384,6 +384,11 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
             publicEstimateRule.ratePerThousand + "/1,000", null, provision.contentHash, "공개 원문", provision.url]);
         }
       }
+      const amendmentTransition = publicEstimateRule?.amendmentTransition ?? edition?.chargeEstimateRule?.amendmentTransition;
+      if (amendmentTransition) {
+        costs.addRow(["개정 적용례", publicEstimateRule?.officialVersionId ?? edition?.officialVersionId,
+          amendmentTransition.path, null, null, amendmentTransition.contentHash, "원문", amendmentTransition.url]);
+      }
       if (edition) {
         costs.addRow(["법령 판본 및 시행기간", edition.officialVersionId, edition.effectiveFrom, edition.effectiveTo,
           null, edition.contentHash, edition.title, edition.url]);

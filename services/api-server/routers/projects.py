@@ -3693,16 +3693,19 @@ def preview_project_housing_sale_price_review(project_id: str, request: Request,
     authorize_request(request, "project:read")
     project = authoritative_project(project_id, request)
     enforce_project_tenant_scope(request, project)
-    bound_source = None
-    if selection.source:
-        archive_id = selection.source.documentSourceId
-        bound_source = _project_archive_sources(project_id, project, {archive_id})[archive_id]
-    comparison = build_housing_sale_price_review(selection, bound_source)
+    archive_ids = {selection.source.documentSourceId} if selection.source else set()
+    if selection.costBreakdown:
+        archive_ids.update(component.source.documentSourceId for _, component in selection.costBreakdown.components())
+    sources = _project_archive_sources(project_id, project, archive_ids) if archive_ids else {}
+    bound_source = sources[selection.source.documentSourceId] if selection.source else None
     law_research = None
     if selection.researchAsOfDate:
         from use_cases.legal_intelligence import lookup_housing_sale_price_law_research
 
         law_research = lookup_housing_sale_price_law_research(date.fromisoformat(selection.researchAsOfDate))
+    comparison = build_housing_sale_price_review(
+        selection, bound_source, bound_cost_sources=sources, law_research=law_research,
+    )
     response.headers["Cache-Control"] = "private, no-store"
     return {**comparison, "lawResearch": law_research}
 

@@ -19,6 +19,14 @@ export const SCHOOL_EDITION_LABELS = {
 };
 
 export type SchoolEventKind = keyof typeof SCHOOL_EVENT_LABELS;
+type SchoolProvisionEvidence = { path: string; contentHash: string; url: string };
+type SchoolChargeEstimateRule = {
+  ratePerThousand: number;
+  requiredEvent: "sale_notice_approval";
+  article: SchoolProvisionEvidence;
+  transition: SchoolProvisionEvidence;
+  amendmentTransition?: SchoolProvisionEvidence;
+};
 export type SchoolSiteLawBasis = {
   schemaVersion: "realytics-school-site-law-basis-v1";
   basisHash: string;
@@ -29,16 +37,12 @@ export type SchoolSiteLawBasis = {
     sourceLocator: { archiveId: string; fileName: string; location: string } | null;
   };
   editionStatus: keyof typeof SCHOOL_EDITION_LABELS;
-  publicEstimateRule?: {
+  publicEstimateRule?: SchoolChargeEstimateRule & {
     source: "public_official_text";
     officialId: string;
     officialVersionId: string;
     effectiveFrom: string;
     analysisOnly: true;
-    ratePerThousand: number;
-    requiredEvent: "sale_notice_approval";
-    article: { path: string; contentHash: string; url: string };
-    transition: { path: string; contentHash: string; url: string };
   };
   publicReference?: { officialVersionId: string; effectiveFrom: string; url: string; amendmentUrl: string };
   edition: {
@@ -48,6 +52,7 @@ export type SchoolSiteLawBasis = {
     effectiveTo: string | null;
     contentHash: string;
     url: string;
-    provisions: { path: string; contentHash: string; url: string }[];
+    provisions: SchoolProvisionEvidence[];
+    chargeEstimateRule?: SchoolChargeEstimateRule;
   } | null;
 };

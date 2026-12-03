@@ -8,17 +8,15 @@ from psycopg import Error as PostgresError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from core.school_site_charge import (
-    SCHOOL_SITE_ESTIMATE_EFFECTIVE_FROM,
-    SCHOOL_SITE_ESTIMATE_NEXT_EDITION,
     SCHOOL_SITE_ESTIMATE_OFFICIAL_ID,
     SCHOOL_SITE_ESTIMATE_RATE_PER_THOUSAND,
-    SCHOOL_SITE_ESTIMATE_VERSION,
     estimate_school_site_charge_krw,
+    school_site_estimate_edition,
 )
 from legal_intelligence.models import DataClassification, LegalResourceKind, SourceAuthority
 from use_cases.cash_flow_dependencies import financial_input_hash
 from use_cases.legal_intelligence import build_legal_intelligence_service
-from use_cases.school_site_public_reference import school_site_public_reference
+from use_cases.school_site_public_reference import is_21722_transition, school_site_public_reference
 from use_cases.statutory_cost_review import official_statutory_url, statutory_cost_query_plan
 
 EvidenceHash = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -78,6 +76,7 @@ class SchoolSiteChargeEstimate(BaseModel):
     archiveId: EvidenceHash
     location: Locator
     confirmChargeableBasis: bool
+    confirmApplicableTransitionalRules: bool = False
 
     @model_validator(mode="after")
     def validate_chargeable_basis(self):
@@ -91,32 +90,34 @@ def build_school_site_charge_estimate(
 ) -> dict:
     edition = basis.get("edition") or {}
     reference = basis.get("publicReference") or {}
-    event_date = estimate.event.eventDate
+    period = school_site_estimate_edition(estimate.event.eventDate)
     corpus_supported = (
-        basis.get("editionStatus") == "edition_verified"
+        period is not None and basis.get("editionStatus") == "edition_verified"
         and edition.get("officialId") == SCHOOL_SITE_ESTIMATE_OFFICIAL_ID
-        and edition.get("officialVersionId") == SCHOOL_SITE_ESTIMATE_VERSION
+        and edition.get("officialVersionId") == period.version_id
+        and edition.get("effectiveFrom") == period.effective_from
     )
     public_supported = (
-        basis.get("editionStatus") == "edition_unconfirmed"
-        and reference.get("officialVersionId") == SCHOOL_SITE_ESTIMATE_VERSION
-        and reference.get("effectiveFrom") == SCHOOL_SITE_ESTIMATE_EFFECTIVE_FROM
+        period is not None and basis.get("editionStatus") == "edition_unconfirmed"
+        and reference.get("officialVersionId") == period.version_id
+        and reference.get("effectiveFrom") == period.effective_from
     )
     rule = edition.get("chargeEstimateRule") if corpus_supported else basis.get("publicEstimateRule")
+    review_amendment = period is not None and period.notice_number == "21722"
     rate = None
     amount = None
     if estimate.event.kind != "sale_notice_approval":
         status = "event_unsupported"
         message = "최초 분양공고 승인일을 기준 사건으로 선택하세요."
-    elif (
-        not (corpus_supported or public_supported) or event_date is None
-        or not SCHOOL_SITE_ESTIMATE_EFFECTIVE_FROM <= event_date < SCHOOL_SITE_ESTIMATE_NEXT_EDITION
-    ):
+    elif not (corpus_supported or public_supported):
         status = "edition_unsupported"
         message = "이 사건일의 검증된 법령 판본으로는 공동주택 부담금을 자동 산정할 수 없습니다."
-    elif not rule:
+    elif not rule or (review_amendment and not rule.get("amendmentTransition")):
         status = "provision_unverified"
-        message = "제5조의2의 공동주택 요율과 개정법 부칙 적용례를 함께 확인해야 합니다."
+        message = "제5조의2의 공동주택 요율과 해당 판본의 부칙 적용례를 함께 확인해야 합니다."
+    elif review_amendment and not estimate.confirmApplicableTransitionalRules:
+        status = "transition_review_required"
+        message = "사업 허가·인가·승인(변경 포함) 시점으로 개정 부칙 제2~4조 및 제5조의 부과 대상·제외·면제를 별도로 확인하세요."
     else:
         status = "estimated"
         rate = rule["ratePerThousand"]
@@ -130,6 +131,7 @@ def build_school_site_charge_estimate(
         "basis": basis,
         "sourceLocator": sale_price_locator,
         "analysisOnly": True,
+        **({"transitionReviewConfirmed": True} if status == "estimated" and review_amendment else {}),
         "message": message,
     }
 
@@ -159,7 +161,7 @@ def resolve_school_site_law_basis(event: SchoolSiteEvent, source_locator: dict |
             reference = (
                 school_site_public_reference(as_of, include_charge_estimate=True)
                 if event.kind == "sale_notice_approval"
-                and SCHOOL_SITE_ESTIMATE_EFFECTIVE_FROM <= event.eventDate < SCHOOL_SITE_ESTIMATE_NEXT_EDITION
+                and school_site_estimate_edition(event.eventDate) is not None
                 else school_site_public_reference(as_of)
             )
             if reference is not None:
@@ -221,6 +223,8 @@ def _school_law_edition(as_of: date) -> tuple[str, dict | None]:
     provisions = []
     housing_provisions = []
     transition_provisions = []
+    amendment_provisions = []
+    period = school_site_estimate_edition(day)
     for provision in resource.get("provisions") or ():
         path = provision.get("displayPath") or provision.get("provisionIdentifier") or ""
         digest_provision = provision.get("contentHash")
@@ -236,10 +240,11 @@ def _school_law_edition(as_of: date) -> tuple[str, dict | None]:
         }
         provisions.append(evidence)
         if (
-            official_id == SCHOOL_SITE_ESTIMATE_OFFICIAL_ID
-            and version_id == SCHOOL_SITE_ESTIMATE_VERSION and start == SCHOOL_SITE_ESTIMATE_EFFECTIVE_FROM
+            period is not None and official_id == SCHOOL_SITE_ESTIMATE_OFFICIAL_ID
+            and version_id == period.version_id and start == period.effective_from
         ):
-            text = "".join(normalize("NFKC", str(provision.get("officialText") or "")).split())
+            official_text = str(provision.get("officialText") or "")
+            text = "".join(normalize("NFKC", official_text).split())
             if (
                 kind == "article"
                 and re.match(r"^제5조의2(?:$|[①-⑳(제])", "".join(path.split()))
@@ -250,16 +255,20 @@ def _school_law_edition(as_of: date) -> tuple[str, dict | None]:
                 label = "".join(normalize("NFKC", path + str(provision.get("heading") or "")).split())
                 if "법률제20568호" in label + text and _TRANSITION_EVENT in text:
                     transition_provisions.append(evidence)
+                if period.notice_number == "21722" and "법률제21722호" in label + text and is_21722_transition(official_text):
+                    amendment_provisions.append(evidence)
     edition = {
         "title": title, "officialId": official_id, "officialVersionId": version_id,
         "effectiveFrom": start, "effectiveTo": end, "contentHash": digest,
         "url": source_url, "provisions": sorted(provisions, key=lambda row: (row["path"], row["contentHash"]))[:30],
     }
-    if len(housing_provisions) == len(transition_provisions) == 1:
+    review_amendment = period is not None and period.notice_number == "21722"
+    if len(housing_provisions) == len(transition_provisions) == 1 and (not review_amendment or len(amendment_provisions) == 1):
         edition["chargeEstimateRule"] = {
             "ratePerThousand": SCHOOL_SITE_ESTIMATE_RATE_PER_THOUSAND,
             "requiredEvent": "sale_notice_approval",
             "article": housing_provisions[0],
             "transition": transition_provisions[0],
+            **({"amendmentTransition": amendment_provisions[0]} if review_amendment else {}),
         }
     return "edition_verified", edition

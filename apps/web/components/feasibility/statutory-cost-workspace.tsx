@@ -96,6 +96,8 @@ function SchoolLawBasisSummary({ basis }: { basis: SchoolSiteLawBasis }) {
   const lawUrl = officialUrl({ url: edition?.url });
   const publicUrl = officialUrl({ url: publicReference?.url });
   const amendmentUrl = officialUrl({ url: publicReference?.amendmentUrl });
+  const amendmentTransition = publicEstimateRule?.amendmentTransition ?? edition?.chargeEstimateRule?.amendmentTransition;
+  const transitionUrl = officialUrl({ url: amendmentTransition?.url });
   return (
     <div className="text-sm text-slate-700">
       <p>{event.kind && event.date ? SCHOOL_EVENT_LABELS[event.kind] + " · " + event.date
@@ -124,6 +126,11 @@ function SchoolLawBasisSummary({ basis }: { basis: SchoolSiteLawBasis }) {
           })}
         </ul>
       </div> : null}
+      {amendmentTransition ? <p className="mt-1">
+        개정 적용례 확인 · {transitionUrl
+          ? <a href={transitionUrl} target="_blank" rel="noreferrer" className="text-blue-700 underline">{amendmentTransition.path}</a>
+          : amendmentTransition.path}
+      </p> : null}
       <p className="text-xs text-slate-600">사업 적용 여부 미확인 · 적용례와 경과조치를 별도로 검토하세요.</p>
     </div>
   );
@@ -218,7 +225,7 @@ export function StatutoryCostWorkspace({ projectId, cashflow, loading, onOpenRun
           {review.workbookSubtotal ? <p className="text-sm text-slate-700">
             원본 {review.workbookSubtotal.label} · {review.workbookSubtotal.amountKrw === null ? "금액 미확인" : won(review.workbookSubtotal.amountKrw)}
           </p> : null}
-          <HousingSalePriceReview endpoint={salePriceEndpoint} documents={review.documents} />
+          <HousingSalePriceReview endpoint={salePriceEndpoint} documents={review.documents} projectId={projectId} />
           <StatutoryCostEvidence items={review.items} />
           <Link className="text-sm font-medium text-blue-700 underline" href={"/project/" + encodeURIComponent(projectId) + "/chief-orchestration"}>AI 딜룸에서 근거 사전 검토</Link>
           <CostSelectionForm key={cashflow?.runId ?? "no-run"} review={review} runId={cashflow?.runId} saved={saved}
@@ -303,7 +310,8 @@ function CostSelectionForm({ review, runId, saved, endpoint, onSaved }: {
     change("school_site_charge", {
       amount: String(estimate.estimatedAmountKrw), amountKind: "estimate", reason: "",
       archiveId: estimate.sourceLocator.archiveId, location: estimate.sourceLocator.location,
-      estimateFormula: "공동주택 부과 대상 분양가격 " + won(estimate.chargeableSalePriceKrw) + " × " + estimate.ratePerThousand + "/1,000",
+      estimateFormula: "공동주택 부과 대상 분양가격 " + won(estimate.chargeableSalePriceKrw) + " × " + estimate.ratePerThousand + "/1,000"
+        + (estimate.transitionReviewConfirmed ? " · 개정 적용례 확인" : ""),
     });
   }
 

@@ -8,11 +8,10 @@ from unicodedata import normalize
 import httpx
 
 from core.school_site_charge import (
-    SCHOOL_SITE_ESTIMATE_EFFECTIVE_FROM,
-    SCHOOL_SITE_ESTIMATE_NEXT_EDITION,
     SCHOOL_SITE_ESTIMATE_OFFICIAL_ID,
     SCHOOL_SITE_ESTIMATE_RATE_PER_THOUSAND,
-    SCHOOL_SITE_ESTIMATE_VERSION,
+    SchoolSiteEstimateEdition,
+    school_site_estimate_edition,
 )
 
 from use_cases.public_law_history import (
@@ -30,9 +29,8 @@ _BODY_ID_FIELDS = {"lsId", "lsNm", "lsiSeq", "ancNo", "ancYd", "efYd"}
 _ARTICLE_SECTION = re.compile(
     r'<a\b[^>]*\bid="J5:2"[^>]*>\s*</a>(.*?)<a\b[^>]*\bid="J5:3"', re.DOTALL,
 )
-_TRANSITION_SECTION = re.compile(
-    r'<label\b[^>]*\bfor="chk11264293"[^>]*>(.*?)<div\b[^>]*\bid="ar11264293"[^>]*>(.*?)</div>', re.DOTALL,
-)
+_INITIAL_TRANSITION_ANCHORS = {"267343": "11264293", "286359": "12668597"}
+_AMENDED_TRANSITION_ANCHOR = "12668599"
 _HOUSING_ROW = re.compile(r'<p\b[^>]*\bclass="pty1_de2h"[^>]*>(.*?)</p>', re.DOTALL)
 _HOUSING_FORMULA = "1.공동주택:세대별공동주택분양가격×1천분의4"
 _TRANSITION_TEXT = (
@@ -59,9 +57,44 @@ def _visible_text(fragment: str) -> str:
     return " ".join(normalize("NFKC", text).split())
 
 
-def _public_estimate_rule(client: httpx.Client) -> dict | None:
-    """Read the published text of the sole approved estimate version."""
-    url = f"{_BASE}/lsInfoR.do?lsiSeq={SCHOOL_SITE_ESTIMATE_VERSION}&efYd=20250621"
+def is_21722_transition(text: str) -> bool:
+    """Verify special-school, remodeling and cash-contribution application clauses."""
+    compact = "".join(normalize("NFKC", text.replace("ㆍ", "·")).split())
+    clauses = re.split(r"제[234]조\(", compact)
+    if len(clauses) != 4:
+        return False
+    special, remodeling, contribution = clauses[1:]
+    change_application = "(사업계획변경에따라같은개정규정의적용대상이된경우를포함한다)부터적용한다."
+    return (
+        special.startswith("특수학교용학교용지확보등에관한적용례)")
+        and "제1조,제2조,제4조" in special and "및제8조" in special
+        and "특수학교용학교용지의확보등에관한부분에한정한다" in special
+        and remodeling.startswith("리모델링사업에관한적용례)")
+        and "제3조의개정규정" in remodeling and "승인을받은리모델링사업" in remodeling
+        and contribution.startswith("현금기부채납에관한적용례)")
+        and "제4조의개정규정" in contribution and "및제5조의개정규정" in contribution
+        and "현금기부채납에관한부분에한정한다" in contribution
+        and all(
+            "이법시행이후허가·인가또는승인을받은" in clause and clause.endswith(change_application)
+            for clause in clauses[1:]
+        )
+    )
+
+
+def _published_addendum(document: str, anchor: str, notice: str, publication: date) -> str | None:
+    parts = re.findall(
+        rf'<label\b[^>]*\bfor="chk{anchor}"[^>]*>(.*?)<div\b[^>]*\bid="ar{anchor}"[^>]*>(.*?)</div>',
+        document, re.DOTALL,
+    )
+    label = f"부칙<법률제{notice}호,{publication.year}.{publication.month}.{publication.day}.>"
+    if len(parts) != 1 or label not in _visible_text(parts[0][0]).replace(" ", ""):
+        return None
+    return _visible_text(parts[0][1]).replace(" ", "")
+
+
+def _public_estimate_rule(client: httpx.Client, edition: SchoolSiteEstimateEdition) -> dict | None:
+    """Read the identity-checked article and applicable publication addenda."""
+    url = f"{_BASE}/lsInfoR.do?lsiSeq={edition.version_id}&efYd={edition.effective_from.replace('-', '')}"
     try:
         document = _html(client, url)
     except (httpx.HTTPError, ValueError):
@@ -69,30 +102,29 @@ def _public_estimate_rule(client: httpx.Client) -> dict | None:
     page = _OfficialPage(_BODY_ID_FIELDS)
     page.feed(document)
     if page.invalid_identity or page.identifiers != {
-        "lsId": _LAW_ID, "lsNm": _TITLE, "lsiSeq": SCHOOL_SITE_ESTIMATE_VERSION,
-        "ancNo": "20568", "ancYd": "20241220", "efYd": "20250621",
+        "lsId": _LAW_ID, "lsNm": _TITLE, "lsiSeq": edition.version_id,
+        "ancNo": edition.notice_number, "ancYd": edition.published_on.replace("-", ""),
+        "efYd": edition.effective_from.replace("-", ""),
     }:
         return None
     article = _ARTICLE_SECTION.findall(document)
-    transition = _TRANSITION_SECTION.findall(document)
-    if len(article) != 1 or len(transition) != 1:
+    if len(article) != 1:
         return None
     article_text = _visible_text(article[0])
-    transition_label, transition_body = map(_visible_text, transition[0])
-    transition_text = transition_body.replace(" ", "")
+    original_anchor = _INITIAL_TRANSITION_ANCHORS[edition.version_id]
+    original_transition = _published_addendum(document, original_anchor, "20568", date(2024, 12, 20))
     housing_rows = [_visible_text(row).replace(" ", "") for row in _HOUSING_ROW.findall(article[0])]
     if (
         "제5조의2(부담금의산정기준)" not in article_text.replace(" ", "")
         or housing_rows.count(_HOUSING_FORMULA) != 1
-        or "부칙<법률제20568호,2024.12.20.>" not in transition_label.replace(" ", "")
-        or transition_text != _TRANSITION_TEXT
+        or original_transition != _TRANSITION_TEXT
     ):
         return None
-    return {
+    result = {
         "source": "public_official_text",
         "officialId": _LAW_ID,
-        "officialVersionId": SCHOOL_SITE_ESTIMATE_VERSION,
-        "effectiveFrom": SCHOOL_SITE_ESTIMATE_EFFECTIVE_FROM,
+        "officialVersionId": edition.version_id,
+        "effectiveFrom": edition.effective_from,
         "analysisOnly": True,
         "ratePerThousand": SCHOOL_SITE_ESTIMATE_RATE_PER_THOUSAND,
         "requiredEvent": "sale_notice_approval",
@@ -103,10 +135,22 @@ def _public_estimate_rule(client: httpx.Client) -> dict | None:
         },
         "transition": {
             "path": "법률 제20568호 부칙 제2조",
-            "contentHash": "sha256:" + sha256(transition_text.encode("utf-8")).hexdigest(),
-            "url": f"{url}#ar11264293",
+            "contentHash": "sha256:" + sha256(original_transition.encode("utf-8")).hexdigest(),
+            "url": f"{url}#ar{original_anchor}",
         },
     }
+    if edition.notice_number == "21722":
+        amendment = _published_addendum(
+            document, _AMENDED_TRANSITION_ANCHOR, edition.notice_number, date.fromisoformat(edition.published_on),
+        )
+        if amendment is None or not is_21722_transition(amendment):
+            return None
+        result["amendmentTransition"] = {
+            "path": "법률 제21722호 부칙 제2~4조",
+            "contentHash": "sha256:" + sha256(amendment.encode("utf-8")).hexdigest(),
+            "url": f"{url}#ar{_AMENDED_TRANSITION_ANCHOR}",
+        }
+    return result
 
 
 def school_site_public_reference(as_of: date, *, include_charge_estimate: bool = False) -> dict | None:
@@ -121,12 +165,13 @@ def school_site_public_reference(as_of: date, *, include_charge_estimate: bool =
             if selected is None:
                 return None
             reference, notice = selected
+            edition = school_site_estimate_edition(as_of.isoformat())
             if (
-                include_charge_estimate and reference["officialVersionId"] == SCHOOL_SITE_ESTIMATE_VERSION
-                and notice == "20568" and reference["effectiveFrom"] == SCHOOL_SITE_ESTIMATE_EFFECTIVE_FROM
-                and as_of.isoformat() < SCHOOL_SITE_ESTIMATE_NEXT_EDITION
+                include_charge_estimate and edition is not None
+                and reference["officialVersionId"] == edition.version_id
+                and notice == edition.notice_number and reference["effectiveFrom"] == edition.effective_from
             ):
-                estimate_rule = _public_estimate_rule(client)
+                estimate_rule = _public_estimate_rule(client, edition)
     except (httpx.HTTPError, ValueError):
         return None
 
