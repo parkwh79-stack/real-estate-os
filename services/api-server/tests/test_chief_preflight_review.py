@@ -614,6 +614,46 @@ def test_public_lookup_requires_workbook_binding_and_unambiguous_verified_distri
     assert "market" not in result["patch"]
 
 
+@pytest.mark.parametrize("registered", [True, False])
+def test_display_key_collects_only_transient_market_preview(monkeypatch, registered):
+    from urllib.parse import parse_qs, urlsplit
+
+    _market_collection(monkeypatch)
+    from integrations.market_data import MolitRtmsConnector
+
+    monkeypatch.setattr(review, "MolitRtmsConnector", MolitRtmsConnector)
+    for key in ("DATA_GO_KR_API_KEY", "REALYTICS_PUBLIC_DATA_API_KEY", "MOLIT_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("REALYTICS_MOLIT_DISPLAY_API_KEY", "display-fixture")
+    source = _registered_market_workbook() if registered else project()
+    if not registered:
+        source["project"]["type"] = "apartment"
+    assert not MolitRtmsConnector().configured()
+    calls = []
+
+    def get(url, timeout):
+        params = parse_qs(urlsplit(url).query)
+        assert params["serviceKey"] == ["display-fixture"]
+        assert params["LAWD_CD"] == ["11110"]
+        assert 0 < timeout <= 2
+        calls.append(urlsplit(url).path)
+        return "<response><header><resultCode>000</resultCode></header><body><totalCount>0</totalCount></body></response>"
+
+    def fetch(*args, connector, asset_type, lawd_cd, deal_yms, **kwargs):
+        connector.fetch(lawd_cd=lawd_cd, deal_ym=deal_yms[0], asset_type=asset_type)
+        return [_market_row(asset_type)], {"status": "ok"}
+
+    monkeypatch.setattr(review, "_http_get", get)
+    monkeypatch.setattr(review, "fetch_project_market_comparables", fetch)
+    result, lookup = _collect_market_preview(source)
+    expected = {"apartment", "commercial"} if registered else {"apartment"}
+    assert len(calls) == len(expected)
+    assert lookup["status"] == "checked" and lookup["previewOnly"] is True
+    assert "transactionComparables" not in result["patch"]["market"]
+    assert set(result["patch"]["market"]["publicComparisonPreview"]["recordsByAssetType"]) == expected
+    assert "display-fixture" not in repr(result)
+
+
 def test_public_lookup_retries_only_failed_market_segment(monkeypatch):
     _market_collection(monkeypatch)
     source = _registered_market_workbook()

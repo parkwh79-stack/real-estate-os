@@ -331,11 +331,14 @@ def lawd_cd_from_pnu(pnu: Optional[str]) -> Optional[str]:
     return digits[:5] if len(digits) >= 5 else None
 
 
-def molit_display_connector(environ: Optional[Dict[str, str]] = None) -> MolitRtmsConnector:
+def molit_display_connector(
+    environ: Optional[Dict[str, str]] = None, *, http_get: Callable[[str], str] = _http_get,
+) -> MolitRtmsConnector:
     # A display credential must never enable the Agent evidence ingestion path.
     env = _env(environ)
     display_key = (env.get("REALYTICS_MOLIT_DISPLAY_API_KEY") or "").strip()
-    return MolitRtmsConnector({"DATA_GO_KR_API_KEY": display_key}) if display_key else MolitRtmsConnector(environ)
+    display_env = {"DATA_GO_KR_API_KEY": display_key} if display_key else environ
+    return MolitRtmsConnector(display_env, http_get=http_get)
 
 
 def market_data_status(environ: Optional[Dict[str, str]] = None) -> Dict[str, Any]:

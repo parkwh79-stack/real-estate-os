@@ -14,7 +14,7 @@ from agents.market_product_depth_agent import MarketProductDepthAgent
 from agents.pod_ai_reviewer_agent import PodAIReviewerAgent
 from agents.risk_register_agent import RiskRegisterAgent
 from core.calculations import tranche_rates
-from integrations.market_data import MolitRtmsConnector, _http_get, lawd_cd_from_pnu
+from integrations.market_data import MolitRtmsConnector, _http_get, lawd_cd_from_pnu, molit_display_connector
 from schemas.orchestration import AgentHandoffEnvelope
 from use_cases.cash_flow import (
     _registered_source_cash_flow_request,
@@ -40,7 +40,7 @@ from use_cases.pod_execution_coordinator import PodExecutionCoordinator
 from use_cases.statutory_cost_review import build_statutory_cost_review
 
 
-RUNNER_VERSION = "realytics-chief-preflight-review-v6"
+RUNNER_VERSION = "realytics-chief-preflight-review-v7"
 
 # These are consumed source inputs, not previous generated domain projections.
 _INPUT_KEYS = {
@@ -590,6 +590,12 @@ def _collect_market_segments(
         return _http_get(url, timeout=min(2.0, remaining))
 
     connector = MolitRtmsConnector(http_get=get_with_deadline)
+    if preview_only or not connector.configured():
+        display_connector = molit_display_connector(http_get=get_with_deadline)
+        if display_connector.configured():
+            connector = display_connector
+            preview_only = True
+            lookup["previewOnly"] = True
     if not connector.configured():
         lookup.update(status="unavailable", message="실거래 조회 연결 설정을 확인해 주세요.")
         return
