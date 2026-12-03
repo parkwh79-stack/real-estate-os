@@ -1,4 +1,4 @@
-"""Explicit application of three approved identity/site inputs, never raw candidates.
+"""Explicit application of approved project, site and planning inputs.
 
 The snapshot and its effective validity are read under the same Parser V2
 project advisory lock as approval writes. The project patch, immutable source
@@ -12,14 +12,85 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
-from typing import Any, Callable, Mapping
+import re
+from typing import Any, Callable, Literal, Mapping
 
 from parsing_platform.field_registry import FIELD_REGISTRY_VERSION, validate_candidate_against_registry
 from use_cases.parser_v2_records import ParserV2ApprovalError, ParserV2RecordStore, approved_input_snapshot_wire_payload
 
 SCHEMA = "realytics-parser-input-application-v1"
-# Existing project/land runtime keys; no financial or entity-scoped projection.
-TARGETS = {"project.name": ("project", "name"), "land.address": ("land", "address"), "land.area_sqm": ("land", "area_sqm")}
+ProjectInputKey = Literal["project.name", "land.address", "land.area_sqm", "regulation.applied_far", "regulation.applied_bcr"]
+PLANNING_FIELDS = {"regulation.applied_far", "regulation.applied_bcr"}
+# Legal limits require the separate parcel and regulatory approval workflow.
+TARGETS: dict[ProjectInputKey, tuple[str, str]] = {
+    "project.name": ("project", "name"),
+    "land.address": ("land", "address"),
+    "land.area_sqm": ("land", "area_sqm"),
+    "regulation.applied_far": ("regulation", "applied_far"),
+    "regulation.applied_bcr": ("regulation", "applied_bcr"),
+}
+_PLANNING_BASIS_KEYS = (
+    "regulatoryBasis", "sourceSiteAddress", "sourceSitePnu", "sourceAreaBasis",
+    "sourceDenominatorAreaSqm", "sourceNumeratorAreaSqm", "sourceAsOfDate",
+)
+
+
+def _address_key(address: Any) -> str | None:
+    from use_cases.parcel_pnu_resolution import representative_jibun_address
+
+    identity = representative_jibun_address(address)
+    if identity is None:
+        return None
+    return re.sub(r"^서울(?:특별시|시)? ", "서울 ", identity[0])
+
+
+def _planning_block(basis: Mapping[str, Any], land: Mapping[str, Any]) -> str | None:
+    if basis.get("regulatoryBasis") not in {"design", "approved_design"}:
+        return "원본에서 계획값의 성격을 확인해 주세요."
+    source_address = _address_key(basis.get("sourceSiteAddress"))
+    target_address = _address_key(land.get("address"))
+    source_pnu = str(basis.get("sourceSitePnu") or "")
+    target_pnu = str(land.get("pnu") or land.get("primaryPnu") or "")
+    address_match = bool(source_address and target_address and source_address == target_address)
+    pnu_match = bool(re.fullmatch(r"[0-9]{19}", source_pnu) and target_pnu == source_pnu)
+    if (source_address and target_address and not address_match) or (
+        source_pnu and target_pnu and not pnu_match
+    ):
+        return "원본의 사업지 주소 또는 PNU가 현재 사업지와 다릅니다."
+    if not (address_match or pnu_match):
+        return "원본과 현재 사업지의 전체 지번 주소 또는 대표 PNU를 먼저 대조해 주세요."
+    source_area = basis.get("sourceDenominatorAreaSqm")
+    target_area = land.get("area_sqm")
+    if (
+        isinstance(source_area, (int, float)) and source_area > 0
+        and isinstance(target_area, (int, float)) and target_area > 0
+        and abs(source_area - target_area) > 0.01
+    ):
+        return "원본 수치의 산정 대지면적과 현재 입력 면적이 다릅니다. 원대지·실대지 기준을 대조해 주세요."
+    return None
+
+
+def current_planning_regulation(project: Mapping[str, Any]) -> tuple[dict, dict]:
+    """Use adopted plans only at the site and area that were checked when applied."""
+    regulation = dict(project.get("regulation") or {})
+    bindings = project.get("parserApprovedInputBindings") or {}
+    evidence = {}
+    for field_key in sorted(PLANNING_FIELDS):
+        field = TARGETS[field_key][1]
+        binding = bindings.get(field_key)
+        if not isinstance(binding, Mapping) or regulation.get(field) != binding.get("approvedValue"):
+            continue  # Independently entered planning inputs keep their existing behavior.
+        basis = binding.get("planningBasis") or {}
+        reason = _planning_block(basis, project.get("land") or {})
+        evidence[field_key] = {
+            "status": "site_recheck_required" if reason else "applied",
+            "reason": reason, "value": binding["approvedValue"], "unit": binding.get("unit"),
+            "snapshotId": binding.get("snapshotId"), "documentVersionId": binding.get("documentVersionId"),
+            "sourceLocator": binding.get("sourceLocator"), "planningBasis": basis,
+        }
+        if reason:
+            regulation.pop(field, None)
+    return regulation, evidence
 
 
 class ParserInputApplicationUnavailable(RuntimeError):
@@ -80,9 +151,12 @@ def _approved_items(store: ParserV2RecordStore, tenant_id: str, project_id: str,
         if any(row.get("conflictStatus") == "open" and item["candidateId"] in row.get("candidateIds", [])
                for row in conflicts):
             raise ParserV2ApprovalError("approved input has an unresolved source conflict")
-        items.append(deepcopy(item))
+        approved = deepcopy(item)
+        if item["fieldKey"] in PLANNING_FIELDS:
+            approved["planningBasis"] = {key: deepcopy(metadata[key]) for key in _PLANNING_BASIS_KEYS if key in metadata}
+        items.append(approved)
     if not items:
-        raise ParserV2ApprovalError("snapshot has no supported project-level identity/site input")
+        raise ParserV2ApprovalError("snapshot has no supported project-level identity, site or planning input")
     return snapshot, items
 
 
@@ -96,15 +170,19 @@ def build_parser_input_application_preview(*, store: ParserV2RecordStore, tenant
     for item in inputs:
         group, key = TARGETS[item["fieldKey"]]
         current = (project.get(group) or {}).get(key)
-        items.append({"fieldKey": item["fieldKey"], "targetPath": ".".join((group, key)),
-                      "currentValue": deepcopy(current), "approvedValue": item.get("normalizedValue"),
-                      "unit": item.get("unit"), "selectionId": item["selectionId"], "candidateId": item["candidateId"],
-                      "documentVersionId": item["documentVersionId"], "sourceHash": item["sourceHash"],
-                      "sourceLocator": item["sourceLocator"], "changed": current != item.get("normalizedValue")})
+        view = {"fieldKey": item["fieldKey"], "targetPath": ".".join((group, key)),
+                "currentValue": deepcopy(current), "approvedValue": item.get("normalizedValue"),
+                "unit": item.get("unit"), "selectionId": item["selectionId"], "candidateId": item["candidateId"],
+                "documentVersionId": item["documentVersionId"], "sourceHash": item["sourceHash"],
+                "sourceLocator": item["sourceLocator"], "changed": current != item.get("normalizedValue")}
+        if item["fieldKey"] in PLANNING_FIELDS:
+            basis = item["planningBasis"]
+            view.update(planningBasis=basis, blockedReason=_planning_block(basis, project.get("land") or {}))
+        items.append(view)
     result = {"schemaVersion": SCHEMA, "projectId": project_id, "snapshotId": snapshot_id,
               "snapshotHash": _digest(snapshot), "expectedStateVersion": version, "items": items,
               "lastApplication": deepcopy(project.get("parserInputApplication")),
-              "limitations": ["선택한 사업 기본 입력만 반영합니다. 필지별 면적·법적 권리·인허가·전체 Pod 승인이나 재무 승인을 뜻하지 않습니다."]}
+              "limitations": ["선택한 사업 기본 입력과 사업지가 확인된 계획 수치를 반영합니다. 법정 기준과 인허가·재무 승인은 해당 검토 경로에서 별도로 확인합니다."]}
     result["previewHash"] = _digest(result)
     return result
 
@@ -139,6 +217,17 @@ def apply_parser_approved_inputs(*, tenant_id: str, project_id: str, snapshot_id
             return {"applicationId": application_id, "status": "already_applied", "appliedFieldKeys": sorted(field_keys)}
         if preview["expectedStateVersion"] != expected_state_version or preview["previewHash"] != expected_preview_hash:
             raise ParserV2ApprovalError("project inputs changed after preview")
+        if PLANNING_FIELDS.intersection(field_keys):
+            land = dict(project.get("land") or {})
+            if "land.address" in field_keys and _address_key(by_key["land.address"]["approvedValue"]) != _address_key(land.get("address")):
+                # Verify the new site before applying numbers from that site.
+                raise ParserV2ApprovalError("apply the changed project address before applying planning ratios")
+            if "land.area_sqm" in field_keys:
+                land["area_sqm"] = by_key["land.area_sqm"]["approvedValue"]
+            for field_key in PLANNING_FIELDS.intersection(field_keys):
+                item = by_key[field_key]
+                if item["blockedReason"] or _planning_block(item["planningBasis"], land):
+                    raise ParserV2ApprovalError(item["blockedReason"] or "selected area and planning ratio use different site bases")
         # Build the complete next envelope, preserving unselected field bindings
         # while replacing each selected binding as a whole immutable source row.
         # The project repository replaces this top-level envelope, not its leaves.

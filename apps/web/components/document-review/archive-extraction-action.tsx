@@ -55,9 +55,11 @@ export function ArchiveExtractionAction({ projectId, originals, onComplete, comp
       const terminalRunId = typeof run.parsingRunId === "string" ? run.parsingRunId : undefined;
       if (["completed", "completed_with_warnings"].includes(run.executionStatus ?? "")) {
         const count = item.candidates.length;
-        persistedProgress[archiveId.toLowerCase()] = count > 0
+        persistedProgress[archiveId.toLowerCase()] = count > 0 && run.profileVersion === SOURCE_REVIEW_PROFILE_VERSION
           ? { status: "needs_review", message: "저장된 검토 후보 " + count.toLocaleString("ko-KR") + "건 · 원본과 단위·기준을 대조해 주세요.", terminalRunId }
-          : { status: "needs_mapping", message: "추출은 완료됐지만 지원 범위에서 검토 후보를 찾지 못했습니다. 원본을 읽거나 새 추출로 다시 확인하세요.", terminalRunId };
+          : { status: "needs_mapping", message: count > 0
+            ? "이전 방식으로 추출한 문서입니다. 새 기준을 적용해 원본을 다시 확인할 수 있습니다."
+            : "추출은 완료됐지만 지원 범위에서 검토 후보를 찾지 못했습니다. 원본을 읽거나 새 추출로 다시 확인하세요.", terminalRunId };
       } else if (["failed", "cancelled"].includes(run.executionStatus ?? "")) {
         persistedProgress[archiveId.toLowerCase()] = { status: "failed", message: "저장된 추출 실행이 중단됐습니다. 새 실행으로 다시 확인할 수 있습니다.", terminalRunId };
       } else {
@@ -85,10 +87,12 @@ export function ArchiveExtractionAction({ projectId, originals, onComplete, comp
     for (const document of pending) {
       if (controller.signal.aborted) break;
       attempted = true;
+      const scannedPlanningReview = /\.pdf$/i.test(document.name);
+      const requestPrefix = SOURCE_REVIEW_IDEMPOTENCY_PREFIX + (scannedPlanningReview ? "scan-" : "");
       if (currentProgress[document.archiveId]?.terminalRunId) {
-        attemptKeys.current[document.archiveId] = SOURCE_REVIEW_IDEMPOTENCY_PREFIX + document.archiveId + "-" + crypto.randomUUID();
+        attemptKeys.current[document.archiveId] = requestPrefix + document.archiveId + "-" + crypto.randomUUID();
       }
-      const idempotencyKey = attemptKeys.current[document.archiveId] ?? SOURCE_REVIEW_IDEMPOTENCY_PREFIX + document.archiveId;
+      const idempotencyKey = attemptKeys.current[document.archiveId] ?? requestPrefix + document.archiveId;
       attemptKeys.current[document.archiveId] = idempotencyKey;
       update(document.archiveId, { status: "running", message: "원본과 일치하는 값을 확인하고 있습니다." });
       try {
@@ -98,6 +102,7 @@ export function ArchiveExtractionAction({ projectId, originals, onComplete, comp
           body: JSON.stringify({
             archiveId: document.archiveId, profileId: SOURCE_REVIEW_PROFILE_ID, profileVersion: SOURCE_REVIEW_PROFILE_VERSION,
             idempotencyKey,
+            ...(scannedPlanningReview ? { includeScannedPlanningReview: true } : {}),
           }),
           signal: controller.signal,
         });

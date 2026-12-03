@@ -353,3 +353,69 @@ def test_real_repository_delete_between_read_and_write_does_not_report_applied()
         apply(transaction, comparison)
     assert "parserInputApplication" not in connection.rows[(TENANT, PROJECT)]["payload_json"]
     assert not any(sql.lower().startswith("update realytics.projects") for sql, _ in connection.statements)
+
+
+@pytest.mark.parametrize("source_address,area,expected", [
+    ("서울시 중랑구 상봉동 1-1", 1200.0, True),
+    ("서울특별시 중구 충무로1가 1-1", 1200.0, False),
+    ("서울시 중랑구 상봉동 1-1", 1300.0, False),
+])
+def test_selected_planning_snapshot_uses_its_own_site_and_survives_reopen(source_address, area, expected):
+    from use_cases.product_planning import compare_product_planning_use_case
+
+    store, _ = _ready_candidate_store()
+    repository = ProjectAuthority()
+    repository.project["land"].update(address="서울특별시 중랑구 상봉동 1-1", area_sqm=1200.0)
+    repository.project["regulation"] = {"legal_far": 410, "legal_bcr": 60}
+    for key, value in (("applied_far", 390.25), ("applied_bcr", 64)):
+        store.create_candidate(
+            tenant_id=TENANT, project_id=PROJECT, run_id="run-1", document_version_id="docv-1",
+            candidate_id=key, actor_id="parser-maker", canonical_field=f"regulation.{key}",
+            value=value, unit="percent", authority=store.get_document_version(TENANT, PROJECT, "docv-1")["sourceAuthority"],
+            metadata={"regulatoryBasis": "design", "sourceSiteAddress": source_address,
+                      "sourceDenominatorAreaSqm": area, "sourceAreaBasis": "net_site_area"},
+            evidence=[{"documentVersionId": "docv-1", "pageNumber": 2, "bbox": [1, 2, 30, 40],
+                       "coordinateSpace": "pdf_points_top_left", "parserMethod": "test"}],
+        )
+    _seal_run(store)
+    for key in ("applied_far", "applied_bcr"):
+        decision = store.append_review_decision(
+            tenant_id=TENANT, project_id=PROJECT, candidate_id=key, actor_id="independent-human-reviewer",
+            action="approve", reason="원본과 분모를 대조",
+        )
+        store.create_canonical_selection(
+            tenant_id=TENANT, project_id=PROJECT, selection_id=f"{key}-select", actor_id="independent-human-reviewer",
+            candidate_id=key, review_decision_id=decision["reviewDecisionId"],
+        )
+    store.create_approved_input_snapshot(
+        tenant_id=TENANT, project_id=PROJECT, snapshot_id="snapshot-1", actor_id="independent-human-approver",
+        selection_ids=["applied_far-select", "applied_bcr-select"], purpose="project-site-inputs",
+    )
+
+    @contextmanager
+    def transaction(tenant_id, project_id):
+        yield store, repository
+
+    preview = build_parser_input_application_preview(
+        store=store, tenant_id=TENANT, project_id=PROJECT, snapshot_id="snapshot-1", project=repository.project,
+    )
+    fields = ["regulation.applied_far", "regulation.applied_bcr"]
+    if not expected:
+        assert all(item["blockedReason"] for item in preview["items"])
+        with pytest.raises(ParserV2ApprovalError):
+            apply(transaction, preview, field_keys=fields)
+        assert repository.writes == 0
+        return
+    assert not any(item["blockedReason"] for item in preview["items"])
+    apply(transaction, preview, field_keys=fields)
+    reopened = repository.get(PROJECT)
+    result = compare_product_planning_use_case(reopened)
+    assert result["appliedFar"] == 390.25
+    assert result["appliedBcr"] == 64
+    assert result["scenarioEligibility"]["blockingConstraintIds"] == ["LEGAL_BCR_EXCEEDED"]
+    assert result["planningInputEvidence"]["regulation.applied_far"]["sourceLocator"]["pageNumber"] == 2
+    assert result["planningInputEvidence"]["regulation.applied_bcr"]["snapshotId"] == "snapshot-1"
+    reopened["land"]["area_sqm"] = 2000
+    stale = compare_product_planning_use_case(reopened)
+    assert stale["appliedFar"] == 0
+    assert stale["planningInputEvidence"]["regulation.applied_far"]["status"] == "site_recheck_required"

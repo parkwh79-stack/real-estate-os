@@ -19,6 +19,16 @@ test("market depth separates archived sources, missing evidence, planning estima
       return route.fulfill({ json: {
         schemaVersion: "realytics-market-product-depth-v1",
         sourceProvenance: { archivedDocumentCount: 4, unspecified: 4, developerProvided: 0, salesAgentProvided: 0, publicData: 0 },
+        priceBenchmark: { status: "available", policy: { maxAgeMonths: 24, areaToleranceRatio: 0.2, minCaseCount: 3 },
+          subjects: [{ provider: "developer", productType: "apartment", productName: "일반분양 84형",
+            pricePerPy: 32_000_000, areaBasis: "supply", areaSqm: 112.8, baseDate: "2026-09-01", maxDistanceM: 1000, status: "available",
+            presaleOffers: { count: 1, medianPerPy: null, deltaPct: null },
+            presales: { count: 3, medianPerPy: 30_000_000, deltaPct: 0.0667, cases: [
+              { name: "인근 비교 단지", pricePerPy: 30_000_000, areaSqm: 114, distanceM: 510, baseDate: "2026-08-15",
+                sourceName: "보관 분양가표", sourceLocator: { archiveId: "a".repeat(64), pageNumber: 3 } },
+            ] },
+            transactions: { count: 0, medianPerPy: null, deltaPct: null },
+          }] },
         absorptionModel: { rateBasis: "planning_benchmark", monthlyAbsorptionRate: 0.05, estimatedMonthsToSellout: 20 },
         aiRecommendedNextActions: { actions: [{ priority: "high", action: "시행사 분양가 근거를 확보해 주세요." }] },
       } });
@@ -49,6 +59,14 @@ test("market depth separates archived sources, missing evidence, planning estima
   await expect(depth.getByRole("link", { name: "시장 자료 보완" })).toHaveAttribute("href", "/project/" + projectId + "/input-package?track=development#intake-upload");
   await expect(publicRead.getByRole("status")).toHaveText("공개 실거래는 아직 조회하지 않았습니다.");
   expect(publicRequests).toBe(0);
+  const benchmark = depth.getByRole("region", { name: "동일 조건 분양가 비교" });
+  await expect(benchmark.getByText(/일반분양 84형/)).toBeVisible();
+  await expect(benchmark.getByText("제안가 차이 +7%")).toBeVisible();
+  await expect(benchmark.getByText("가격 차이 산정 전")).toHaveCount(2);
+  await benchmark.getByText("사례·출처 보기").click();
+  await expect(benchmark.getByText("인근 비교 단지")).toBeVisible();
+  await expect(benchmark.getByRole("link", { name: "원본", exact: true })).toHaveAttribute("href", /archiveId=a{64}$/);
+
 
   await publicRead.getByRole("button", { name: "공개 실거래 조회" }).click();
   await expect(publicRead.getByRole("status")).toHaveText("공개 실거래 조회 연결을 사용할 수 없습니다.");

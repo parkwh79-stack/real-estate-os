@@ -8,15 +8,20 @@ import {
   type DocumentReviewData, type ParsedFactCandidate, type ParserInputApplicationPreview,
 } from "../../lib/document-review-workspace";
 
-const LABELS: Record<string, string> = { "project.name": "사업명", "land.address": "사업지 주소", "land.area_sqm": "전체 대지면적" };
+const LABELS: Record<string, string> = {
+  "project.name": "사업명", "land.address": "사업지 주소", "land.area_sqm": "전체 대지면적",
+  "regulation.applied_far": "계획 용적률", "regulation.applied_bcr": "계획 건폐율",
+};
 const PURPOSE = "project-site-inputs";
 const id = (value: unknown) => String(value ?? "").trim();
 const format = (value: unknown, unit?: string) => value == null ? "미기록"
-  : typeof value === "number" ? `${Math.round(value).toLocaleString("ko-KR")}${unit === "sqm" ? " ㎡" : unit ? ` ${unit}` : ""}` : String(value);
+  : typeof value === "number" ? `${Math.round(value).toLocaleString("ko-KR")}${unit === "sqm" ? " ㎡" : unit === "percent" ? "%" : unit ? ` ${unit}` : ""}` : String(value);
 
 function supported(candidate: ParsedFactCandidate) {
   const metadata = candidate.metadata as Record<string, unknown> | undefined;
-  return Boolean(LABELS[id(candidate.canonicalField ?? candidate.fieldKey)]) && !candidate.entityId
+  const field = id(candidate.canonicalField ?? candidate.fieldKey);
+  const planning = field === "regulation.applied_far" || field === "regulation.applied_bcr";
+  return Boolean(LABELS[field]) && (!planning || ["design", "approved_design"].includes(id(metadata?.regulatoryBasis))) && !candidate.entityId
     && !metadata?.referenceOnly && !metadata?.noFuturePfProjection
     && !candidate.validationCodes?.includes("FACT_BASIS_REQUIRED");
 }
@@ -152,7 +157,7 @@ export function ApprovedInputSelectionPanel({ projectId, data, candidate, disabl
   }
 
   const available = candidate && supported(candidate);
-  const blockedReason = !available ? "이 항목은 이번 기본 입력 적용 범위가 아닙니다. 사업명·사업지 주소·전체 대지면적만 지원하며 참조용 브리지는 제외합니다."
+  const blockedReason = !available ? "사업 기본정보와 출처가 확인된 계획 용적률·건폐율을 반영할 수 있습니다. 이 항목은 원본 근거에서 별도로 검토하세요."
     : decision?.action !== "approve" ? "별도 사람 검토자의 승인 결정이 먼저 필요합니다."
       : candidate.conflictStatus === "open" || candidate.validationStatus === "blocked" ? "열린 충돌이나 차단 검증 항목을 먼저 확인하세요." : null;
   const buttonClass = "min-h-10 rounded-lg border border-indigo-200 bg-white px-3 py-2 text-xs font-bold text-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 dark:border-indigo-900 dark:bg-slate-950 dark:text-indigo-200";
@@ -210,10 +215,13 @@ export function ApprovedInputSelectionPanel({ projectId, data, candidate, disabl
       <button type="button" className={buttonClass} disabled={locked || !snapshotId} onClick={() => void compare()}>현재 입력과 비교</button>
       {preview?.snapshotId === snapshotId ? <>
         {preview.items.map((item) => <label key={item.fieldKey} className="flex items-start gap-2 rounded-lg bg-slate-50 p-3 leading-5 dark:bg-slate-900">
-          <input type="checkbox" aria-label={`${LABELS[item.fieldKey]} 프로젝트 입력 반영 선택`} className="mt-1" checked={chosenFields.includes(item.fieldKey)} disabled={locked} onChange={(event) => {
+          <input type="checkbox" aria-label={`${LABELS[item.fieldKey]} 프로젝트 입력 반영 선택`} className="mt-1" checked={chosenFields.includes(item.fieldKey)} disabled={locked || Boolean(item.blockedReason)} onChange={(event) => {
             setChosenFields((values) => event.target.checked ? [...values, item.fieldKey] : values.filter((value) => value !== item.fieldKey)); setApplicationConsent(false);
           }} /><span className="min-w-0"><strong>{LABELS[item.fieldKey]}</strong><br />현재: {format(item.currentValue, item.unit)}<br />승인본: {format(item.approvedValue, item.unit)}
-            <br /><span className="break-all text-slate-500">반영 위치: {item.targetPath} · 원본 {item.sourceLocator.sheetName || item.documentVersionId} {item.sourceLocator.cellReference || item.sourceLocator.pageNumber}</span></span>
+            <br /><span className="break-all text-slate-500">반영 위치: {item.targetPath} · 원본 {item.sourceLocator.sheetName || item.documentVersionId} {item.sourceLocator.cellReference || item.sourceLocator.pageNumber}</span>
+            {item.planningBasis?.sourceSiteAddress ? <span className="block text-slate-600">원본 사업지 {item.planningBasis.sourceSiteAddress}</span> : null}
+            {item.planningBasis?.sourceDenominatorAreaSqm ? <span className="block text-slate-600">원본 산정 대지면적 {format(item.planningBasis.sourceDenominatorAreaSqm, "sqm")}</span> : null}
+            {item.blockedReason ? <span className="block font-semibold text-amber-800">{item.blockedReason}</span> : null}</span>
         </label>)}
         {preview.limitations.map((text) => <p key={text} className="leading-5 text-amber-800">{text}</p>)}
         <label className="flex gap-2 leading-5"><input type="checkbox" checked={applicationConsent} disabled={locked || !chosenFields.length}

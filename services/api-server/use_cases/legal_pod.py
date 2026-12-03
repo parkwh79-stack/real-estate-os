@@ -23,6 +23,7 @@ from integrations.vworld import vworld_configured
 from core.runtime_profile import is_hardened_environment
 from domains.feasibility.regulatory import build_preliminary_buildable_envelope
 from use_cases.development_process import get_development_process
+from use_cases.parser_v2_input_application import current_planning_regulation
 from use_cases.legal_intelligence import resolve_project_legal_context
 from use_cases.legal_law_monitor import compare_law_references
 from use_cases.land_legal_preview import PARCEL_BATCH_SIZE, ParcelPreviewBatch, with_mined_representative_address
@@ -663,7 +664,9 @@ def run_legal_pod_use_case(
     # In particular, parcel API enrichment must never overwrite top-level
     # regulation state through a shallow copy.
     review_data = deepcopy(project_data)
-    for field in ("regulation", "covenants", "landEvidence"):
+    regulation, planning_evidence = current_planning_regulation(review_data)
+    review_data["regulation"] = regulation
+    for field in ("covenants", "landEvidence"):
         if not isinstance(review_data.get(field), dict):
             review_data[field] = {}
     review_parcels = _parcel_source_rows(review_data)
@@ -1223,6 +1226,7 @@ def run_legal_pod_use_case(
         "previewOnly": not persist,
         **({"parcelBatch": batch_result} if batch_result is not None else {}),
         "legalReview": legal_record,
+        "planningInputEvidence": planning_evidence,
         "permitReview": permit_record,
         "riskIssues": risk_issues,
         "handoff": handoff,

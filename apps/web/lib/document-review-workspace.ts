@@ -846,6 +846,8 @@ export type ParserInputApplicationPreview = {
     sourceHash: string;
     sourceLocator: SourceLocatorRecord;
     changed: boolean;
+    blockedReason?: string | null;
+    planningBasis?: { regulatoryBasis?: string; sourceSiteAddress?: string; sourceSitePnu?: string; sourceAreaBasis?: string; sourceDenominatorAreaSqm?: number };
   }>;
   lastApplication?: { applicationId: string; snapshotId: string; fieldKeys: string[] } | null;
   limitations: string[];

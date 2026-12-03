@@ -4338,13 +4338,13 @@ def compare_product_planning(
     land (연면적·전용면적·세대/호실수·전용률·주차·분양가·임대료). Deterministic;
     planning ratios are labelled ``planning_benchmark`` and overridable, and any
     revenue/rent without a price basis is left unset, never fabricated."""
-    if project_id not in _project_store():
-        raise HTTPException(status_code=404, detail="Project not found")
     authorize_request(request, "project:read")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
     payload = input_data or {}
     scenarios = payload.get("scenarios") if isinstance(payload.get("scenarios"), list) else None
     options = payload.get("options") if isinstance(payload.get("options"), dict) else None
-    return compare_product_planning_use_case(_project_store()[project_id], scenarios, options)
+    return compare_product_planning_use_case(project, scenarios, options)
 
 
 @router.post("/{project_id}/market-product-depth/analyze")
@@ -4358,7 +4358,10 @@ def analyze_market_product_depth(
     project = authoritative_project(project_id, request)
     enforce_project_tenant_scope(request, project)
     source = attach_persisted_parsed_facts(project_id, project)
-    return analyze_market_product_depth_use_case(source, {"podAiReviewMode": "deterministic"})
+    reviewed = list_market_evidence_use_case(market_evidence_repository(), project_id)
+    return analyze_market_product_depth_use_case(
+        source, {"podAiReviewMode": "deterministic"}, reviewed_market_evidence=reviewed,
+    )
 
 
 @router.post("/{project_id}/feasibility/build-input")
@@ -7373,6 +7376,12 @@ def _persist_chief_recalculation_event(
 
 def _stored_chief_evidence_options(project_id: str, project: Dict[str, Any], options: Dict[str, Any]) -> Dict[str, Any]:
     tenant_id = _project_tenant_id(project_id)
+    try:
+        reviewed_market = list_market_evidence_use_case(market_evidence_repository(), project_id)
+    except Exception:
+        reviewed_market = []
+    # Always replace caller-provided evidence with project-scoped repository data.
+    options = {**options, "_reviewedMarketEvidence": reviewed_market}
     try:
         documents = resolve_stored_permit_documents(project_id, project, parser_v2_record_store(), tenant_id)
         return {**options, "parsedDocuments": documents}

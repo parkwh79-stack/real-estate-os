@@ -36,7 +36,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from routers import agent_platform, audit, auth, glossary, kakao, google, legal_citator, legal_corpus_operations, legal_governance, legal_intelligence, legal_provider_operations, valuemap, projects, project_assumptions, ops, market
-from routers import cash_flow_comparison
+from routers import cash_flow_comparison, project_site_access
 from core.authz import enforce_project_tenant_scope, identity_context_from_request
 from core.idp import verified_principal_from_request_state
 from core.runtime_profile import (
@@ -298,6 +298,7 @@ app.include_router(kakao.router)
 app.include_router(google.router)
 app.include_router(ops.router)
 app.include_router(market.router)
+app.include_router(project_site_access.router)
 app.include_router(agent_platform.router)
 
 

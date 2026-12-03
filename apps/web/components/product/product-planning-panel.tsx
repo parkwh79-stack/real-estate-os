@@ -3,12 +3,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { Building2, Loader2 } from "lucide-react";
 import { apiBase, authHeaders } from "../../lib/auth-client";
+import Link from "next/link";
 
 type ScenarioEligibility = {
   eligibility?: "eligible" | "conditional" | "ineligible" | "not_assessable";
   reportGrade?: boolean;
   appliedFar?: number | null;
   legalFar?: number | null;
+  appliedBcr?: number | null;
+  legalBcr?: number | null;
   blockingConstraintIds?: string[];
   conditionIds?: string[];
 };
@@ -42,6 +45,12 @@ type PlanResult = {
   exploratoryTopByValue?: { assetTypeLabel?: string; value?: number; valueKind?: string } | null;
   recommendationStatus?: "report_grade" | "exploratory" | "blocked";
   dataQualityNotes?: string[];
+  planningInputEvidence?: Record<string, {
+    status: "applied" | "site_recheck_required";
+    value: number;
+    reason?: string | null;
+    sourceLocator?: { fileSha256?: string; sheetName?: string; cellReference?: string; pageNumber?: number };
+  }>;
   notes?: string;
 };
 
@@ -66,6 +75,7 @@ const REVIEW_ACTIONS: Record<string, string> = {
   APPLIED_FAR_MISSING: "시나리오 비교 용적률 산정에 필요한 면적·용적률 입력을 확인하세요.",
   LEGAL_FAR_MISSING: "허용 용적률의 적용 기준과 원본 근거를 확인하세요.",
   LEGAL_FAR_EXCEEDED: "시나리오 비교 용적률이 입력된 허용 용적률을 초과합니다. 적용 기준과 인센티브 조건, 승인 도서의 용적률 산정 면적을 대조하세요.",
+  LEGAL_BCR_EXCEEDED: "계획 건폐율이 허용 건폐율을 초과합니다. 건축면적과 산정 대지면적을 대조하세요.",
   NO_INCLUDED_PARCELS: "토지 원장에서 분석에 편입할 필지를 확인하세요.",
   PNU_MISSING: "편입 필지의 PNU를 확인하세요.",
   PNU_INVALID: "편입 필지의 PNU 형식을 확인하세요.",
@@ -98,6 +108,8 @@ function EligibilityReview({ value, assetLabel }: { value?: ScenarioEligibility;
       <dl className="mt-2 space-y-1">
         <div className="flex flex-wrap justify-between gap-x-3"><dt>시나리오 비교 용적률</dt><dd>{far(value?.appliedFar)}</dd></div>
         <div className="flex flex-wrap justify-between gap-x-3"><dt>계산에 사용한 허용 용적률</dt><dd>{far(value?.legalFar)}</dd></div>
+        <div className="flex flex-wrap justify-between gap-x-3"><dt>계획 건폐율</dt><dd>{far(value?.appliedBcr)}</dd></div>
+        <div className="flex flex-wrap justify-between gap-x-3"><dt>계산에 사용한 허용 건폐율</dt><dd>{far(value?.legalBcr)}</dd></div>
       </dl>
       {reasons.length ? <ul className="mt-2 list-disc space-y-1 pl-4 leading-5">
         {reasons.map((reason) => <li key={reason}>{REVIEW_ACTIONS[reason] ?? "추가 규제 검토 항목이 있습니다. 해당 원본과 적용 기준을 확인하세요."}</li>)}
@@ -157,6 +169,24 @@ export function ProductPlanningPanel({ projectId }: { projectId: string }) {
       <p className="mb-4 text-xs text-slate-500">
         동일 토지·규제 조건의 자산유형별 연면적·전용면적·세대/호실·전용률·주차·분양가·임대료입니다. 전용률·평형·주차원단위는 계획 벤치마크이며 실제 가정 입력 시 대체됩니다. 가격 근거가 없으면 산정하지 않습니다.
       </p>
+
+      {!loading && !error && Object.entries(result?.planningInputEvidence ?? {}).length ? (
+        <details className="mb-4 rounded-lg border border-re-border bg-re-subtle p-3 text-xs text-re-secondary">
+          <summary className="cursor-pointer font-semibold text-re-text">반영한 계획 수치와 원본</summary>
+          <ul className="mt-2 space-y-2">
+            {Object.entries(result?.planningInputEvidence ?? {}).map(([key, item]) => {
+              const locator = item.sourceLocator;
+              const archive = locator?.fileSha256;
+              return <li key={key}>
+                <strong className="text-re-text">{key === "regulation.applied_far" ? "계획 용적률" : "계획 건폐율"} {far(item.value)}</strong>
+                {item.status === "site_recheck_required" ? " · 재확인 필요 · " + (item.reason ?? "") : " · 반영"}
+                {locator?.sheetName ? " · " + locator.sheetName + " " + (locator.cellReference ?? "") : locator?.pageNumber ? " · " + locator.pageNumber + "쪽" : ""}
+                {archive && /^[a-f0-9]{64}$/i.test(archive) ? <Link href={"/project/" + encodeURIComponent(projectId) + "/documents/review?archiveId=" + archive} className="ml-2 font-semibold text-re-action underline">원본 확인</Link> : null}
+              </li>;
+            })}
+          </ul>
+        </details>
+      ) : null}
 
       {loading ? (
         <div className="flex min-h-[120px] items-center justify-center text-sm font-bold text-slate-500">

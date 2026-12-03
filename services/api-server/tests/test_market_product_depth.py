@@ -1,11 +1,17 @@
+from datetime import date
+
 from fastapi.testclient import TestClient
 import pytest
 
+from agents.market_evidence_agent import MarketEvidenceAgent
+from agents.market_price_benchmark import analyze_price_benchmark
 from agents.market_product_depth_agent import MarketProductDepthAgent
 from agents.pod_ai_reviewer_agent import _market_product_findings
+from db.repositories.market_evidence_repository import MarketEvidenceRepository
 from main import app
 from routers import projects
 from use_cases import market_product_depth
+from use_cases.evidence_review import review_market_evidence_use_case
 
 
 def _isolate(tmp_path, monkeypatch, name):
@@ -41,14 +47,15 @@ def test_provider_classification_developer_and_sales_agent():
     assert "developer" in prov["byProvider"] and prov["byProvider"]["developer"]["label"] == "시행사 제공 자료"
 
 
-def test_provider_comparison_anchors_on_public_median():
+def test_unmatched_public_median_is_context_without_a_proposal_delta():
     depth = MarketProductDepthAgent().analyze(_project_with_sources(), {}, options={"podAiReviewMode": "deterministic"})
     comparison = depth["providerComparison"]
     assert comparison["publicMedianPerPy"] == 61_000_000  # median(60M, 62M)
     dev = next(r for r in comparison["rows"] if r["provider"] == "developer")
     assert dev["status"] == "submitted"
-    # 70M vs 61M median → ~+14.8% higher
-    assert dev["deltaVsPublicMedian"] and dev["deltaVsPublicMedian"] > 0.1
+    assert dev["deltaVsPublicMedian"] is None
+    assert depth["priceBenchmark"]["status"] == "proposal_basis_required"
+    assert all(score["grade"] == "N/A" for score in depth["productMarketabilityScores"])
 
 
 def test_absorption_model_uses_benchmark_when_no_forecast():
@@ -250,3 +257,160 @@ def test_bucket_type_does_not_identify_a_public_or_partner_provider():
     assert depth["sourceProvenance"]["publicData"] == 0
     assert depth["sourceProvenance"]["partnerProvided"] == 0
     assert depth["sourceProvenance"]["unspecified"] == 2
+
+
+def _reviewed_price_case(name, *, price=50_000_000, category="presale", price_type="presale_contract", **extra):
+    return {
+        "evidenceType": "sale_comparable",
+        "reviewStatus": "approved",
+        "reviewedAt": "2026-12-02T12:00:00+00:00",
+        "reviewedBy": "reviewer",
+        "recordKey": f"run:{name}",
+        "sourceName": "보관된 확인 자료",
+        "sourceDocument": {"archiveId": "verified-price-document"},
+        "sourceLocator": {"pageNumber": 3},
+        "baseDate": "2026-10-02",
+        "comparableCategory": category,
+        "extractedFields": {
+            "name": name, "productType": "apartment", "distanceM": 550,
+            "pricePerPy": price, "areaSqm": 112, "areaBasis": "supply",
+            "priceType": price_type, **extra,
+        },
+    }
+
+
+def _proposal_case(**extra):
+    return {
+        "project": {"type": "apartment"},
+        "source_documents": [{"archiveId": "verified-price-document"}],
+        "product_mix": [{
+            "name": "84㎡ 일반분양", "dataProvider": "developer", "pricePerPy": 60_000_000,
+            "areaSqm": 112, "areaBasis": "supply", "baseDate": "2026-11-20", **extra,
+        }],
+    }
+
+
+def test_benchmark_keeps_contracts_notices_and_resales_in_separate_comparable_sets():
+    prices = [
+        *(_reviewed_price_case(f"분양 {index}", price=price)
+          for index, price in enumerate((47_000_000, 50_000_000, 53_000_000))),
+        *(_reviewed_price_case(f"공고 {index}", price=price, price_type="official_presale_offer")
+          for index, price in enumerate((61_000_000, 63_000_000, 65_000_000))),
+        *(_reviewed_price_case(f"매매 {index}", price=price, category="transaction", dealKind="trade")
+          for index, price in enumerate((41_000_000, 45_000_000, 49_000_000))),
+    ]
+    result = analyze_price_benchmark(_proposal_case(), reviewed_market_evidence=prices, as_of=date(2026, 12, 3))
+    assert result["status"] == "available"
+    subject, = result["subjects"]
+    assert subject["presales"]["count"] == subject["presaleOffers"]["count"] == subject["transactions"]["count"] == 3
+    assert subject["presales"]["medianPerPy"] == 50_000_000
+    assert subject["presales"]["deltaPct"] == 0.2
+    assert subject["presaleOffers"]["medianPerPy"] == 63_000_000
+    assert subject["transactions"]["medianPerPy"] == 45_000_000
+    assert subject["presales"]["cases"][0]["sourceLocator"] == {
+        "archiveId": "verified-price-document", "pageNumber": 3, "row": None,
+    }
+
+
+def test_benchmark_never_qualifies_project_claims_or_stale_and_mismatched_evidence():
+    project = _proposal_case(priceIncludesVat=True, includedItems=["발코니 확장"])
+    project["market"] = {"presaleComparables": [_reviewed_price_case("project claim")["extractedFields"]]}
+    good = _reviewed_price_case("분양1", priceIncludesVat=True, includedItems=["발코니 확장"])
+    prices = [
+        good,
+        {**good, "recordKey": "run2:sample"},  # same case does not double count
+        _reviewed_price_case("옵션 누락", priceIncludesVat=True),
+        _reviewed_price_case("VAT 제외", priceIncludesVat=False, includedItems=["발코니 확장"]),
+        _reviewed_price_case("오피스텔", productType="officetel", priceIncludesVat=True, includedItems=["발코니 확장"]),
+        _reviewed_price_case("전용면적", areaBasis="exclusive", priceIncludesVat=True, includedItems=["발코니 확장"]),
+        _reviewed_price_case("대형평형", areaSqm=220, priceIncludesVat=True, includedItems=["발코니 확장"]),
+        _reviewed_price_case("경계 밖", distanceM=1000.1, priceIncludesVat=True, includedItems=["발코니 확장"]),
+        _reviewed_price_case("미분류 가격", price_type="asking", priceIncludesVat=True, includedItems=["발코니 확장"]),
+        _reviewed_price_case("취소 신고", category="transaction", dealKind="trade", cancelled=True,
+                             priceIncludesVat=True, includedItems=["발코니 확장"]),
+        {**_reviewed_price_case("과거", priceIncludesVat=True, includedItems=["발코니 확장"]), "baseDate": "2020-09-30"},
+        {**_reviewed_price_case("미래", priceIncludesVat=True, includedItems=["발코니 확장"]), "baseDate": "2026-12-04"},
+        {**_reviewed_price_case("다른 사업장", priceIncludesVat=True, includedItems=["발코니 확장"]),
+         "sourceDocument": {"archiveId": "other-project"}},
+        {**_reviewed_price_case("저장 후보", priceIncludesVat=True, includedItems=["발코니 확장"]),
+         "reviewStatus": "auto_validated"},
+    ]
+    subject, = analyze_price_benchmark(project, reviewed_market_evidence=prices, as_of=date(2026, 12, 3))["subjects"]
+    assert subject["status"] == "insufficient_data"
+    assert subject["presales"]["count"] == 1
+    assert subject["presales"]["medianPerPy"] is None
+    assert subject["presales"]["deltaPct"] is None
+    rejected = {**good, "reviewStatus": "rejected", "reviewedAt": "2026-12-03T08:00:00+00:00"}
+    after_review, = analyze_price_benchmark(
+        project, reviewed_market_evidence=[*prices, rejected], as_of=date(2026, 12, 3),
+    )["subjects"]
+    assert after_review["presales"]["count"] == 0
+
+
+def test_persisted_market_review_keeps_location_price_type_and_basis_for_same_source():
+    case = _reviewed_price_case("공고 84A", price_type="official_presale_offer", priceIncludesVat=False, includedItems=[])
+    project = _proposal_case(priceIncludesVat=False, includedItems=[])
+    base_checks = MarketEvidenceAgent().review(project)["pricingChecks"]
+    project["market"] = {
+        "comparableDrafts": {"market-draft-1": {
+            **case["extractedFields"],
+            "comparableCategory": "presale",
+            "sourceDocument": case["sourceDocument"],
+            "sourceLocator": {"sheetName": "공급금액", "cellReference": "K12"},
+            "baseDate": case["baseDate"],
+            "distanceM": 0,
+        }},
+    }
+    evidence_review = MarketEvidenceAgent().review(project)
+    assert evidence_review["pricingChecks"] == base_checks
+    repo = MarketEvidenceRepository({}, lambda: None)
+    repo.add_from_run("3", {"run_id": "run", "artifacts": {"marketEvidenceReview": evidence_review}})
+    record, = (row for row in repo.values("3") if row["evidenceType"] == "sale_comparable")
+    assert record["sourceLocator"]["cellReference"] == "K12"
+    assert record["extractedFields"]["distanceM"] == 0
+    assert record["extractedFields"]["priceType"] == "official_presale_offer"
+    pending, = analyze_price_benchmark(project, reviewed_market_evidence=repo.values("3"), as_of=date(2026, 12, 3))["subjects"]
+    assert pending["presaleOffers"]["count"] == 0
+    review_market_evidence_use_case(repo, {
+        "record_key": record["recordKey"], "review_status": "approved", "reviewed_by": "reviewer",
+    }, "2026-12-02T12:00:00+00:00", "3")
+    reviewed, = analyze_price_benchmark(project, reviewed_market_evidence=repo.values("3"), as_of=date(2026, 12, 3))["subjects"]
+    assert reviewed["presaleOffers"]["count"] == 1
+    assert reviewed["presales"]["count"] == 0
+    assert reviewed["presaleOffers"]["cases"][0]["sourceLocator"]["sheetName"] == "공급금액"
+    assert reviewed["presaleOffers"]["medianPerPy"] is None
+
+
+def test_project_put_keeps_distinct_drafts_and_retry_does_not_duplicate(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch, "market-comparable-drafts.sqlite3")
+    client = TestClient(app)
+    created = client.post("/projects/", json={"project": {"type": "apartment", "name": "시장 후보 검증"}})
+    project_id = created.json()["project"]["id"]
+    path = f"/projects/{project_id}"
+    entry = {"name": "비교사례", "comparableCategory": "presale", "priceType": "presale_contract"}
+    for draft_id in ("market-draft:one", "market-draft:two", "market-draft:one"):
+        response = client.put(path, json={"market": {"comparableDrafts": {draft_id: entry}}})
+        assert response.status_code == 200
+    reopened = client.get(path).json()
+    assert reopened["market"]["comparableDrafts"] == {
+        "market-draft:one": entry, "market-draft:two": entry,
+    }
+    assert client.get(path + "/market-evidence").json() == []
+    client.delete(path)
+
+
+def test_located_manual_proposals_are_dated_and_separate_from_comparable_drafts():
+    project = _proposal_case()
+    proposal = project.pop("product_mix")[0]
+    located = {**proposal,
+               "sourceDocument": {"archiveId": "verified-price-document"},
+               "sourceLocator": {"pageNumber": 2}}
+    project["market"] = {"priceBenchmarkProposals": {
+        "market-proposal:developer": located,
+        "market-proposal:sales-agent": {**located, "dataProvider": "sales_agent", "pricePerPy": 55_000_000},
+        "market-proposal:unsupported": {**proposal, "pricePerPy": 43_000_000},
+    }}
+    result = analyze_price_benchmark(project, as_of=date(2026, 12, 3))
+    assert [row["provider"] for row in result["subjects"]] == ["developer", "sales_agent"]
+    assert [row["sourceLocator"]["pageNumber"] for row in result["subjects"]] == [2, 2]
+    assert all(row["status"] == "insufficient_data" for row in result["subjects"])

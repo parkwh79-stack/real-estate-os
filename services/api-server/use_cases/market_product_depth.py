@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from math import isfinite
 from statistics import median
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional
 
 from agents.market_evidence_agent import MarketEvidenceAgent
 from agents.market_product_depth_agent import MarketProductDepthAgent
@@ -16,6 +16,7 @@ from use_cases.parcel_pnu_resolution import canonical_project_parcel_rows, parce
 
 def analyze_market_product_depth_use_case(
     project_data: Dict[str, Any], options: Optional[Dict[str, Any]] = None,
+    *, reviewed_market_evidence: Iterable[dict] = (),
 ) -> Dict[str, Any]:
     """Check current stored documents with the same market evidence Agent as the Pod."""
     try:
@@ -29,7 +30,9 @@ def analyze_market_product_depth_use_case(
         analysis_status = "needs_review"
     else:
         analysis_status = "available"
-    result = MarketProductDepthAgent().analyze(source, marketability, options=options)
+    result = MarketProductDepthAgent().analyze(
+        source, marketability, options=options, reviewed_market_evidence=reviewed_market_evidence,
+    )
     return {**result, "analysisStatus": analysis_status}
 
 

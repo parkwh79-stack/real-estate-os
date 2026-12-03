@@ -2,7 +2,7 @@
 
 Parsing, review and snapshot creation remain sidecars: they do not change
 project inputs or invoke financial calculations. A separate explicit application
-action can copy three approved identity/site fields into existing project keys,
+action can copy approved identity, site and planning fields into existing project keys,
 with current-source validation, project-write permission and transactional CAS.
 Source bytes are accepted only after an ``archiveId`` has been resolved through
 the project-scoped immutable upload archive.
@@ -10,6 +10,7 @@ the project-scoped immutable upload archive.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -40,7 +41,7 @@ from parsing_platform.source_review_candidates import PROFILE_ID as SOURCE_REVIE
 from parsing_platform.canonical_fields import canonical_field_key
 from db.repositories.postgres_project_repository import ProjectVersionConflict
 from use_cases.parser_v2_input_application import (
-    ParserInputApplicationUnavailable, apply_parser_approved_inputs,
+    ParserInputApplicationUnavailable, ProjectInputKey, apply_parser_approved_inputs,
     build_parser_input_application_preview,
 )
 from parsing_platform.domain_standards import domain_standard_catalog
@@ -58,7 +59,7 @@ from parsing_platform.orchestrator import (
 from parsing_platform.runtime_modules import (
     build_parser_v2_runtime_orchestrator,
 )
-from use_cases.parser_v2_pipeline import run_structural_parsing_use_case
+from use_cases.parser_v2_pipeline import replay_structural_result, run_structural_parsing_use_case
 from use_cases.parser_v2_profiles import (
     ProjectParsingProfileConflict,
     get_project_parsing_profile,
@@ -141,13 +142,58 @@ class StructuralParsingRunInput(ParsingContract):
     predecessor_version_id: str | None = Field(None, min_length=1)
     parsing_run_id: str | None = Field(None, min_length=1)
     idempotency_key: str | None = Field(None, min_length=1)
+    include_scanned_planning_review: bool = Field(False, strict=True)
 
     @model_validator(mode="after")
     def require_complete_profile_reference(self) -> "StructuralParsingRunInput":
         if bool(self.profile_id) != bool(self.profile_version):
             raise ValueError("profileId and profileVersion must be supplied together")
+        if self.include_scanned_planning_review and (
+            self.profile_id, self.profile_version
+        ) != (SOURCE_REVIEW_PROFILE_ID, SOURCE_REVIEW_PROFILE_VERSION):
+            raise ValueError("scanned planning review requires the current source-review profile")
         return self
 
+
+
+_LEGACY_SOURCE_REVIEW_VERSIONS = {"1.0.0", "1.1.0"}
+
+
+def _replay_legacy_source_review(
+    store: ParserV2RecordStore, document: ArchivedDocument, request: StructuralParsingRunInput, actor_id: str,
+) -> dict[str, Any] | None:
+    """Reuse a version-pinned run only when it belongs to this exact archived source."""
+    if not request.idempotency_key and not request.parsing_run_id:
+        return None
+    run = next((row for row in store.list_parsing_runs(document.tenant_id, document.project_id) if (
+        (request.idempotency_key and row.get("idempotencyKey") == request.idempotency_key)
+        or (request.parsing_run_id and row.get("parsingRunId") == request.parsing_run_id)
+    )), None)
+    if run is None:
+        return None
+    version = store.get_document_version(document.tenant_id, document.project_id, run["documentVersionId"])
+    if (
+        run.get("profileId") != SOURCE_REVIEW_PROFILE_ID
+        or run.get("profileVersion") != request.profile_version
+        or (request.idempotency_key and run.get("idempotencyKey") != request.idempotency_key)
+        or (request.parsing_run_id and run.get("parsingRunId") != request.parsing_run_id)
+        or version.get("archiveId") != document.archive_id
+        or version.get("sha256") != document.sha256
+        or version.get("objectVersion") != document.object_version
+        or version.get("versionNumber") != request.version_number
+        or version.get("predecessorVersionId") != request.predecessor_version_id
+        or (request.document_id and version.get("documentId") != request.document_id)
+        or (request.document_version_id and version.get("documentVersionId") != request.document_version_id)
+    ):
+        raise ImmutableRecordConflict("legacy source-review request is bound to a different archived run")
+    replay = replay_structural_result(
+        record_store=store, document_record=version, run=run, actor_id=actor_id, repair_missing_seal=False,
+    )
+    if replay is not None:
+        return replay
+    if request.parsing_run_id:
+        raise ImmutableRecordConflict("a pending legacy run needs a fresh source-review request")
+    return None
 
 class ParsedFactCandidateInput(ParsingContract):
     candidate_id: str = Field(..., min_length=1)
@@ -242,7 +288,7 @@ class ApprovedInputSnapshotInput(ParsingContract):
 
 class ApprovedInputApplicationInput(ParsingContract):
     application_id: str = Field(..., min_length=1, max_length=120)
-    field_keys: list[Literal["project.name", "land.address", "land.area_sqm"]] = Field(..., min_length=1, max_length=3)
+    field_keys: list[ProjectInputKey] = Field(..., min_length=1, max_length=5)
     expected_snapshot_hash: str = Field(..., pattern=r"^[0-9a-f]{64}$")
     expected_state_version: int = Field(..., ge=1)
     expected_preview_hash: str = Field(..., pattern=r"^[0-9a-f]{64}$")
@@ -625,48 +671,67 @@ def build_project_parser_v2_router(
                 object_key=str(download.get("archiveObjectKey") or "") or None,
                 object_version=object_version,
             )
-            orchestrator = make_orchestrator()
-            if input_data.profile_id == SOURCE_REVIEW_PROFILE_ID and input_data.profile_version == SOURCE_REVIEW_PROFILE_VERSION:
-                builtin = save_project_parsing_profile(
-                    project_id, tenant_id, actor_id, source_review_profile(project_id=project_id), orchestrator,
-                    **profile_write_kwargs(),
-                )
-                profile = ProjectParsingProfile.from_value(builtin["profile"])
-            elif input_data.profile_id:
-                profile = get_project_parsing_profile(
-                    project_id,
-                    tenant_id,
-                    str(input_data.profile_id),
-                    str(input_data.profile_version),
-                    **profile_list_kwargs(),
-                )
-            else:
-                default_profile_record = save_project_parsing_profile(
-                    project_id,
-                    tenant_id,
-                    actor_id,
-                    intake_core_profile(project_id=project_id),
-                    orchestrator,
-                    **profile_write_kwargs(),
-                )
-                profile = ProjectParsingProfile.from_value(
-                    default_profile_record["profile"]
-                )
-            result = run_structural_parsing_use_case(
-                document=document,
-                actor_id=actor_id,
-                profile=profile,
-                orchestrator=orchestrator,
-                record_store=make_store(),
-                document_id=input_data.document_id,
-                document_version_id=input_data.document_version_id,
-                object_version=object_version,
-                version_number=input_data.version_number,
-                source_authority=source_authority.value,
-                predecessor_version_id=input_data.predecessor_version_id,
-                parsing_run_id=input_data.parsing_run_id,
-                idempotency_key=input_data.idempotency_key,
+            store = make_store()
+            legacy_source_review = (
+                input_data.profile_id == SOURCE_REVIEW_PROFILE_ID
+                and input_data.profile_version in _LEGACY_SOURCE_REVIEW_VERSIONS
             )
+            result = _replay_legacy_source_review(store, document, input_data, actor_id) if legacy_source_review else None
+            idempotency_key = input_data.idempotency_key
+            if legacy_source_review and idempotency_key:
+                # Preserve the old key binding and actual run version on disk.
+                # Old open tabs can use the current profile without colliding
+                # with an immutable run or claiming to execute an old module.
+                key_hash = hashlib.sha256(
+                    f"{input_data.profile_version}:{idempotency_key}".encode("utf-8")
+                ).hexdigest()
+                idempotency_key = f"source-review-upgrade:{SOURCE_REVIEW_PROFILE_VERSION}:{key_hash}"
+            if result is None:
+                orchestrator = make_orchestrator()
+                if input_data.profile_id == SOURCE_REVIEW_PROFILE_ID and (
+                    legacy_source_review or input_data.profile_version == SOURCE_REVIEW_PROFILE_VERSION
+                ):
+                    builtin = save_project_parsing_profile(
+                        project_id, tenant_id, actor_id, source_review_profile(project_id=project_id), orchestrator,
+                        **profile_write_kwargs(),
+                    )
+                    profile = ProjectParsingProfile.from_value(builtin["profile"])
+                elif input_data.profile_id:
+                    profile = get_project_parsing_profile(
+                        project_id,
+                        tenant_id,
+                        str(input_data.profile_id),
+                        str(input_data.profile_version),
+                        **profile_list_kwargs(),
+                    )
+                else:
+                    default_profile_record = save_project_parsing_profile(
+                        project_id,
+                        tenant_id,
+                        actor_id,
+                        intake_core_profile(project_id=project_id),
+                        orchestrator,
+                        **profile_write_kwargs(),
+                    )
+                    profile = ProjectParsingProfile.from_value(
+                        default_profile_record["profile"]
+                    )
+                result = run_structural_parsing_use_case(
+                    document=document,
+                    actor_id=actor_id,
+                    profile=profile,
+                    orchestrator=orchestrator,
+                    record_store=store,
+                    document_id=input_data.document_id,
+                    document_version_id=input_data.document_version_id,
+                    object_version=object_version,
+                    version_number=input_data.version_number,
+                    source_authority=source_authority.value,
+                    predecessor_version_id=input_data.predecessor_version_id,
+                    parsing_run_id=input_data.parsing_run_id,
+                    idempotency_key=idempotency_key,
+                    include_scanned_planning_review=input_data.include_scanned_planning_review,
+                )
             result["executionMode"] = "inline_controlled_implementation"
             result["externalWorkerDispatched"] = False
         except Exception as exc:

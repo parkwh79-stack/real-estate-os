@@ -283,16 +283,24 @@ class MarketEvidenceAgent:
                 "sourceDocument": _source_document(data),
             })
 
-        for index, item in enumerate(_comparables(data)):
+        for index, item in enumerate(_comparables(data, include_drafts=True)):
             evidence_id = item.get("sourceUrlOrEvidenceId") or item.get("evidenceId") or item.get("url") or f"sale-comp-{index + 1:03d}"
             source_metadata = _source_metadata(item, evidence_id, item.get("comparableCategory") or _comparable_category(item))
             extracted_fields = {
                 "caseId": item.get("caseId"),
-                "name": item.get("name"),
+                "name": item.get("name") or item.get("buildingName") or item.get("address"),
                 "productType": item.get("productType"),
-                "distanceM": item.get("distanceM") or item.get("distance_m"),
-                "pricePerPy": item.get("pricePerPy") or item.get("price_per_py") or item.get("rawPricePerPy"),
+                "distanceM": item.get("distanceM", item.get("distance_m")),
+                "pricePerPy": item.get("pricePerPy") or item.get("price_per_py") or item.get("rawPricePerPy")
+                              or item.get("presalePricePerPy"),
             }
+            compare_fields = (
+                "address", "areaBasis", "priceAreaBasis", "areaSqm", "areaPy", "exclusiveAreaSqm", "exclusiveAreaPy",
+                "supplyAreaSqm", "supplyAreaPy", "contractAreaSqm", "contractAreaPy", "grossAreaSqm", "grossAreaPy",
+                "landAreaSqm", "landAreaPy", "priceType", "dealKind", "totalPrice", "priceIncludesVat", "includedItems",
+                "factOrigin", "sourceAuthority", "cancelled", "cdealDay",
+            )
+            extracted_fields.update({field: item[field] for field in compare_fields if field in item})
             field_locators = _field_source_locators(item, extracted_fields, evidence_id)
             records.append({
                 "evidenceId": evidence_id,
@@ -427,7 +435,7 @@ def _product_mix(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     )
 
 
-def _comparables(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _comparables(data: Dict[str, Any], *, include_drafts: bool = False) -> List[Dict[str, Any]]:
     market = data.get("market", {})
     result = []
     for key in [
@@ -447,6 +455,17 @@ def _comparables(data: Dict[str, Any]) -> List[Dict[str, Any]]:
             enriched.setdefault("comparableCategory", category)
             enriched.setdefault("sourceType", _default_source_type(category))
             result.append(enriched)
+    drafts = market.get("comparableDrafts")
+    if include_drafts and isinstance(drafts, dict):
+        # Working drafts enter source review only. The Marketability Agent's
+        # raw price collection does not consume this bucket.
+        for draft_id, draft in drafts.items():
+            if not isinstance(draft, dict):
+                continue
+            category = draft.get("comparableCategory")
+            if category not in {"transaction", "presale"}:
+                continue
+            result.append({**draft, "caseId": str(draft_id), "evidenceId": str(draft_id), "sourceType": "manual_upload"})
     return result
 
 
@@ -554,6 +573,8 @@ def _source_locator(item: Dict[str, Any], evidence_id: str | None = None) -> Dic
                 or raw_locator.get("page_no")
                 or raw_locator.get("pageNo")
             ),
+            "sheetName": raw_locator.get("sheetName") or raw_locator.get("sheet_name"),
+            "cellReference": raw_locator.get("cellReference") or raw_locator.get("cell_reference"),
             "table": raw_locator.get("table") or raw_locator.get("tableName") or raw_locator.get("tableIndex"),
             "row": raw_locator.get("row") or raw_locator.get("rowLabel") or raw_locator.get("rowIndex"),
             "column": raw_locator.get("column") or raw_locator.get("columnLabel") or raw_locator.get("columnIndex"),

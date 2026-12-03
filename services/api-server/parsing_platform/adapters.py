@@ -499,6 +499,8 @@ class XlsxStructureAdapter:
                             "approvalEligible": not is_formula,
                             **formula_metadata,
                         }
+                        if re.fullmatch(r"[#0]+(?:\.[#0]+)?%", cell.number_format or ""):
+                            cell_data["numberFormat"] = cell.number_format
                         if isinstance(cell_data["value"], (date, datetime, time, timedelta)):
                             source_value = cell_data["value"]
                             cell_data["value"] = source_value.isoformat() if hasattr(source_value, "isoformat") else str(source_value)

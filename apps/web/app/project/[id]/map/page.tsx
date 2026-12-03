@@ -10,6 +10,7 @@ import { apiBase, authHeaders } from "../../../../lib/auth-client";
 import { displayText, fetchWorkspaceContext, type WorkspacePageContext } from "../../../../lib/workspace-context";
 import { MapIntelligence, PARCEL_GEOMETRY_LABEL, parcelGeometryStatus, type MapIntelligenceData, type TxMarker } from "../../../../components/map/map-intelligence";
 import { TransactionsPanel, type TxRecord } from "../../../../components/map/transactions-panel";
+import { SiteAccessPanel } from "../../../../components/market/site-access-panel";
 import { projectWorkspaceHref } from "../../../../lib/project-navigation";
 import { isWorkflowTrack } from "../../../../lib/workflow-track";
 
@@ -164,6 +165,7 @@ function ProjectMap({ projectId, requestedPnu, track }: { projectId: string; req
             </p>
           ) : null}
           <MapIntelligence data={data} transactions={markers} focusPnu={focusPnu} />
+          <SiteAccessPanel projectId={projectId} focusPnu={focusPnu} track={activeTrack} />
           <section className="overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3 dark:border-slate-800">
               <div>

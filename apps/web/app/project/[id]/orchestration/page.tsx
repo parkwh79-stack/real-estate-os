@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { apiBase, authHeaders, getStoredAuthSession } from "../../../../lib/auth-client";
 import { OrchestrationToolbar } from "../../../../components/orchestration/orchestration-toolbar";
+import { MarketComparableDraftForm } from "../../../../components/market/market-comparable-draft-form";
 import { ProjectWorkspaceLink } from "../../../../components/layout/project-workspace-link";
 import { isWorkflowTrack } from "../../../../lib/workflow-track";
 import { projectWorkspaceHref } from "../../../../lib/project-navigation";
@@ -1624,6 +1625,7 @@ function ProjectOrchestrationPage({ projectId, requestedRunId, track }: {
         projectId={projectId}
         onRefresh={refreshSelectedRun}
       />
+      <MarketComparableDraftForm projectId={projectId} sourceReviewHref={projectWorkspaceHref(projectId, "documents/review")} />
 
       {error ? (
         <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm font-semibold text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300">

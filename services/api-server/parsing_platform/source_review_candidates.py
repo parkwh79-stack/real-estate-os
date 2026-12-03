@@ -1,12 +1,14 @@
-"""Bounded, label-based review candidates from native source text and literal cells."""
+"""Bounded review candidates from native source text and workbook cells."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
 import re
 
+from parsing_platform.adapters import ArchivedDocument, ExtractionArtifact, ExtractionChunk
 from parsing_platform.contracts import ParsedFactCandidate
 from parsing_platform.default_modules import intake_core_profile, _module_output
 from parsing_platform.document_taxonomy import DOCUMENT_TAXONOMY_VERSION, DOCUMENT_TYPE_SCOPE_ALL
@@ -19,13 +21,15 @@ from parsing_platform.registry import ParserModuleManifest
 from parsing_platform.schema_contracts import GENERIC_MODULE_INPUT_SCHEMA
 
 MODULE_ID = "source_review_candidates"
-MODULE_VERSION = "1.1.0"
+MODULE_VERSION = "1.2.0"
 PROFILE_ID = "realytics.source_review_candidates"
-PROFILE_VERSION = "1.1.0"
+PROFILE_VERSION = "1.2.0"
 MAX_PAGES = 20
 MAX_CHUNKS = 10000
 MAX_WORKBOOK_CHUNKS = 2500
 MAX_CANDIDATES = 60
+MAX_SCANNED_REVIEW_DOCUMENT_PAGES = 3
+SCANNED_REVIEW_PAGE_TIMEOUT_SECONDS = 8
 _RULES = {
     "사업명": ("project.name", None), "프로젝트명": ("project.name", None),
     "소재지": ("land.address", None), "대지위치": ("land.address", None), "위치": ("land.address", None),
@@ -39,6 +43,327 @@ _UNITS = {"원": Decimal(1), "천원": Decimal(1000), "백만원": Decimal(10000
           "㎡": Decimal(1), "m²": Decimal(1), "m2": Decimal(1), "제곱미터": Decimal(1)}
 _LABEL = re.compile(r"^\s*(" + "|".join(_RULES) + r")\s*(?:[（(]\s*(원|천원|백만원|억원|㎡|m²|m2|제곱미터)\s*[）)])?\s*[:：]?\s*$")
 _NUMBER = re.compile(r"^\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)\s*(원|천원|백만원|억원|㎡|m²|m2|제곱미터)?\s*$")
+
+
+_RATIO_NAME = r"(?:용\s*적\s*[률율]|건\s*폐\s*[률율])"
+_RATIO_ROLE = r"(?:사업계획|계획|설계|적용|승인|법정|기준|허용|상한)"
+_RATIO_LABEL = re.compile(rf"^\s*({_RATIO_ROLE})?\s*({_RATIO_NAME})"
+                          rf"\s*(?:[（(]\s*({_RATIO_ROLE}|[%％])\s*[）)])?\s*$")
+_SOURCE_NUMBER = r"[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?"
+_PERCENT = re.compile(rf"^({_SOURCE_NUMBER})\s*[%％]\s*(이하|미만|이상|초과)?$")
+_EXCEL_PERCENT = re.compile(r"[#0]+(?:\.[#0]+)?%")
+_PDF_RATIO_LINE = re.compile(
+    rf"^\s*(?P<label>(?:{_RATIO_ROLE}\s*)?{_RATIO_NAME}"
+    rf"(?:\s*[（(]\s*(?:{_RATIO_ROLE}|[%％])\s*[）)])?)"
+    rf"\s*(?:은|는|[:：])?\s*(?P<value>{_SOURCE_NUMBER}\s*[%％]\s*(?:이하|미만|이상|초과)?)\s*$"
+)
+_PDF_PAIR_LABEL = re.compile(r"^건\s*폐\s*[률율]\s*/\s*용\s*적\s*[률율]\s*[:：]?$")
+_PDF_RATIOS_WITH_LIMITS = re.compile(
+    rf"^\s*건\s*폐\s*[률율]\s*/\s*용\s*적\s*[률율]\s*[:：]?\s*"
+    rf"({_SOURCE_NUMBER}\s*[%％])\s*[（(]법정\s*({_SOURCE_NUMBER}\s*[%％])\s*[）)]\s*/\s*"
+    rf"({_SOURCE_NUMBER}\s*[%％])\s*[（(]법정\s*({_SOURCE_NUMBER}\s*[%％])\s*[）)]\s*$"
+)
+_HISTORICAL_COMMITTEE = re.compile(r"위원회.{0,48}(?:심의\s*(?:결과|의결)|개최\s*결과)|수정\s*가결")
+_HISTORICAL_CLAUSE = re.compile(
+    rf"(?P<label>{_RATIO_NAME})은\s*(?P<value>{_SOURCE_NUMBER}\s*[%％]\s*(?:이하|미만|이상|초과))"
+    rf"(?:로)?\s*변경(?:한다|함)?[.]?\s*$"
+)
+_EVENT_DATE = re.compile(
+    r"^(?:일시|심의일|기준일)\s*[:：]\s*[’'\u2018]?(20[0-9]{2}|[0-9]{2})[.\-/년]\s*"
+    r"([0-9]{1,2})[.\-/월]\s*([0-9]{1,2})(?:[.일]|\b)"
+)
+_OCR_EVENT_SCHEDULE = re.compile(
+    r"""^[^\d:：]{1,12}[:：]\s*['’‘"“]?(?P<year>[0-9]{2})[.]\s*"""
+    r"(?P<month>[0-9]{1,2})[.]\s*(?P<day>[0-9]{1,2})[.]\s*"
+    r"\((?P<weekday>[월화수목금토일])\)\s*\d{1,2}:\d{2}\s*[~～–-]\s*\d{1,2}:\d{2}$"
+)
+_SITE_ADDRESS_LABELS = {"대지위치", "소재지", "사업지주소", "대지주소", "위치"}
+_CADASTRAL_NUMBER = re.compile(r"(?:[동읍면리]\s*산?\s*\d[\d\-]*|(?:로|길)\s*\d[\d\-]*)")
+_PNU = re.compile(r"[0-9]{19}")
+_PLAN_ROLES = {"사업계획", "계획", "설계", "적용"}
+
+
+def _source_site(identities):
+    # A lone site-like mention in the title or filename cannot bind a candidate.
+    by_key = {"sourceSiteAddress": {}, "sourceSitePnu": {}}
+    for label, raw, locator in identities:
+        label = re.sub(r"\s+", "", label)
+        if not isinstance(raw, str):
+            continue
+        value = raw.strip()
+        if label in _SITE_ADDRESS_LABELS and 5 <= len(value) <= 160 and _CADASTRAL_NUMBER.search(value):
+            by_key["sourceSiteAddress"].setdefault(value, locator)
+        if label.upper() == "PNU" and _PNU.fullmatch(value):
+            by_key["sourceSitePnu"].setdefault(value, locator)
+    if any(len(matches) > 1 for matches in by_key.values()):
+        return {}, []
+    metadata = {key: next(iter(matches)) for key, matches in by_key.items() if matches}
+    evidence = [next(iter(matches.values())) for matches in by_key.values() if matches]
+    return metadata, evidence
+
+
+def _ratio_label(label: str):
+    match = _RATIO_LABEL.fullmatch(label)
+    if not match:
+        return None
+    prefix, name, suffix = match.groups()
+    role = suffix if suffix and suffix not in {"%", "％"} else prefix
+    if prefix and role != prefix:
+        return None
+    return ("far" if name.startswith("용") else "bcr", role)
+
+
+def _regulatory_candidate(label, raw, numeric, comparison, evidence, *, site=None, historical=False,
+                          as_of=None, authority="unknown", source_metadata=None):
+    ratio = _ratio_label(label)
+    if not ratio or not numeric.is_finite() or not 0 <= numeric <= (100 if ratio[0] == "bcr" else 10000):
+        return None
+    metric, role = ratio
+    if historical:
+        field, basis = f"historical_{metric}_limit", "historical_decision"
+    elif role in {"법정", "기준", "허용", "상한"}:
+        field, basis = f"legal_{metric}", "statutory_limit"
+    elif role in _PLAN_ROLES:
+        field, basis = f"applied_{metric}", "design"
+    elif role == "승인":
+        field, basis = f"applied_{metric}", "approved_design"
+    else:
+        field, basis = f"reported_{metric}", "reported_unspecified"
+    source_metadata = source_metadata or {}
+    if source_metadata.get("regulatoryBasis") == "design":
+        field, basis = f"applied_{metric}", "design"
+    # Statutory and historical statements are evidence for Legal Pod review.
+    # A workbook/IM label, including “승인”, cannot issue a permit.
+    applicable = (field.startswith("applied_") and bool(site) and comparison is None and
+                  (basis == "design" or authority == "final_permit") and
+                  not source_metadata.get("referenceOnly"))
+    metadata = {
+        "extractionRule": "explicit_regulatory_percentage_v1", "regulatoryBasis": basis,
+        "sourceUnit": "percent", "sourceMeasure": role or "unspecified",
+        "referenceOnly": not applicable,
+        **(site or {}), **source_metadata,
+    }
+    if comparison:
+        metadata["sourceComparison"] = {"이하": "lte", "미만": "lt", "이상": "gte", "초과": "gt"}[comparison]
+    if as_of:
+        metadata["sourceAsOfDate"] = as_of
+    return f"regulation.{field}", float(numeric), "percent", None, raw, evidence, metadata
+
+
+def _workbook_regulatory_rows(chunks, authority):
+    from openpyxl.utils.cell import column_index_from_string, get_column_letter
+
+    cells = _worksheet_cells(chunks)
+    identities = {}
+    for (sheet, column, row), (chunk, data) in cells.items():
+        label = data.get("value")
+        if data.get("calculationState") != "literal" or not isinstance(label, str):
+            continue
+        next_cell = cells.get((sheet, get_column_letter(column_index_from_string(column) + 1), row))
+        if next_cell and next_cell[1].get("calculationState") == "literal":
+            identities.setdefault(sheet, []).append((row, label, next_cell[1].get("value"), next_cell[0]["sourceLocator"]))
+    for (sheet, column, row), (label_chunk, label_data) in cells.items():
+        label = label_data.get("value")
+        if label_data.get("calculationState") != "literal" or not isinstance(label, str) or not _ratio_label(label):
+            continue
+        adjacent = cells.get((sheet, get_column_letter(column_index_from_string(column) + 1), row))
+        if not adjacent:
+            continue
+        value_chunk, data = adjacent
+        raw, state = data.get("value"), data.get("calculationState")
+        site, site_evidence = _source_site(
+            (name, value, locator) for site_row, name, value, locator in identities.get(sheet, ())
+            if max(1, row - 12) <= site_row <= row
+        )
+        evidence = [*site_evidence, label_chunk["sourceLocator"]]
+        locator = value_chunk["sourceLocator"]
+        fmt = str(data.get("numberFormat") or "")
+        numeric = None
+        comparison = None
+        metadata = {"sourceCalculationState": state}
+        if fmt and _EXCEL_PERCENT.fullmatch(fmt) and isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            numeric = Decimal(str(raw)) * 100
+            metadata["sourceNumberFormat"] = fmt
+        elif isinstance(raw, str) and (match := _PERCENT.fullmatch(raw.strip())):
+            numeric, comparison = Decimal(match[1].replace(",", "")), match[2]
+        elif label.rstrip().endswith(("(%)", "(％)", "（％）", "（%）")) and type(raw) in {int, float}:
+            numeric = Decimal(str(raw))
+        if numeric is None:
+            continue
+        if state != "literal":
+            # This map has explicit numerator/denominator labels. The exact
+            # two-cell division can be checked without executing workbook code.
+            if ((sheet, column, row, data.get("formula")) != ("0. 개요입력", "B", 17, "=M11/D11")
+                    or _ratio_label(label) != ("far", None)):
+                continue
+            if state != "cached_value_unverified" or not _EXCEL_PERCENT.fullmatch(fmt):
+                continue
+            positions = [("L", "용적률산정면적"), ("C", "실대지면적")]
+            inputs = []
+            formula_evidence = []
+            for input_column, (input_label_column, description) in zip(("M", "D"), positions, strict=True):
+                operand = cells.get((sheet, input_column, 11))
+                operand_label = cells.get((sheet, input_label_column, 11))
+                if not operand or not operand_label:
+                    break
+                amount, source_label = operand[1].get("value"), operand_label[1].get("value")
+                if (operand[1].get("calculationState") != "literal" or
+                        operand_label[1].get("calculationState") != "literal" or
+                        re.sub(r"\s+", "", str(source_label or "")) != description or
+                        type(amount) not in {int, float} or not Decimal(str(amount)).is_finite() or amount <= 0):
+                    break
+                inputs.append(amount)
+                formula_evidence.extend((operand_label[0]["sourceLocator"], operand[0]["sourceLocator"]))
+            if len(inputs) != 2 or not numeric.is_finite():
+                continue
+            checked = Decimal(str(inputs[0])) / Decimal(str(inputs[1])) * 100
+            if abs(checked - numeric) > Decimal("0.00000001"):
+                continue
+            metadata.update(regulatoryBasis="design", referenceOnly=True, sourceAreaBasis="net_site_area",
+                            sourceNumeratorAreaSqm=inputs[0], sourceDenominatorAreaSqm=inputs[1],
+                            sourceFormulaOperandsVerified=True)
+            evidence.extend(formula_evidence)
+        result = _regulatory_candidate(label, raw, numeric, comparison, [*evidence, locator], site=site,
+                                       authority=authority, source_metadata=metadata)
+        if result:
+            yield result
+
+
+def supplement_planning_scan_reference(artifact: ExtractionArtifact, document: ArchivedDocument) -> ExtractionArtifact:
+    """Attest OCR boxes for an explicit review of short scanned source PDFs."""
+    from parsing_platform.local_pdf_reading import LocalPdfReadingError, read_pdf_pages
+
+    required = [int(match[1]) for warning in artifact.warnings
+                if (match := re.fullmatch(r"OCR_REQUIRED_PAGE:([1-9][0-9]*)", warning))]
+    if not required:
+        return artifact
+    page_count = int(artifact.metadata.get("pageCount") or 0)
+    if not 1 <= page_count <= MAX_SCANNED_REVIEW_DOCUMENT_PAGES:
+        return replace(artifact, metadata={
+            **artifact.metadata, "scannedPlanningReview": {"status": "selected_page_reading_required"},
+        })
+    try:
+        result = read_pdf_pages(document, page_numbers=required, timeout_seconds=SCANNED_REVIEW_PAGE_TIMEOUT_SECONDS)
+    except LocalPdfReadingError:
+        return replace(artifact, metadata={
+            **artifact.metadata, "scannedPlanningReview": {"status": "unavailable", "pages": required},
+        })
+    added = []
+    fingerprint = result["readerFingerprint"]
+    for page in result["pages"]:
+        if page["status"] != "completed" or page["sourceKind"] != "ocr":
+            continue
+        number = page["pageNumber"]
+        for index, block in enumerate(page["blocks"], 1):
+            added.append(ExtractionChunk(
+                chunk_id=f"planning-ocr-page-{number}-block-{index}", kind="pdf_text_block", text=block["text"],
+                source_locator={
+                    "documentId": document.archive_id, "documentName": document.filename,
+                    "pageNumber": number, "sourceType": "document_page_bbox",
+                    "metadata": {"bbox": block["bbox"], "bboxCoordinateSystem": page["coordinateSpace"],
+                                 "sourceReadMethod": "local_ocr", "readerFingerprint": fingerprint},
+                },
+                metadata={"planningOcrReferenceOnly": True},
+            ))
+    return replace(artifact, chunks=(*artifact.chunks, *added), metadata={
+        **artifact.metadata,
+        "scannedPlanningReview": {
+            "status": "read" if added else "unavailable", "pages": required,
+            "completedOcrPages": result["completedOcrPages"], "failedPages": result["failedPages"],
+            "analysisOnly": True, "readerFingerprint": fingerprint,
+        },
+    })
+
+
+def _review_page_dates(blocks):
+    committee_years = {
+        int(year) for lines, _locator, _scan in blocks for line in lines
+        if "위원회" in line and _HISTORICAL_COMMITTEE.search(line)
+        for year in re.findall(r"(?<![0-9])(20[0-9]{2})년", line)
+    }
+    dates = {}
+    for lines, locator, scanned in blocks:
+        for line in lines:
+            parsed = _EVENT_DATE.match(line)
+            if parsed:
+                year, month, day = map(int, parsed.groups())
+                try:
+                    dates[date(year if year >= 2000 else year + 2000, month, day).isoformat()] = locator
+                except ValueError:
+                    continue
+        # The label in a scanned meeting time may be imperfect. Require a
+        # year in the committee heading and a dated, weekday-checked time
+        # range in a single OCR block before retaining it as a meeting date.
+        if not scanned or len(committee_years) != 1:
+            continue
+        schedule = _OCR_EVENT_SCHEDULE.fullmatch(" ".join(lines))
+        if not schedule:
+            continue
+        year = next(iter(committee_years))
+        try:
+            event = date(year, int(schedule["month"]), int(schedule["day"]))
+        except ValueError:
+            continue
+        if year % 100 == int(schedule["year"]) and "월화수목금토일"[event.weekday()] == schedule["weekday"]:
+            dates[event.isoformat()] = locator
+    return dates
+
+
+def _pdf_regulatory_rows(chunks, authority):
+    page_blocks = {}
+    for chunk in chunks:
+        if chunk.get("kind") != "pdf_text_block":
+            continue
+        locator = chunk["sourceLocator"]
+        page = int(locator.get("pageNumber") or 0)
+        if 1 <= page <= MAX_PAGES:
+            lines = [line.strip().lstrip("·•○- ") for line in str(chunk.get("text") or "").splitlines() if line.strip()]
+            if lines:
+                page_blocks.setdefault(page, []).append((
+                    lines, locator, (chunk.get("metadata") or {}).get("planningOcrReferenceOnly") is True,
+                ))
+    for blocks in page_blocks.values():
+        historical = any(_HISTORICAL_COMMITTEE.search(line) for lines, _locator, _scan in blocks for line in lines)
+        dates = _review_page_dates(blocks)
+        as_of = next(iter(dates)) if len(dates) == 1 else None
+        for lines, locator, scanned in blocks:
+            # OCR can provide review evidence of a dated committee condition.
+            # It cannot supply design/permit inputs or generic project facts.
+            if scanned and not historical:
+                continue
+            pairs = [re.split(r"[:：]", line, maxsplit=1) for line in lines]
+            site, site_evidence = _source_site((parts[0], parts[1], locator) for parts in pairs if len(parts) == 2)
+            for index, line in enumerate(lines):
+                values = []
+                clause_line = line
+                if historical and index + 1 < len(lines) and re.search(r"[%％]\s*$", line):
+                    if re.match(r"^(?:이하|미만|이상|초과)", lines[index + 1]):
+                        clause_line = f"{line} {lines[index + 1]}"
+                matched = (_HISTORICAL_CLAUSE.search(clause_line) if historical else None) or _PDF_RATIO_LINE.fullmatch(line)
+                if matched:
+                    values.append((matched["label"], matched["value"].strip()))
+                elif index + 1 < len(lines) and _ratio_label(line):
+                    values.append((line, lines[index + 1]))
+                else:
+                    row = line
+                    if _PDF_PAIR_LABEL.fullmatch(line) and index + 1 < len(lines):
+                        row = f"{line} {lines[index + 1]}"
+                    if combined := _PDF_RATIOS_WITH_LIMITS.fullmatch(row):
+                        values.extend(zip(("건폐율", "법정 건폐율", "용적률", "법정 용적률"),
+                                          combined.groups(), strict=True))
+                for label, raw in values:
+                    match = _PERCENT.fullmatch(raw)
+                    if not match or (scanned and not match[2]):
+                        continue
+                    evidence = [*site_evidence, *([dates[as_of]] if as_of else []), locator]
+                    unique_evidence = list({item["evidenceId"]: item for item in evidence}.values())
+                    result = _regulatory_candidate(
+                        label, raw, Decimal(match[1].replace(",", "")), match[2], unique_evidence,
+                        site=site, historical=bool(historical and match[2]), as_of=as_of, authority=authority,
+                        source_metadata={"referenceOnly": True, "sourceReadMethod": "local_ocr"} if scanned else None,
+                    )
+                    if result:
+                        yield result
 
 
 def _worksheet_cells(chunks):
@@ -147,7 +472,9 @@ def _bridge_table_rows(chunks):
                     yield ("financing.tranche.maturity_date", maturity.isoformat(), None, entity, raw, evidence, common)
 
 
-def _review_rows(chunks):
+def _review_rows(chunks, authority):
+    yield from _workbook_regulatory_rows(chunks, authority)
+    yield from _pdf_regulatory_rows(chunks, authority)
     for label, raw, evidence in _pairs(chunks):
         parsed = _normalized(label, raw)
         if parsed is not None:
@@ -228,7 +555,7 @@ def _pairs(chunks):
         if adjacent:
             yield label, adjacent[1], [chunk["sourceLocator"], adjacent[0]["sourceLocator"]]
     for chunk in chunks:
-        if chunk.get("kind") != "pdf_text_block":
+        if chunk.get("kind") != "pdf_text_block" or (chunk.get("metadata") or {}).get("planningOcrReferenceOnly"):
             continue
         locator = chunk.get("sourceLocator") or {}
         if not 1 <= int(locator.get("pageNumber") or 0) <= MAX_PAGES:
@@ -262,7 +589,7 @@ class SourceReviewCandidateModule:
         chunks = artifact.get("chunks") or []
         limited = chunks[:MAX_CHUNKS]
         candidates = {}
-        for field, value, unit, entity, raw, evidence, source_metadata in _review_rows(limited):
+        for field, value, unit, entity, raw, evidence, source_metadata in _review_rows(limited, context["source_authority"]):
             metadata = {
                 "domainModuleId": MODULE_ID, "domainModuleVersion": MODULE_VERSION,
                 "domainPackVersion": FEASIBILITY_DOMAIN_PACK_VERSION,
@@ -277,10 +604,11 @@ class SourceReviewCandidateModule:
                 "candidateId": "pending", "tenantId": context["tenant_id"], "projectId": context["project_id"],
                 "parsingRunId": context["parsing_run_id"], "documentVersionId": context["document_version_id"],
                 "fieldKey": field, "entityId": entity, "rawValue": raw, "normalizedValue": value, "unit": unit,
-                "originType": "extracted", "presenceStatus": "present", "confidence": 0.8,
+                "originType": "extracted", "presenceStatus": "present",
+                "confidence": None if source_metadata.get("sourceReadMethod") == "local_ocr" else 0.8,
                 "authority": context["source_authority"], "evidence": evidence,
                 "parserVersion": MODULE_ID + "@" + MODULE_VERSION, "ontologyVersion": context["ontology_version"],
-                "promptVersion": "source-review-labels-v1", "modelVersion": "deterministic-only",
+                "promptVersion": "source-review-labels-v2", "modelVersion": "deterministic-only",
                 "createdAt": context["candidate_created_at"], "metadata": metadata,
             }
             try:
@@ -300,6 +628,9 @@ class SourceReviewCandidateModule:
         summary = {"candidateCount": len(candidates), "scannedChunkCount": len(limited),
                    "nativePageLimit": MAX_PAGES, "coverage": "partial" if partial else "native_source",
                    "outcome": "review_candidates" if candidates else "needs_mapping_or_reading"}
+        scan_review = (artifact.get("metadata") or {}).get("scannedPlanningReview")
+        if scan_review:
+            summary["scannedPlanningReview"] = scan_review
         bridge_sheets = {item["metadata"]["sourceTable"]["sheetName"] for item in candidates.values()
                          if item["metadata"].get("sourceFinancialContext") == "current_bridge_snapshot"}
         if bridge_sheets:

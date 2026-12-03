@@ -201,6 +201,7 @@ def _client(
     app.include_router(router)
     client = TestClient(app)
     client.second_archive_id = second_archive_id
+    client.parser_records = store
     return client, archive_id, projects, audits
 
 

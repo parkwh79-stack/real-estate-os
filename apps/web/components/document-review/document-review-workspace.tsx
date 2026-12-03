@@ -211,7 +211,20 @@ function reviewDraftKey(projectId: string, fact: WorkspaceFact) {
   return JSON.stringify([projectId, fact.documentVersionId, fact.runId, fact.candidateId]);
 }
 
+const REGULATION_FACT_LABELS: Record<string, string> = {
+  "regulation.applied_far": "계획 용적률",
+  "regulation.applied_bcr": "계획 건폐율",
+  "regulation.legal_far": "원본에 기재된 허용 용적률",
+  "regulation.legal_bcr": "원본에 기재된 허용 건폐율",
+  "regulation.historical_far_limit": "과거 심의 용적률 조건",
+  "regulation.historical_bcr_limit": "과거 심의 건폐율 조건",
+  "regulation.reported_far": "용적률 · 적용 기준 미확인",
+  "regulation.reported_bcr": "건폐율 · 적용 기준 미확인",
+};
+const REGULATION_COMPARISON_LABELS: Record<string, string> = { lte: "이하", lt: "미만", gte: "이상", gt: "초과" };
+
 function factLabel(fact: WorkspaceFact) {
+  if (REGULATION_FACT_LABELS[fact.fieldKey]) return REGULATION_FACT_LABELS[fact.fieldKey];
   const labels: Record<string, string> = {
     "financing.tranche.loan_amount": "대출금",
     "financing.tranche.name": "대주명",
@@ -235,6 +248,10 @@ function factBasisRequired(fact: WorkspaceFact) {
 
 function factValue(fact: WorkspaceFact) {
   const value = fact.candidate.normalizedValue ?? fact.candidate.value;
+  if (REGULATION_FACT_LABELS[fact.fieldKey] && fact.candidate.unit === "percent" && typeof value === "number") {
+    const comparison = REGULATION_COMPARISON_LABELS[identifier(candidateMetadata(fact).sourceComparison)];
+    return (Number.isInteger(value) ? "" : "약 ") + value.toLocaleString("ko-KR", { maximumFractionDigits: 0 }) + "%" + (comparison ? " " + comparison : "");
+  }
   if (bridgeReference(fact)) {
     if (fact.fieldKey === "financing.tranche.loan_amount" && fact.candidate.unit?.toLowerCase() === "krw" && typeof value === "number") {
       return `${value.toLocaleString("ko-KR", { maximumFractionDigits: 0 })} 원`;
@@ -2144,6 +2161,8 @@ function ReviewPanel({
         <p className="text-sm font-black text-slate-950 dark:text-white">사람 검토 결정</p>
         <p className="mt-2 text-sm font-bold text-slate-900 dark:text-white">{factLabel(fact)} · {factValue(fact)}</p>
         {locator ? <p className="mt-1 text-xs text-slate-500">선택 근거 · {locatorLabel(locator)}</p> : null}
+        {REGULATION_FACT_LABELS[fact.fieldKey] && candidateMetadata(fact).referenceOnly === true
+          ? <p className="mt-1 text-xs font-semibold text-amber-800">참조용 · 사업지·적용 판본과 원본 근거를 확인하세요.</p> : null}
       </div>
 
       {bridgeReference(fact) ? <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">

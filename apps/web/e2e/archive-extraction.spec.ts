@@ -82,8 +82,9 @@ test(view + " runs archived originals serially and retries known terminal failur
   for (const item of state.requests) expect(item).toEqual({
     archiveId: item.archiveId,
     profileId: "realytics.source_review_candidates",
-    profileVersion: "1.1.0",
-    idempotencyKey: "source-review-v1-1-0-" + item.archiveId,
+    profileVersion: "1.2.0",
+    idempotencyKey: "source-review-v1-2-0-" + (item.archiveId === ids[0] ? "scan-" : "") + item.archiveId,
+    ...(item.archiveId === ids[0] ? { includeScannedPlanningReview: true } : {}),
   });
   await action.getByRole("button", { name: "실패한 문서 다시 확인", exact: true }).click();
   await expect(action.getByText(/원본값 추출이 중단됐습니다/)).toBeVisible();

@@ -27,6 +27,7 @@ from domains.feasibility.regulatory import (
     included_parcel_area, is_excluded_parcel, regulatory_parcels,
 )
 from use_cases.parcel_pnu_resolution import parcel_pnu
+from use_cases.parser_v2_input_application import current_planning_regulation
 
 FEASIBILITY_FROM_PROGRAM_SCHEMA = "realytics-feasibility-from-program-v1"
 
@@ -154,7 +155,11 @@ def build_feasibility_from_program(
     plan = project_data.get("architectural_plan") or {}
     plan_gfa = _num(plan.get("gross_floor_area_sqm"))
     gfa = drawing["grossFloorAreaSqm"] if drawing else plan_gfa
-    applied_far = _num(options.get("applied_far")) or _num((project_data.get("regulation") or {}).get("applied_far"))
+    regulation, planning_evidence = current_planning_regulation(project_data)
+    explicit_far = _num(options.get("applied_far"))
+    applied_far = explicit_far or _num(regulation.get("applied_far"))
+    if explicit_far is not None:
+        planning_evidence.pop("regulation.applied_far", None)
     if land_area and not applied_far and parcel_far:
         applied_far = parcel_far
         assumptions.append("필지별 용적률을 합산한 결과는 규모 검토 후보입니다.")
@@ -266,12 +271,14 @@ def build_feasibility_from_program(
         profit = feasibility_input["total_revenue"] - feasibility_input["total_cost"]
         margin = round(profit / feasibility_input["total_revenue"], 4)
 
-    regulation = project_data.get("regulation") or {}
     legal_far = parcel_far if parcel_envelope else _num(regulation.get("legal_far") or regulation.get("legalFar"))
+    legal_bcr = parcel_envelope.get("effectiveLegalBcr") if parcel_envelope else _num(regulation.get("legal_bcr") or regulation.get("legalBcr"))
     constraint_snapshot_id = parcel_envelope.get("regulatoryConstraintSnapshotId") if parcel_envelope else None
     scenario_eligibility = evaluate_program_eligibility(
         applied_far=applied_far,
         legal_far=legal_far,
+        applied_bcr=regulation.get("applied_bcr"),
+        legal_bcr=legal_bcr,
         constraint_snapshot_id=constraint_snapshot_id,
         constraint_approved=bool(parcel_envelope and parcel_envelope.get("reportGrade")),
     )
@@ -300,6 +307,7 @@ def build_feasibility_from_program(
                              if basis is not None},
         "buildableEnvelope": parcel_envelope,
         "scenarioEligibility": scenario_eligibility,
+        "planningInputEvidence": planning_evidence,
         "comparablePricePerPy": comparable,
         "developmentProfit": profit,
         "profitMargin": margin,

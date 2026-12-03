@@ -355,10 +355,9 @@ def collect_parser_module_candidates(
                 "collectedFromModuleVersion": module_version,
             },
         )
-        review_basis_missing = module_id == SOURCE_REVIEW_MODULE_ID and set(record.get("validationCodes") or []) == {"FACT_BASIS_REQUIRED"}
-        # Missing monetary basis remains a candidate-level canonical-selection block.
-        # It must not prevent reviewing independently attested identity/area facts.
-        if record.get("validationStatus") != "passed" and not review_basis_missing:
+        reference_codes = _source_review_reference_codes(module_id, candidate)
+        candidate_codes = set(record.get("validationCodes") or [])
+        if record.get("validationStatus") != "passed" and not (candidate_codes and candidate_codes <= reference_codes):
             # This should be unreachable because validation happens immediately
             # before persistence.  Treat registry drift as a hard boundary.
             raise ParserModuleCandidateCollectionError(
@@ -425,6 +424,23 @@ def seal_collected_candidate_set(
         ),
         reconciliation_bound=collection.reconciliation_bound,
     )
+
+
+def _source_review_reference_codes(module_id: str, candidate: ParsedFactCandidate) -> set[str]:
+    """Persist selected review-only values with their canonical blocks intact."""
+    if module_id != SOURCE_REVIEW_MODULE_ID:
+        return set()
+    codes = {"FACT_BASIS_REQUIRED"}
+    metadata = candidate.metadata
+    if (
+        candidate.field_key == "regulation.applied_far"
+        and metadata.get("regulatoryBasis") == "design"
+        and metadata.get("referenceOnly") is True
+        and metadata.get("sourceFormulaOperandsVerified") is True
+        and metadata.get("sourceCalculationState") == "cached_value_unverified"
+    ):
+        codes.add("WORKBOOK_FORMULA_RECALCULATION_REQUIRED")
+    return codes
 
 
 def _validate_candidate_scope(
@@ -522,7 +538,8 @@ def _validate_candidate_scope(
         origin_type=candidate.origin_type.value,
         metadata=metadata,
     )
-    blocking = [item for item in issues if item.blocking and not (module_id == SOURCE_REVIEW_MODULE_ID and item.code == "FACT_BASIS_REQUIRED")]
+    reference_codes = _source_review_reference_codes(module_id, candidate)
+    blocking = [item for item in issues if item.blocking and item.code not in reference_codes]
     if blocking:
         codes = ", ".join(sorted({item.code for item in issues}))
         raise ParserModuleCandidateCollectionError(

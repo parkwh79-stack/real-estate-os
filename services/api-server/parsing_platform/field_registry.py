@@ -172,6 +172,16 @@ _TRANCHE_REPAYMENT_SOURCES = (
 _FIELDS: tuple[FieldDefinition, ...] = (
     FieldDefinition("project.name", "project_identity", "string", critical=False),
     FieldDefinition("project.type", "project_identity", "string"),
+    # Planning ratios use percentage points (e.g. 600 = 600%). A historic
+    # condition or unspecified reported ratio cannot supersede a planning value.
+    FieldDefinition("regulation.applied_far", "land_legal", "number", ("percent",), minimum=0, maximum=10000),
+    FieldDefinition("regulation.applied_bcr", "land_legal", "number", ("percent",), minimum=0, maximum=100),
+    FieldDefinition("regulation.legal_far", "land_legal", "number", ("percent",), minimum=0, maximum=10000),
+    FieldDefinition("regulation.legal_bcr", "land_legal", "number", ("percent",), minimum=0, maximum=100),
+    FieldDefinition("regulation.historical_far_limit", "land_legal", "number", ("percent",), minimum=0, maximum=10000),
+    FieldDefinition("regulation.historical_bcr_limit", "land_legal", "number", ("percent",), minimum=0, maximum=100),
+    FieldDefinition("regulation.reported_far", "land_legal", "number", ("percent",), minimum=0, maximum=10000),
+    FieldDefinition("regulation.reported_bcr", "land_legal", "number", ("percent",), minimum=0, maximum=100),
     FieldDefinition("land.address", "land_legal", "string", entity_cardinality="entity_optional"),
     FieldDefinition(
         "land.pnu",

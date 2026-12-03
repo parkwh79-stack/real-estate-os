@@ -274,23 +274,32 @@ def evaluate_program_eligibility(
     *,
     applied_far: Any,
     legal_far: Any,
+    applied_bcr: Any = None,
+    legal_bcr: Any = None,
     constraint_snapshot_id: Optional[str] = None,
     constraint_approved: bool = False,
     scenario_class: str = "current_rights",
 ) -> Dict[str, Any]:
     applied = _positive_decimal(applied_far)
     legal = _positive_decimal(legal_far)
+    applied_coverage = _positive_decimal(applied_bcr)
+    legal_coverage = _positive_decimal(legal_bcr)
+    coverage_exceeded = applied_coverage is not None and legal_coverage is not None and applied_coverage > legal_coverage
     blocking: List[str] = []
     conditions: List[str] = []
     if applied is None:
         blocking.append("APPLIED_FAR_MISSING")
     if legal is None:
         blocking.append("LEGAL_FAR_MISSING")
-    if blocking:
-        eligibility = "not_assessable"
-    elif applied > legal:
-        eligibility = "ineligible"
+    far_exceeded = applied is not None and legal is not None and applied > legal
+    if far_exceeded:
         blocking.append("LEGAL_FAR_EXCEEDED")
+    if coverage_exceeded:
+        blocking.append("LEGAL_BCR_EXCEEDED")
+    if far_exceeded or coverage_exceeded:
+        eligibility = "ineligible"
+    elif blocking:
+        eligibility = "not_assessable"
     elif constraint_approved:
         eligibility = "eligible"
     else:
@@ -303,6 +312,10 @@ def evaluate_program_eligibility(
         "constraintSnapshotId": constraint_snapshot_id,
         "appliedFar": float(applied) if applied is not None else None,
         "legalFar": float(legal) if legal is not None else None,
+        "appliedBcr": float(applied_coverage) if applied_coverage is not None else None,
+        "legalBcr": float(legal_coverage) if legal_coverage is not None else None,
+        "bcrStatus": "exceeded" if coverage_exceeded else "within_input_limit"
+        if applied_coverage is not None and legal_coverage is not None else "not_assessable",
         "blockingConstraintIds": blocking,
         "conditionIds": conditions,
         "reportGrade": eligibility == "eligible" and bool(constraint_snapshot_id),

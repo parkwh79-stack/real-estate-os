@@ -112,6 +112,10 @@ class StructuralExtractionModule:
                 adapter = XlsxStructureAdapter(max_rows_per_sheet=adapter.max_rows_per_sheet,
                                                max_cells=adapter.max_cells, max_chunks=min(MAX_CHUNKS, MAX_WORKBOOK_CHUNKS))
         artifact = adapter.extract(document)
+        if context.get("include_scanned_planning_review") and artifact.adapter_id == "pdf_native_structure":
+            from parsing_platform.source_review_candidates import supplement_planning_scan_reference
+
+            artifact = supplement_planning_scan_reference(artifact, document)
         artifact = bind_artifact_to_document_version(
             artifact,
             document=document,

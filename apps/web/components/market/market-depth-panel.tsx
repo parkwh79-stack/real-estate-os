@@ -10,11 +10,28 @@ type ComparisonRow = {
   label: string;
   proposedPricePerPy?: number | null;
   status?: string;
-  deltaVsPublicMedian?: number | null;
   assessment?: string;
 };
 
+type MarketCase = {
+  name: string; productType: string; pricePerPy: number; areaBasis: string; areaSqm: number;
+  distanceM: number; baseDate: string; sourceName?: string;
+  sourceLocator?: { archiveId?: string; sheetName?: string; cellReference?: string; pageNumber?: number; row?: number };
+};
+type PriceGroup = { count: number; medianPerPy?: number | null; deltaPct?: number | null; cases?: MarketCase[] };
+type MarketBenchmark = {
+  status: string;
+  policy?: { maxAgeMonths: number; areaToleranceRatio: number; minCaseCount: number };
+  subjects: Array<{
+    provider: string; productType?: string | null; productName?: string | null; pricePerPy: number; areaBasis?: string | null;
+    areaSqm?: number | null; baseDate?: string | null; maxDistanceM?: number | null; status: string;
+    missingBasis?: string[]; priceTerms?: { priceIncludesVat?: boolean | null; includedItems?: string[] | null };
+    presaleOffers: PriceGroup; presales: PriceGroup; transactions: PriceGroup;
+  }>;
+};
+
 type DepthResult = {
+  priceBenchmark?: MarketBenchmark;
   schemaVersion: string;
   sourceProvenance?: {
     byProvider?: Record<string, { label: string; count: number }>;
@@ -61,7 +78,7 @@ function countLabel(value?: number) {
 
 function man(value?: number | null) {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return "미확인";
-  return (value / 10000).toLocaleString("ko-KR") + "만/평";
+  return (value / 10000).toLocaleString("ko-KR", { maximumFractionDigits: 0 }) + "만/평";
 }
 
 function pctDelta(value?: number | null) {
@@ -183,6 +200,7 @@ export function MarketDepthPanel({
               보관 원본 {countLabel(provenance.archivedDocumentCount)} · 제공주체가 확인된 자료를 아래에서 비교합니다.
             </p>
           ) : null}
+          <PriceBenchmark projectId={projectId} benchmark={result.priceBenchmark} intakeHref={intakeHref} />
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
             <Tile icon={<Building className="h-4 w-4 text-re-action" aria-hidden="true" />} label="시행사 제공" value={countLabel(provenance?.developerProvided)} />
             <Tile icon={<Users className="h-4 w-4 text-re-action" aria-hidden="true" />} label="매각 주관사 제공" value={countLabel(provenance?.salesAgentProvided)} />
@@ -194,20 +212,19 @@ export function MarketDepthPanel({
           </div>
 
           <div>
-            <h3 className="mb-2 text-sm font-bold text-re-text">제안 분양가 비교</h3>
-            <p className="mb-2 text-xs text-re-secondary">저장된 공공 실거래 중위값 · {man(comparison?.publicMedianPerPy)}</p>
+            <h3 className="mb-2 text-sm font-bold text-re-text">제공주체별 제안가 원자료</h3>
+            <p className="mb-2 text-xs text-re-secondary">저장된 공공 실거래 지역 참고값 · {man(comparison?.publicMedianPerPy)}</p>
             {comparison?.rows?.length ? (
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[500px] text-left text-sm">
                   <thead className="border-b border-re-border text-xs text-re-secondary">
-                    <tr><th className="px-3 py-2">제공주체</th><th className="px-3 py-2">제안 분양가</th><th className="px-3 py-2">공공 대비</th><th className="px-3 py-2">판단</th></tr>
+                    <tr><th className="px-3 py-2">제공주체</th><th className="px-3 py-2">제안 분양가</th><th className="px-3 py-2">근거 상태</th></tr>
                   </thead>
                   <tbody className="divide-y divide-re-border">
                     {comparison.rows.map((row) => (
                       <tr key={row.provider}>
                         <td className="px-3 py-3 font-semibold text-re-text">{row.label}</td>
                         <td className="px-3 py-3 text-re-secondary">{row.status === "not_submitted" ? "제안 자료 없음" : man(row.proposedPricePerPy)}</td>
-                        <td className="px-3 py-3 font-semibold text-re-secondary">{pctDelta(row.deltaVsPublicMedian)}</td>
                         <td className="px-3 py-3 text-xs text-re-secondary">{row.assessment}</td>
                       </tr>
                     ))}
@@ -267,6 +284,69 @@ export function MarketDepthPanel({
           </div>
         </div>
       ) : null}
+    </section>
+  );
+}
+
+const PROVIDER_NAMES: Record<string, string> = { developer: "시행사", sales_agent: "분양 주관사", user_input: "사용자 가정", unspecified: "제공주체 미확인" };
+const AREA_BASIS_NAMES: Record<string, string> = { exclusive: "전용면적", supply: "공급면적", contract: "계약면적", gross: "연면적", land: "토지면적" };
+const MISSING_BASIS_LABELS: Record<string, string> = { productType: "상품 유형", areaBasis: "면적 기준", areaSqm: "면적", baseDate: "가격 기준일" };
+const PRICE_GROUPS = [
+  ["presaleOffers", "공식 분양 공고가"], ["presales", "확인된 분양 계약가"], ["transactions", "신고 매매 실거래"],
+] as const;
+const whole = (value?: number) => typeof value === "number" && Number.isFinite(value) ? value.toLocaleString("ko-KR", { maximumFractionDigits: 0 }) : "미확인";
+
+function PriceBenchmark({ projectId, benchmark, intakeHref }: { projectId: string; benchmark?: MarketBenchmark; intakeHref: string }) {
+  return (
+    <section aria-label="동일 조건 분양가 비교" className="space-y-3 rounded-xl border border-re-border bg-re-subtle p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-bold text-re-text">동일 조건 분양가 비교</h3>
+        <div className="flex gap-3">
+          <Link className="text-sm font-semibold text-re-action underline" href={intakeHref}>원본 추가</Link>
+          <Link className="text-sm font-semibold text-re-action underline" href={"/project/" + encodeURIComponent(projectId) + "/orchestration#market-comparable-entry"}>비교사례 입력·검토</Link>
+        </div>
+      </div>
+      {benchmark?.policy ? <p className="text-xs text-re-secondary">같은 상품·면적 기준 · 면적 ±{whole(benchmark.policy.areaToleranceRatio * 100)}% · 최근 {whole(benchmark.policy.maxAgeMonths)}개월 · {whole(benchmark.policy.minCaseCount)}건부터 가격 차이 표시</p> : null}
+      {!benchmark?.subjects?.length ? <p className="text-sm text-re-secondary">상품별 제안가·면적·기준일과 비교할 분양 사례를 확인해 주세요.</p> : null}
+      {benchmark?.subjects?.map((subject, index) => (
+        <article key={index} className="space-y-3 rounded-lg border border-re-border bg-re-surface p-3">
+          <div>
+            <h4 className="font-bold text-re-text">{subject.productName || subject.productType || "상품 유형 미확인"} · {PROVIDER_NAMES[subject.provider] ?? "기타 제안"}</h4>
+            <p className="mt-1 text-sm text-re-secondary">제안 {man(subject.pricePerPy)} · {AREA_BASIS_NAMES[subject.areaBasis ?? ""] ?? "면적 기준 확인 필요"} {subject.areaSqm ? whole(subject.areaSqm) + "㎡" : ""}{subject.baseDate ? " · 기준일 " + subject.baseDate : ""}{subject.maxDistanceM ? " · 반경 " + whole(subject.maxDistanceM) + "m" : ""}</p>
+            <p className="mt-1 text-xs text-re-secondary">
+              {subject.priceTerms?.priceIncludesVat == null ? "부가세 포함 여부 미확인" : subject.priceTerms.priceIncludesVat ? "부가세 포함" : "부가세 제외"}
+              {" · " + (subject.priceTerms?.includedItems == null ? "옵션 내역 미확인" : subject.priceTerms.includedItems.length ? subject.priceTerms.includedItems.join(", ") : "포함 옵션 없음")}
+            </p>
+            {subject.missingBasis?.length ? <p className="mt-1 text-xs font-semibold text-amber-800">확인 필요 · {subject.missingBasis.map((key) => MISSING_BASIS_LABELS[key] ?? "비교 기준").join(", ")}</p> : null}
+          </div>
+          <div className="grid gap-2 lg:grid-cols-3">
+            {PRICE_GROUPS.map(([key, label]) => {
+              const group = subject[key];
+              return <div key={key} className="rounded-lg border border-re-border p-3 text-sm">
+                <p className="font-semibold text-re-text">{label}</p>
+                <p className="mt-1 text-re-secondary">{countLabel(group?.count)}{group?.medianPerPy ? " · 중위값 " + man(group.medianPerPy) : ""}</p>
+                {typeof group?.deltaPct === "number" ? <p className="mt-1 font-bold text-re-text">제안가 차이 {pctDelta(group.deltaPct)}</p> : <p className="mt-1 text-xs text-re-secondary">가격 차이 산정 전</p>}
+                {group?.cases?.length ? <details className="mt-2 text-xs">
+                  <summary className="cursor-pointer font-semibold text-re-action">사례·출처 보기</summary>
+                  <ul className="mt-2 space-y-2">
+                    {group.cases.map((item, caseIndex) => {
+                      const locator = item.sourceLocator;
+                      const archive = locator?.archiveId;
+                      return <li key={caseIndex} className="break-words text-re-secondary">
+                        <strong className="text-re-text">{item.name}</strong><br />
+                        {man(item.pricePerPy)} · {whole(item.areaSqm)}㎡ · {whole(item.distanceM)}m · {item.baseDate}<br />
+                        {item.sourceName ?? "보관 원본"}{locator?.pageNumber ? " · " + locator.pageNumber + "쪽" : ""}
+                        {locator?.sheetName ? " · " + locator.sheetName + " " + (locator.cellReference ?? "") : ""}
+                        {archive && /^[a-f0-9]{64}$/i.test(archive) ? <Link className="ml-1 font-semibold text-re-action underline" href={"/project/" + encodeURIComponent(projectId) + "/documents/review?archiveId=" + archive}>원본</Link> : null}
+                      </li>;
+                    })}
+                  </ul>
+                </details> : null}
+              </div>;
+            })}
+          </div>
+        </article>
+      ))}
     </section>
   );
 }

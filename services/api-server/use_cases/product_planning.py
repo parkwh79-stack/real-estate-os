@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 from agents.product_planning_agent import PLANNING_BENCHMARKS, ProductPlanningAgent
 from domains.feasibility.regulatory import build_preliminary_buildable_envelope, evaluate_program_eligibility
 from use_cases.asset_feasibility_comparison import _normalize_asset_type, _default_asset_types
+from use_cases.parser_v2_input_application import current_planning_regulation
 
 MAX_SCENARIOS = 12
 
@@ -41,11 +42,12 @@ def compare_product_planning_use_case(
     options: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     land = project_data.get("land", {}) or {}
-    regulation = project_data.get("regulation", {}) or {}
+    regulation, planning_evidence = current_planning_regulation(project_data)
     land_area_sqm = float(land.get("area_sqm") or 0) or 0.0
     applied_far = float(regulation.get("applied_far") or 0) or 0.0
     applied_bcr = float(regulation.get("applied_bcr") or 0) or 0.0
     legal_far = float(regulation.get("legal_far") or regulation.get("legalFar") or 0) or 0.0
+    legal_bcr = float(regulation.get("legal_bcr") or regulation.get("legalBcr") or 0) or 0.0
     project_name = (project_data.get("project", {}) or {}).get("name")
     envelope = build_preliminary_buildable_envelope(project_data, declared_land_area_sqm=land_area_sqm)
     regulatory_conflicts = []
@@ -63,6 +65,7 @@ def compare_product_planning_use_case(
                     "resolution": "parcel_weighted_envelope_used",
                 })
             legal_far = float(envelope_legal_far)
+        legal_bcr = envelope.get("effectiveLegalBcr")
     snapshot = project_data.get("regulatoryConstraintSnapshot") or project_data.get("regulatory_constraint_snapshot") or {}
     snapshot_id = envelope.get("regulatoryConstraintSnapshotId") if envelope else (
         snapshot.get("snapshotId") or snapshot.get("snapshot_id") if isinstance(snapshot, dict) else None
@@ -89,6 +92,8 @@ def compare_product_planning_use_case(
         eligibility = evaluate_program_eligibility(
             applied_far=row_far,
             legal_far=legal_far,
+            applied_bcr=applied_bcr,
+            legal_bcr=legal_bcr,
             constraint_snapshot_id=snapshot_id,
             constraint_approved=constraint_approved,
         )
@@ -139,9 +144,12 @@ def compare_product_planning_use_case(
     result["rankedPricedCount"] = len(official_ranked_rows)
     result["exploratoryPricedCount"] = len(exploratory_ranked_rows)
     result["buildableEnvelope"] = envelope
+    result["planningInputEvidence"] = planning_evidence
     result["scenarioEligibility"] = evaluate_program_eligibility(
         applied_far=applied_far,
         legal_far=legal_far,
+        applied_bcr=applied_bcr,
+        legal_bcr=legal_bcr,
         constraint_snapshot_id=snapshot_id,
         constraint_approved=constraint_approved,
     )

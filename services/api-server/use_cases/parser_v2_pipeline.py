@@ -46,6 +46,7 @@ def run_structural_parsing_use_case(
     prompt_version: str = DEFAULT_PROMPT_VERSION,
     model_version: str = DEFAULT_MODEL_VERSION,
     canonical_workbook_mapping: Mapping[str, Any] | None = None,
+    include_scanned_planning_review: bool = False,
 ) -> dict[str, Any]:
     """Run the candidate-only structural lane and persist only audit metadata.
 
@@ -80,6 +81,16 @@ def run_structural_parsing_use_case(
         asserted_mapping=canonical_workbook_mapping,
     )
     domain_input_hash = _domain_input_hash(effective_workbook_mapping)
+    if include_scanned_planning_review:
+        from parsing_platform.local_pdf_reading import get_local_pdf_reading_fingerprint
+        from parsing_platform.source_review_candidates import PROFILE_ID, PROFILE_VERSION
+
+        if (profile.profile_id, profile.version) != (PROFILE_ID, PROFILE_VERSION):
+            raise ValueError("scanned planning review requires the current source-review profile")
+        domain_input_hash = _domain_input_hash({
+            "priorDomainInputHash": domain_input_hash,
+            "scannedPlanningReview": get_local_pdf_reading_fingerprint(),
+        })
     input_hash = _parsing_input_hash(
         tenant_id=tenant_id,
         project_id=document.project_id,
@@ -153,54 +164,11 @@ def run_structural_parsing_use_case(
     )
     run_id = str(run_record["parsingRunId"])
     current_run = record_store.get_parsing_run(tenant_id, document.project_id, run_id)
-    if current_run.get("executionStatus") in {
-        "completed",
-        "completed_with_warnings",
-        "failed",
-        "cancelled",
-    }:
-        replayed_result = {
-            "schemaVersion": "realytics-parser-v2-structural-run-result-v1",
-            "candidateOnly": True,
-            "authoritative": False,
-            "replayed": True,
-            "documentVersion": document_record,
-            "parsingRun": current_run,
-            "orchestration": current_run.get("orchestrationArtifact"),
-        }
-        existing_seal = _candidate_set_seal_for_run(
-            record_store,
-            tenant_id=tenant_id,
-            project_id=document.project_id,
-            parsing_run_id=run_id,
-        )
-        if (
-            existing_seal is None
-            and current_run.get("executionStatus")
-            in {"completed", "completed_with_warnings"}
-        ):
-            existing_seal = _repair_candidate_set_seal(
-                record_store,
-                tenant_id=tenant_id,
-                project_id=document.project_id,
-                parsing_run_id=run_id,
-                actor_id=actor_id,
-                run=current_run,
-            )
-        if existing_seal is not None:
-            replayed_result["candidateSetSeal"] = existing_seal
-        return replayed_result
-    if current_run.get("executionStatus") == "running":
-        return {
-            "schemaVersion": "realytics-parser-v2-structural-run-result-v1",
-            "candidateOnly": True,
-            "authoritative": False,
-            "replayed": True,
-            "inProgress": True,
-            "documentVersion": document_record,
-            "parsingRun": current_run,
-            "orchestration": None,
-        }
+    replayed = replay_structural_result(
+        record_store=record_store, document_record=document_record, run=current_run, actor_id=actor_id,
+    )
+    if replayed is not None:
+        return replayed
 
     record_store.append_parsing_run_event(
         tenant_id=tenant_id,
@@ -245,6 +213,7 @@ def run_structural_parsing_use_case(
                 "mapping_attestation_hash": domain_input_hash,
                 "candidate_created_at": document_record["ingestedAt"],
                 "candidate_only": True,
+                "include_scanned_planning_review": include_scanned_planning_review,
             },
         )
         if result.execution_status in {"completed", "partial"}:
@@ -360,6 +329,34 @@ def _document_version_id(
 ) -> str:
     raw = "|".join((project_id, document_id, archive_id, object_version))
     return f"document-version:{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]}"
+
+
+def replay_structural_result(
+    *, record_store: ParserV2RecordStore, document_record: Mapping[str, Any], run: Mapping[str, Any],
+    actor_id: str, repair_missing_seal: bool = True,
+) -> dict[str, Any] | None:
+    status = run.get("executionStatus")
+    if status not in {"completed", "completed_with_warnings", "failed", "cancelled", "running"}:
+        return None
+    result = {
+        "schemaVersion": "realytics-parser-v2-structural-run-result-v1",
+        "candidateOnly": True, "authoritative": False, "replayed": True,
+        "documentVersion": document_record, "parsingRun": run,
+        "orchestration": run.get("orchestrationArtifact"),
+    }
+    if status == "running":
+        result.update(inProgress=True, orchestration=None)
+        return result
+    scope = {
+        "tenant_id": str(run["tenantId"]), "project_id": str(run["projectId"]),
+        "parsing_run_id": str(run["parsingRunId"]),
+    }
+    seal = _candidate_set_seal_for_run(record_store, **scope)
+    if repair_missing_seal and seal is None and status in {"completed", "completed_with_warnings"}:
+        seal = _repair_candidate_set_seal(record_store, actor_id=actor_id, run=run, **scope)
+    if seal is not None:
+        result["candidateSetSeal"] = seal
+    return result
 
 
 def _parsing_idempotency_key(

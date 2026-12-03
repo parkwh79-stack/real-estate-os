@@ -7,6 +7,7 @@ import { AlertTriangle, ArrowLeft, BarChart3, Database, Loader2, TrendingUp } fr
 import { apiBase, authHeaders } from "../../../../lib/auth-client";
 import { displayText, fetchWorkspaceContext, type WorkspacePageContext } from "../../../../lib/workspace-context";
 import { MarketDepthPanel, type PublicMarketLookup } from "../../../../components/market/market-depth-panel";
+import { SiteAccessPanel } from "../../../../components/market/site-access-panel";
 import { projectWorkspaceHref } from "../../../../lib/project-navigation";
 
 type MarketAnalysis = {
@@ -182,7 +183,7 @@ function MarketabilityWorkspace({ projectId, track }: { projectId: string; track
     ? "제안 분양가 기준이 부족합니다. 분양면적 기준인지, 계약면적 기준인지, VAT 포함 여부를 먼저 확인해야 합니다."
     : !hasComparables
       ? "비교사례가 부족합니다. 실거래가, 분양사례, 임대료, 수동 비교사례를 보강해야 합니다."
-      : "제안 분양가와 비교사례를 함께 검토할 수 있습니다.";
+      : "저장 사례가 있습니다. 위 동일 조건 비교에서 실제로 비교 가능한 사례를 확인하세요.";
 
   return (
     <div className="space-y-6 pb-8">
@@ -210,6 +211,10 @@ function MarketabilityWorkspace({ projectId, track }: { projectId: string; track
         </div>
       </header>
 
+      <MarketDepthPanel projectId={projectId} refreshRevision={depthRevision} publicLookup={publicLookup}
+        publicLookupBusy={publicLookupBusy} onPublicLookup={() => void runPublicLookup()} intakeHref={intakeHref} />
+      <SiteAccessPanel projectId={projectId} />
+
       {loading ? (
         <div className="flex min-h-[240px] items-center justify-center rounded-lg border border-slate-200 bg-white text-sm font-bold text-slate-500 dark:border-slate-800 dark:bg-slate-900">
           <Loader2 className="mr-2 h-5 w-5 animate-spin" />
@@ -223,7 +228,7 @@ function MarketabilityWorkspace({ projectId, track }: { projectId: string; track
             <Kpi label="분양성 등급" value={analysis?.grade ?? "미실행"} />
             <Kpi label="분양성 Score" value={typeof analysis?.score === "number" ? analysis.score.toFixed(0) : "미확인"} />
             <Kpi label="제안 분양가" value={formatManPerPy(proposed)} />
-            <Kpi label="비교사례 중앙값" value={formatManPerPy(median)} />
+            <Kpi label="기존 비교사례 중앙값 · 참고" value={formatManPerPy(median)} />
             <Kpi label="Exit 분양률" value={formatPct(exitRate)} />
           </section>
 
@@ -238,12 +243,12 @@ function MarketabilityWorkspace({ projectId, track }: { projectId: string; track
           </section>
 
           <section className="grid gap-4 lg:grid-cols-[1fr_0.9fr]">
-            <Panel title="AI 시장성 의견">
+            <Panel title="기존 시장성 분석 · 참고">
               {analysis ? (
                 <>
                   <InfoRow label="상품유형" value={displayText(analysis.productType ?? analysis.assetClass, "미확인")} />
                   <InfoRow label="데이터 상태" value={displayText(analysis.dataStatus, "미확인")} />
-                  <InfoRow label="가격 판단" value={displayText(pricing.judgement, "근거 부족")} />
+                  <InfoRow label="기존 가격 의견" value={displayText(pricing.judgement, "근거 부족")} />
                   <InfoRow label="출처 상태" value={sourceQuality} />
                   <p className="mt-4 rounded-lg bg-slate-50 p-4 text-sm leading-6 text-slate-700 dark:bg-slate-800/70 dark:text-slate-200">
                     {displayText(analysis.summary ?? pricing.pricingComment ?? pricing.comment, "아직 저장된 시장성 검토 의견이 없습니다.")}
@@ -295,9 +300,6 @@ function MarketabilityWorkspace({ projectId, track }: { projectId: string; track
           </section>
         </>
       )}
-
-      <MarketDepthPanel projectId={projectId} refreshRevision={depthRevision} publicLookup={publicLookup}
-        publicLookupBusy={publicLookupBusy} onPublicLookup={() => void runPublicLookup()} intakeHref={intakeHref} />
     </div>
   );
 }
