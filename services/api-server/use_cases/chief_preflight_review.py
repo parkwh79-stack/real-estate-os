@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
+from math import isfinite
 from time import monotonic
 from typing import Any, Callable
 
@@ -14,7 +15,11 @@ from agents.pod_ai_reviewer_agent import PodAIReviewerAgent
 from agents.risk_register_agent import RiskRegisterAgent
 from integrations.market_data import MolitRtmsConnector, _http_get, lawd_cd_from_pnu
 from schemas.orchestration import AgentHandoffEnvelope
-from use_cases.cash_flow import build_cash_flow_request_use_case, execute_cash_flow_request_use_case
+from use_cases.cash_flow import (
+    _registered_source_cash_flow_request,
+    build_cash_flow_request_use_case,
+    execute_cash_flow_request_use_case,
+)
 from use_cases.chief_deal_orchestration import _agent_pods, _missing_inputs, _workflow_track
 from use_cases.chief_pod_preflight import POD_PURPOSES, _confirmed_parcels, run_chief_pod_preflight
 from use_cases.chief_pod_records import stable_digest
@@ -34,7 +39,7 @@ from use_cases.pod_execution_coordinator import PodExecutionCoordinator
 from use_cases.statutory_cost_review import build_statutory_cost_review
 
 
-RUNNER_VERSION = "realytics-chief-preflight-review-v4"
+RUNNER_VERSION = "realytics-chief-preflight-review-v5"
 
 # These are consumed source inputs, not previous generated domain projections.
 _INPUT_KEYS = {
@@ -67,7 +72,8 @@ for _pod in ("cost_schedule", "pf_credit"):
     _INPUT_KEYS[_pod] += ("_meta",)
 for _pod in ("cost_schedule", "feasibility_cashflow"):
     _INPUT_KEYS[_pod] += ("id",)
-_INPUT_KEYS["feasibility_cashflow"] += ("source_documents",)
+_INPUT_KEYS["feasibility_cashflow"] += ("source_documents", "pfStructure", "name", "projectName", "project_name")
+_INPUT_KEYS["pf_credit"] += ("pfStructure",)
 _BOOKKEEPING = {
     "createdAt", "updatedAt", "generatedAt", "timestamp", "reviewId", "legalReviewId", "permitReviewId",
     "handoffId", "artifactKey", "sourceArtifactKey", "runId", "agentRunId", "fetchedAt",
@@ -136,6 +142,107 @@ def _reviewed_input_sources(source: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+def _preflight_cash_flow(project_id: str, source: dict[str, Any]) -> dict[str, Any]:
+    """Keep regular cash flow and registered workbook replay on separate input bases."""
+    values = source.get("feasibility_input") or {}
+    canonical = source.get("canonicalFeasibilityStudyV2") or source.get("feasibilityStudyV2") or source.get("cashflow_input")
+    has_working_basis = (
+        _positive(values.get("total_revenue")) and _positive(values.get("total_cost"))
+        and (source.get("schedule") or source.get("project_schedule"))
+    )
+    if canonical or has_working_basis:
+        request = build_cash_flow_request_use_case(source)
+        if "capturedWorkbookCashFlow" not in request:
+            return {"cashFlowRunResult": execute_cash_flow_request_use_case(request)}
+    return {"sourceCashFlowReview": _registered_cash_flow_review(project_id, source)}
+
+
+def _registered_cash_flow_review(project_id: str, source: dict[str, Any]) -> dict[str, Any]:
+    """Run the scoped Excel replay and carry its compact, analysis-only output."""
+    if str(source.get("id") or (source.get("project") or {}).get("id")) != str(project_id):
+        raise ValueError("Workbook review project binding is missing")
+    request = _registered_source_cash_flow_request(source)
+    if request is None:
+        raise ValueError("Current cash-flow inputs are missing")
+    result = execute_cash_flow_request_use_case(request)
+    if result.get("sourceBasis") != "captured_workbook_cash_flow" or result.get("analysisOnly") is not True:
+        raise ValueError("Expected an analysis-only source replay")
+
+    raw = source["feasibilityStudyV2Draft"]["raw_import"]
+    candidate = raw["candidateImport"]
+    original_hash = raw["sourceDocument"]["originalFileHash"]
+    # The request builder verifies the archive, draft digest and registered
+    # project candidate. Display the matching source document.
+    document = next(row for row in source["source_documents"] if isinstance(row, dict)
+                    and row.get("originalFileHash") == original_hash
+                    and row.get("feasibilityStudyV2DraftHash") == candidate["draftHash"]
+                    and row.get("documentType") == "feasibility_workbook")
+    summary = result["summary"]
+    rows = result["monthlyCashFlow"]
+    period = result.get("periodBasis") or {}
+    kind = period.get("kind")
+    start = period.get("calendarStart") or (rows[0].get("period") if rows else None)
+    peak_ordinal = summary.get("maxMinusMonth")
+    # The engine reports a one-based row ordinal, even for source-sequence periods.
+    peak = rows[peak_ordinal - 1] if isinstance(peak_ordinal, int) and 0 < peak_ordinal <= len(rows) else {}
+    declared_totals = {
+        key: value
+        for key, value in (summary.get("businessDeclaredTotals") or {}).items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+    }
+    return {
+        "status": "replayed",
+        "sourceBasis": "captured_workbook_cash_flow",
+        "analysisOnly": True,
+        "reportEligible": False,
+        "sourceDocument": {
+            "archiveId": document.get("archiveId"),
+            "originalFileName": document.get("originalFileName") or raw.get("sourceWorkbook"),
+            "originalFileHash": original_hash,
+        },
+        "periodKind": kind,
+        "calendarStart": start if kind == "calendar_monthly" else None,
+        "periodCount": len(rows),
+        "businessDeclaredTotals": declared_totals,
+        "operatingReceiptsKrw": summary["totalRevenue"],
+        "operatingPaymentsKrw": summary["totalProjectCost"],
+        "peakUnfinancedOperatingRequirementKrw": summary["peakUnfinancedOperatingRequirement"],
+        "peakPeriod": peak.get("period"),
+        "peakSourceLocator": peak.get("sourceLocator"),
+        "plannedFinancing": {
+            "pfLimitKrw": summary.get("pfLimit"),
+            "scheduledPfDrawKrw": summary["totalPfDraw"],
+            "scheduledPrincipalRepaymentKrw": summary["totalPrincipalRepaid"],
+            "scheduledEquityContributionKrw": summary["totalEquityContribution"],
+        },
+        "sourceControlMismatchCount": sum(row.get("passed") is not True for row in result.get("sourceControls") or []),
+        "requestHash": stable_digest(request),
+        "resultHash": stable_digest(result),
+    }
+
+
+def _source_funding_comparison(workbook_review: dict[str, Any]) -> dict[str, Any]:
+    """Compare a captured funding plan with its own cash shortfall before financing."""
+    planned = workbook_review["plannedFinancing"]
+    pf_limit = planned.get("pfLimitKrw")
+    peak = workbook_review["peakUnfinancedOperatingRequirementKrw"]
+    return {
+        "status": "review_required",
+        "comparisonBasis": "captured_workbook_plan_limit_vs_peak_before_all_financing",
+        "analysisOnly": True,
+        "reportEligible": False,
+        "sourceResultHash": workbook_review["resultHash"],
+        "peakPeriod": workbook_review.get("peakPeriod"),
+        "peakUnfinancedOperatingRequirementKrw": peak,
+        "workbookPlannedPfLimitKrw": pf_limit if _positive(pf_limit) else None,
+        "peakLessWorkbookPlannedPfLimitKrw": peak - pf_limit if _positive(pf_limit) else None,
+        "scheduledPfDrawKrw": planned["scheduledPfDrawKrw"],
+        "scheduledPrincipalRepaymentKrw": planned["scheduledPrincipalRepaymentKrw"],
+        "scheduledEquityContributionKrw": planned["scheduledEquityContributionKrw"],
+        "unconfirmedItems": ["실제 대출 한도·금리·수수료·만기·상환순위", "자기자본 납입과 PF 인출 시점·선행조건"],
+    }
+
+
 def _execute_agents(
     project_id: str, pod_key: str, source: dict[str, Any], *, allow_public_lookups: bool,
 ) -> dict[str, Any]:
@@ -159,8 +266,10 @@ def _execute_agents(
 
     if pod_key == "land_legal":
         if allow_public_lookups:
+            legal_options = {"autoEnrichLand": False, "statutoryCostResearch": True}
+            legal_options.update(source.get("_chiefPermitOptions") or {})
             legal = call("LegalReviewAgent", "legalPod", lambda: run_legal_pod_use_case(
-                project_id, deepcopy(source), {"autoEnrichLand": False, "statutoryCostResearch": True}, persist=False,
+                project_id, deepcopy(source), legal_options, persist=False,
             ))
             if isinstance(legal, dict):
                 result["legalPermitReview"] = legal.get("legalReview")
@@ -187,6 +296,7 @@ def _execute_agents(
             patch["marketabilityAnalysis"] = market
             call("MarketProductDepthAgent", "marketProductDepth", lambda: MarketProductDepthAgent().analyze(
                 current, market, options={"podAiReviewMode": "deterministic"},
+                reviewed_market_evidence=source.get("_chiefReviewedMarketEvidence") or (),
             ))
     elif pod_key in {"cost_schedule", "feasibility_cashflow"}:
         basis = development_feasibility_input_basis(source)
@@ -210,18 +320,11 @@ def _execute_agents(
         )
         result["statutoryCostReview"] = review
         if pod_key == "feasibility_cashflow":
-            def cash_flow():
-                values = source.get("feasibility_input") or {}
-                canonical = source.get("canonicalFeasibilityStudyV2") or source.get("feasibilityStudyV2") or source.get("cashflow_input")
-                if not canonical and not (
-                    _positive(values.get("total_revenue")) and _positive(values.get("total_cost"))
-                    and (source.get("schedule") or source.get("project_schedule"))
-                ):
-                    raise ValueError("Current cash-flow inputs are missing")
-                return execute_cash_flow_request_use_case(build_cash_flow_request_use_case(source))
-            cash = call("CashFlowEngineAgent", "cashFlowRunResult", cash_flow)
+            cash = call("CashFlowEngineAgent", "cashFlowExecution", lambda: _preflight_cash_flow(project_id, source))
             if isinstance(cash, dict):
-                patch["cashFlowRunResult"] = cash
+                result.pop("cashFlowExecution")
+                result.update(cash)
+                patch.update(cash)
     elif pod_key == "pf_credit":
         def pf_calculation():
             request = build_pf_structure_input(source)
@@ -242,6 +345,37 @@ def _execute_agents(
                      if key in source}
         if isinstance(pf, dict):
             artifacts["pfStructure"] = pf
+        workbook_review = source.get("sourceCashFlowReview")
+        if isinstance(workbook_review, dict) and workbook_review.get("analysisOnly") is True:
+            result["sourceCashFlowReview"] = workbook_review
+            funding = _source_funding_comparison(workbook_review)
+            result["sourceCashFlowFundingReview"] = funding
+            artifacts.pop("developerFeasibility", None)
+            artifacts.pop("cashFlowRunResult", None)
+            # The replay supports timing and funding review, so keep current
+            # sales/cost/loan assumptions pending instead of copying values.
+            check = {
+                "key": "workbook_cash_flow_basis_review",
+                "label": "사업수지 원본 현금흐름 대사",
+                "status": "blocking",
+                "message": "원본 계획의 자금 흐름을 확인했습니다. PF 평가에는 매출·비용과 대출 약정 조건 확인이 필요합니다.",
+                "sourceArtifact": "sourceCashFlowReview",
+            }
+            checks = [check]
+            difference = funding.get("peakLessWorkbookPlannedPfLimitKrw")
+            if difference is not None and difference > 0:
+                checks.append({
+                    "key": "workbook_planned_pf_below_unfinanced_peak",
+                    "label": "원본 계획 PF 한도와 최대 자금 부족액 비교",
+                    "status": "warning",
+                    "message": "원본 계획의 PF 한도가 금융 반영 전 최대 자금 부족액보다 작습니다. 자기자본 납입과 인출 일정을 대조해 주세요.",
+                    "leftSource": "sourceCashFlowFundingReview.peakUnfinancedOperatingRequirementKrw",
+                    "leftValue": funding["peakUnfinancedOperatingRequirementKrw"],
+                    "rightSource": "sourceCashFlowFundingReview.workbookPlannedPfLimitKrw",
+                    "rightValue": funding["workbookPlannedPfLimitKrw"],
+                })
+            artifacts["dataQualityReview"] = {"checks": checks}
+            artifacts["reconciliationGate"] = {"status": "blocking", "checks": checks}
         risk = call("RiskRegisterAgent", "riskRegister", lambda: RiskRegisterAgent().build(source, artifacts))
         if isinstance(risk, dict):
             artifacts["riskRegister"] = risk
@@ -297,19 +431,157 @@ def _ancestors(pod_key: str, dependencies: dict[str, list[str]]) -> list[str]:
 def _view_for_pod(
     pod_key: str, source: dict[str, Any], dependencies: dict[str, list[str]], state: dict[str, Any],
 ) -> dict[str, Any]:
-    view = {key: deepcopy(source[key]) for key in _INPUT_KEYS[pod_key] if key in source}
+    keys = (*_INPUT_KEYS[pod_key], *_SCOPED_EVIDENCE_KEYS.get(pod_key, ()))
+    view = {key: deepcopy(source[key]) for key in keys if key in source}
     for parent in _ancestors(pod_key, dependencies):
         if (state.get(parent) or {}).get("patch"):
             view.update(deepcopy(state[parent]["patch"]))
     return view
 
 
+_SCOPED_EVIDENCE_KEYS = {
+    "land_legal": ("_chiefPermitOptions",),
+    "market_product": ("_chiefReviewedMarketEvidence", "marketEvidenceStatus"),
+}
+
+
 def _input_hash(pod_key: str, source: dict[str, Any], dependencies: list[str], state: dict[str, Any], allow_public: bool) -> str:
+    keys = (*_INPUT_KEYS[pod_key], *_SCOPED_EVIDENCE_KEYS.get(pod_key, ()))
     return stable_digest({
-        "runnerVersion": RUNNER_VERSION, "source": {key: source[key] for key in _INPUT_KEYS[pod_key] if key in source},
+        "runnerVersion": RUNNER_VERSION, "source": {key: source[key] for key in keys if key in source},
         "upstream": {key: (state.get(key) or {}).get("outputHash") for key in dependencies},
         "publicLookups": allow_public if pod_key == "land_legal" else None,
     })
+
+
+_MIXED_OR_UNKNOWN_MARKET_TYPES = {"", "unknown", "other", "mixed_use", "주상복합", "development", "부동산 개발"}
+_UNSUITABLE_MARKET_PROXIES = {"serviced_residence", "생활숙박시설", "생숙", "knowledge_industry_center", "지식산업센터"}
+_MAX_MARKET_REQUESTS = 4
+_MAX_MARKET_RECORDS = 12
+
+
+def _market_asset_type(value: Any) -> str | None:
+    name = str(value or "").strip().lower()
+    if name in _MIXED_OR_UNKNOWN_MARKET_TYPES or name in _UNSUITABLE_MARKET_PROXIES:
+        return None
+    return ASSET_TYPE_MAP.get(name)
+
+
+def _market_asset_basis(source: dict[str, Any]) -> tuple[tuple[str, ...], str | None]:
+    """Resolve only exact types from the stored project or a bound workbook."""
+    from use_cases.approved_workbook_authority import has_authoritative_workbook_snapshot_binding
+    from use_cases.workbook_import_approval import is_registered_workbook_candidate
+
+    project_type = str((source.get("project") or {}).get("type") or "").strip().lower()
+    stored_type = _market_asset_type(project_type)
+    if stored_type is None and project_type not in _MIXED_OR_UNKNOWN_MARKET_TYPES:
+        return (), None
+
+    study = source.get("canonicalFeasibilityStudyV2")
+    basis = "approved_workbook"
+    project_id = source.get("id") or (source.get("project") or {}).get("id")
+    if (not isinstance(study, dict) or not project_id or str(study.get("project_id")) != str(project_id)
+            or not has_authoritative_workbook_snapshot_binding(study)):
+        study = source.get("feasibilityStudyV2Draft")
+        basis = "registered_workbook"
+        document = (study.get("raw_import") or {}).get("sourceDocument") if isinstance(study, dict) else None
+        if not isinstance(document, dict) or not is_registered_workbook_candidate(source, document):
+            study = None
+
+    if isinstance(study, dict):
+        declared = _market_asset_type(study.get("asset_type"))
+        asset_types = {asset for row in study.get("product_mix") or [] if isinstance(row, dict)
+                       and (asset := _market_asset_type(row.get("asset_type")))}
+        if declared:
+            asset_types.add(declared)
+        if stored_type and asset_types and stored_type not in asset_types:
+            return (), None
+        if asset_types and (not stored_type or asset_types != {stored_type}):
+            return tuple(sorted(asset_types)), basis
+    return ((stored_type,), "stored_project_type") if stored_type else ((), None)
+
+
+def _collect_market_segments(
+    working: dict[str, Any], lawd_cd: str, assets: tuple[str, ...], basis: str, previous: dict[str, Any], *,
+    deadline: float, retry_failed: bool, lookup: dict[str, Any],
+) -> None:
+    """Keep district preview samples separated by product; never form a pooled price."""
+    market = working.get("market") or {}
+    preview_only = basis != "stored_project_type"
+    lookup.update(comparisonBasis=basis, comparisonScope="district", previewOnly=preview_only)
+    if monotonic() >= deadline:
+        lookup.update(status="deferred", message="다음 이어가기에서 공개 조회를 확인합니다.")
+        return
+
+    def get_with_deadline(url: str) -> str:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Public market preview budget exhausted")
+        return _http_get(url, timeout=min(2.0, remaining))
+
+    connector = MolitRtmsConnector(http_get=get_with_deadline)
+    if not connector.configured():
+        lookup.update(status="unavailable", message="실거래 조회 연결 설정을 확인해 주세요.")
+        return
+
+    old_segments = {
+        segment["assetType"]: segment for check in previous.get("lookups") or []
+        if check.get("key") == "market" and check.get("comparisonBasis") == basis
+        for segment in check.get("segmentResults") or [] if segment.get("assetType") in assets
+    }
+    old_preview = market.get("publicComparisonPreview") or {}
+    by_type = deepcopy(old_preview.get("recordsByAssetType") or {}) if old_preview.get("lawdCd") == lawd_cd else {}
+    months = recent_deal_yms(min(3, _MAX_MARKET_REQUESTS // len(assets)))
+    rows_per_asset = _MAX_MARKET_RECORDS // len(assets)
+    segments = []
+    for asset in assets:
+        prior = old_segments.get(asset) or {}
+        if prior.get("status") in {"checked", "empty"} or (prior.get("status") == "failed" and not retry_failed):
+            segments.append(deepcopy(prior))
+            continue
+        if monotonic() >= deadline:
+            segments.append({"assetType": asset, "status": "deferred", "resultCount": 0})
+            continue
+        try:
+            rows, diagnostic = fetch_project_market_comparables(
+                working, connector=connector, deal_yms=months, lawd_cd=lawd_cd,
+                asset_type=asset, per_month_rows=30, max_records=rows_per_asset,
+            )
+        except Exception:
+            rows, diagnostic = [], {"status": "failed"}
+        returned = bool(rows)
+        if preview_only:
+            rows = [row for row in rows if row.get("source") == "molit_rtms" and row.get("dealKind") == "trade"
+                    and row.get("productType") == asset and row.get("lawdCd") == lawd_cd
+                    and row.get("sourceUrlOrEvidenceId")]
+        month_checks = diagnostic.get("perMonth") or []
+        empty = not returned and diagnostic.get("status") == "empty" and (
+            not month_checks or all(row.get("status") == "empty" for row in month_checks)
+        )
+        status = "checked" if rows else "empty" if empty else "deferred" if monotonic() >= deadline else "failed"
+        segments.append({"assetType": asset, "status": status, "resultCount": len(rows)})
+        if rows:
+            if preview_only:
+                by_type[asset] = rows
+            else:
+                working["market"] = {**market, "transactionComparables": rows}
+
+    if by_type:
+        working["market"] = {**market, "publicComparisonPreview": {
+            "lawdCd": lawd_cd, "scope": "district", "comparisonBasis": basis,
+            "analysisOnly": True, "reportEligible": False, "recordsByAssetType": by_type,
+        }}
+    status = next(value for value in ("deferred", "failed", "checked", "empty")
+                  if any(row["status"] == value for row in segments))
+    messages = {
+        "checked": "시군구 실거래를 상품 유형별로 조회했습니다. 사업장 비교사례는 별도로 선정해 주세요."
+        if preview_only else "해당 지역·유형의 거래를 이번 검토에서 확인했습니다.",
+        "deferred": "남은 상품 유형의 실거래 조회를 이어서 확인합니다.",
+        "failed": "일부 상품 유형의 실거래 조회가 실패했습니다. 조회된 자료는 유형별로 확인할 수 있습니다.",
+        "empty": "조회한 시군구·상품 유형의 거래를 확인하지 못했습니다.",
+    }
+    lookup.update(status=status, message=messages[status], segmentResults=segments,
+                  checkedCount=sum(row["status"] == "checked" for row in segments), requestedCount=len(assets))
 
 
 def _collect_public(
@@ -317,10 +589,11 @@ def _collect_public(
     retry_failed: bool, deadline: float, candidate_source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     candidate_source = source if candidate_source is None else candidate_source
+    market_assets, market_basis = _market_asset_basis(source)
     identity = stable_digest({
-        "lookupContract": "parcel_address_sources_v2",
+        "lookupContract": "parcel_address_and_market_types_v3",
         "parcels": canonical_project_parcel_rows(candidate_source), "land": candidate_source.get("land"),
-        "type": (source.get("project") or {}).get("type"),
+        "marketAssets": market_assets, "marketBasis": market_basis,
         "market": source.get("market"), "landEvidence": source.get("landEvidence"),
     })
     old = previous if isinstance(previous, dict) and previous.get("inputHash") == identity else {}
@@ -358,34 +631,15 @@ def _collect_public(
         lookup["status"] = "deferred"
         lookup["message"] = "검증된 필지를 유지하며 다음 대상 필지를 이어서 확인합니다."
     districts = {lawd_cd_from_pnu(pnu) for pnu in checked}
-    product = str((working.get("project") or {}).get("type") or "").strip().lower()
-    asset = ASSET_TYPE_MAP.get(product)
     if market.get("transactionComparables") or market.get("manualComparables"):
         market_lookup.update(status="available", message="저장된 비교자료를 사용했습니다.")
-    elif not parcels or any(parcel_pnu(row) not in checked for row in parcels) or len(districts) != 1:
+    elif not parcels or any(parcel_pnu(row) not in checked for row in parcels) or len(districts) != 1 or None in districts:
         market_lookup.update(status="needs_input", message="대상 필지와 시군구 확인이 필요합니다.")
-    elif not asset or product in {"mixed_use", "주상복합", "serviced_residence", "생활숙박시설", "생숙"}:
+    elif not market_assets or not market_basis or len(market_assets) > _MAX_MARKET_REQUESTS:
         market_lookup.update(status="needs_input", message="비교할 자산 유형의 확인이 필요합니다.")
-    elif monotonic() >= deadline:
-        market_lookup.update(status="deferred", message="다음 이어가기에서 공개 조회를 확인합니다.")
     else:
-        connector = MolitRtmsConnector(http_get=lambda url: _http_get(url, timeout=2.0))
-        if not connector.configured():
-            market_lookup.update(status="unavailable", message="분석용 실거래 연결 설정을 확인해 주세요.")
-        else:
-            try:
-                records, diagnostic = fetch_project_market_comparables(
-                    working, connector=connector, deal_yms=recent_deal_yms(3),
-                    lawd_cd=next(iter(districts)), asset_type=asset, per_month_rows=30, max_records=12,
-                )
-            except Exception:
-                records, diagnostic = [], {"status": "failed"}
-            if records:
-                working["market"] = {**market, "transactionComparables": records}
-                market_lookup.update(status="checked", message="해당 지역·유형의 거래를 이번 검토에서 확인했습니다.")
-            else:
-                market_lookup.update(status="empty" if diagnostic.get("status") == "empty" else "failed",
-                                     message="조회 기간의 거래를 확인하지 못했습니다.")
+        _collect_market_segments(working, next(iter(districts)), market_assets, market_basis, old,
+                                 deadline=deadline, retry_failed=retry_failed, lookup=market_lookup)
     lookups.append(market_lookup)
     patch = {key: deepcopy(working[key]) for key in
              ("land", "landLedger", "land_ledger", "landLedgerSources", "land_acquisition", "landEvidence", "market")
@@ -396,12 +650,15 @@ def _collect_public(
             "failureAttempts": int(old.get("failureAttempts") or 0) + 1 if failed_now else 0}
 
 
-def _draft_review_links(source: dict[str, Any], requests: list[dict[str, Any]]) -> None:
-    """A bound workbook draft is a review destination, never a numeric input."""
+def _draft_review_links(
+    source: dict[str, Any], requests: list[dict[str, Any]], source_replay: dict[str, Any] | None = None,
+) -> None:
+    """Link the workbook and exact checked cells to the remaining input review."""
     draft = source.get("feasibilityStudyV2Draft")
     if not isinstance(draft, dict):
         return
-    raw = draft.get("raw_import") or {}
+    raw = draft.get("raw_import")
+    raw = raw if isinstance(raw, dict) else {}
     origin = raw.get("sourceDocument") or draft.get("sourceDocument") or {}
     if not isinstance(origin, dict):
         return
@@ -412,14 +669,38 @@ def _draft_review_links(source: dict[str, Any], requests: list[dict[str, Any]]) 
     }), None)
     if not matching:
         return
+    mapping = raw.get("financialMapping")
+    replay_archive = ((source_replay or {}).get("sourceDocument") or {}).get("archiveId")
+    checked_fields = mapping.get("sourceFields") if replay_archive == archive and isinstance(mapping, dict) else None
+    checked_fields = checked_fields if isinstance(checked_fields, dict) else {}
+    required_cells = {
+        "revenue_assumption_missing": ("total_revenue",),
+        "cost_assumption_missing": ("total_cost", "land_cost", "construction_cost", "finance_cost", "other_cost"),
+        "pf_structure_missing": ("pf_amount",),
+    }
     for item in requests:
-        if item.get("itemId") in {"cost_assumption_missing", "revenue_assumption_missing", "pf_structure_missing"}:
-            item["action"] = "review_document"
-            item["sourceLocators"] = [{
-                "sourceType": "uploaded_document", "archiveId": archive,
-                "documentName": matching.get("originalFileName") or matching.get("fileName") or "보관 사업수지",
-            }]
-            item["description"] = "보관한 사업수지 초안의 값과 수식 오류를 원본과 대조해 주세요."
+        item_id = item.get("itemId")
+        if item_id not in required_cells:
+            continue
+        item["action"] = "review_document"
+        locator = {
+            "sourceType": "uploaded_document", "archiveId": archive,
+            "documentName": matching.get("originalFileName") or matching.get("fileName") or "보관 사업수지",
+        }
+        cells = [
+            value["sourceCell"] for key in required_cells[item_id]
+            if isinstance(value := checked_fields.get(key), dict)
+            and isinstance(value.get("sourceCell"), str) and value["sourceCell"].strip()
+        ]
+        item["sourceLocators"] = [
+            {**locator, "sourceType": "excel_cell", "cell": cell} for cell in dict.fromkeys(cells)
+        ] or [locator]
+        if cells and item_id == "pf_structure_missing":
+            item["description"] = "원본에서 PF 예산 한도를 확인했습니다. 실제 금액·금리·상환순위는 대출조건표와 대조해 주세요."
+        elif cells:
+            item["description"] = "원본에서 금액을 찾았습니다. 표시된 셀을 대조해 작업 입력으로 사용할 금액을 확인해 주세요."
+        else:
+            item["description"] = "보관된 사업수지 원본에서 검토에 사용할 값을 확인해 주세요."
 
 
 def _agent_requests(
@@ -459,15 +740,20 @@ def _agent_requests(
         })
 
 
+_PUBLIC_LOOKUP_KEYS = {
+    "pnu_or_land_ledger_missing": {"parcels"},
+    "regulation_data_missing": {"land_use_planning"},
+    "land_evidence_missing": {"land_characteristics", "official_land_price"},
+    "market_evidence_missing": {"market"},
+}
+
+
 def _settle_collection_orders(orders: list[dict[str, Any]], public_state: dict[str, Any] | None) -> None:
-    keys = {"pnu_or_land_ledger_missing": {"parcels"}, "regulation_data_missing": {"land_use_planning"},
-            "land_evidence_missing": {"land_characteristics", "official_land_price"},
-            "market_evidence_missing": {"market"}}
     for request in orders:
         if request.get("action") != "collect_public_evidence" or request.get("status") == "needs_review":
             continue
         relevant = [row for row in (public_state or {}).get("lookups") or []
-                    if row["key"] in keys.get(request.get("missingItemId"), set())]
+                    if row["key"] in _PUBLIC_LOOKUP_KEYS.get(request.get("missingItemId"), set())]
         request["lookupKeys"] = [row["key"] for row in relevant]
         request["status"] = next((status for status in ("failed", "deferred", "unavailable", "needs_input", "empty")
                                   if any(row["status"] == status for row in relevant)),
@@ -486,6 +772,18 @@ def run_chief_preflight_review(
     track = _workflow_track(project_data, {"workflowTrack": workflow_track})
     revision = source_revision(project_data, track)
     source = _source_projection(project_data)
+    # Load optional scoped repository data for the relevant Agents only. The
+    # lightweight plan can still attest the core project revision without
+    # reading every market case and Parser approval on page load.
+    saved_evidence = project_data.get("_chiefPreflightEvidence") or {}
+    scoped_revision = stable_digest(saved_evidence) if saved_evidence else None
+    permit_options = {key: saved_evidence[key] for key in ("parsedDocuments", "permitEvidenceStatus") if key in saved_evidence}
+    if permit_options:
+        source["_chiefPermitOptions"] = deepcopy(permit_options)
+    if saved_evidence.get("_reviewedMarketEvidence"):
+        source["_chiefReviewedMarketEvidence"] = deepcopy(saved_evidence["_reviewedMarketEvidence"])
+    if saved_evidence.get("marketEvidenceStatus"):
+        source["marketEvidenceStatus"] = saved_evidence["marketEvidenceStatus"]
     plans = _agent_pods(_missing_inputs(source), track)
     coordinator = PodExecutionCoordinator()
     order = coordinator.topological_order(plans)
@@ -493,7 +791,8 @@ def run_chief_preflight_review(
     old = previous_state if isinstance(previous_state, dict) and previous_state.get("runnerVersion") == RUNNER_VERSION \
         and previous_state.get("workflowTrack") == track else {}
     cached = deepcopy(old.get("pods") or {})
-    same_revision = old.get("sourceRevision") == revision and old.get("allowPublicLookups") == allow_public_lookups
+    same_revision = (old.get("sourceRevision") == revision and old.get("allowPublicLookups") == allow_public_lookups
+                     and old.get("scopedEvidenceRevision") == scoped_revision)
     total_executions = int(old.get("totalExecutedCount") or 0) if same_revision else 0
     total_rounds = int(old.get("totalRounds") or 0) if same_revision else 0
     max_rounds = max(1, min(int(max_rounds), 3))
@@ -624,13 +923,15 @@ def run_chief_preflight_review(
         stop = "execution_limit" if public_state["attempts"] >= 18 else "time_budget"
     pending = list(dict.fromkeys(item["podKey"] for item in queue))
     _agent_requests(effective_source, plans, cached, final["materialRequests"])
-    _draft_review_links(source, final["materialRequests"])
+    source_replay = ((cached.get("feasibility_cashflow") or {}).get("result") or {}).get("sourceCashFlowReview")
+    _draft_review_links(source, final["materialRequests"], source_replay)
     for pod in final["pods"]:
         record = cached.get(pod["podKey"]) or {}
         pod["executionStatus"] = "pending" if pod["podKey"] in pending else record.get("status", "pending")
         pod["agentExecutions"] = record.get("agentExecutions") or []
         pod["reviewFindings"] = record.get("findings") or []
-        for field in ("unsupportedTasks", "supportScope", "statutoryCostReview"):
+        for field in ("unsupportedTasks", "supportScope", "statutoryCostReview",
+                      "sourceCashFlowReview", "sourceCashFlowFundingReview"):
             if record.get("result", {}).get(field):
                 pod[field] = record["result"][field]
     failures = [lookup for lookup in (public_state or {}).get("lookups") or []
@@ -653,6 +954,18 @@ def run_chief_preflight_review(
     made_progress = executed > 0 or (public_state is not None and public_state != old.get("publicState"))
     can_continue = bool(pending and stop == "time_budget" and made_progress and total_executions < max_executions
                         and min(item["round"] for item in queue) <= max_rounds)
+    can_retry_failed = bool(failed and total_executions < max_executions and total_rounds < max_rounds)
+    for item in final["materialRequests"]:
+        related_keys = _PUBLIC_LOOKUP_KEYS.get(item["itemId"], set())
+        lookup_statuses = {lookup["status"] for lookup in final["publicLookups"] if lookup["key"] in related_keys}
+        item["nextActor"] = "pod" if (
+            ("deferred" in lookup_statuses and can_continue)
+            or ("failed" in lookup_statuses and can_retry_failed)
+        ) else "user"
+        for lookup_status in ("failed", "deferred", "needs_input", "unavailable", "empty", "checked", "available"):
+            if lookup_status in lookup_statuses:
+                item["lookupStatus"] = lookup_status
+                break
     final["handoffs"].extend(handoffs)
     final["inputRevision"] = revision
     final["reviewLoop"] = {
@@ -663,10 +976,11 @@ def run_chief_preflight_review(
         "pendingPodKeys": pending, "failedPodKeys": failed, "canContinue": can_continue,
         "publicLookupFailures": failures, "materialRequestsFinal": not pending and not failed,
         "canRunAvailablePods": can_run_available_pods,
-        "canRetryFailed": bool(failed and total_executions < max_executions and total_rounds < max_rounds),
+        "canRetryFailed": can_retry_failed,
     }
     final["resumeState"] = {
         "runnerVersion": RUNNER_VERSION, "sourceRevision": revision, "workflowTrack": track,
+        "scopedEvidenceRevision": scoped_revision,
         "allowPublicLookups": allow_public_lookups, "pods": cached, "queue": queue,
         "pendingPodKeys": pending, "totalExecutedCount": total_executions, "totalRounds": total_rounds,
         "publicState": public_state, "workOrders": work_state["workOrders"],

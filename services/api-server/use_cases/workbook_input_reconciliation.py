@@ -2,13 +2,12 @@
 
 from copy import deepcopy
 import math
-import re
 from typing import Any
 
 from core.schedule import schedule_month_indices
 from use_cases.cash_flow import build_cash_flow_request_use_case, execute_cash_flow_request_use_case
 from use_cases.feasibility_workbook_llm import FEASIBILITY_INPUT_KEYS, feasibility_review_state
-from use_cases.workbook_import_approval import feasibility_study_draft_hash
+from use_cases.workbook_import_approval import is_registered_workbook_candidate
 
 
 _SCHEMA = "realytics-workbook-input-reconciliation-v1"
@@ -33,51 +32,6 @@ _METRICS = {
     "endingRepaymentReserve": "기말 상환계정",
 }
 _BUDGET_METHOD = "shared_working_schedule_budget"
-
-
-def _registered_source(project: dict, mapped: dict) -> bool:
-    draft = project.get("feasibilityStudyV2Draft") or {}
-    raw = draft.get("raw_import") or {}
-    document = mapped.get("sourceDocument") or {}
-    candidate = raw.get("candidateImport") or {}
-    metadata = project.get("_meta") or {}
-    digest = document.get("originalFileHash")
-    draft_hash = candidate.get("draftHash")
-    import_id = candidate.get("importId")
-    project_id = project.get("id") or (project.get("project") or {}).get("id")
-    if not (
-        project_id is not None
-        and str(draft.get("project_id")) == str(project_id)
-        and isinstance(digest, str)
-        and re.fullmatch(r"[a-f0-9]{64}", digest)
-        and document.get("archiveId")
-        and isinstance(draft_hash, str)
-        and import_id
-        and import_id == metadata.get("latestFeasibilityWorkbookCandidateId")
-        and candidate.get("status") == "candidate"
-    ):
-        return False
-    recorded = any(
-        row.get("importId") == import_id and row.get("draftHash") == draft_hash
-        and digest in (row.get("sourceDocumentHashes") or [])
-        and row.get("status") == "candidate"
-        for row in metadata.get("feasibilityWorkbookCandidates") or []
-        if isinstance(row, dict)
-    )
-    archived = any(
-        row.get("archiveId") == document["archiveId"] and row.get("originalFileHash") == digest
-        and row.get("feasibilityStudyV2DraftHash") == draft_hash
-        and row.get("objectVersion") == document.get("objectVersion")
-        and row.get("documentType") == "feasibility_workbook"
-        for row in project.get("source_documents") or []
-        if isinstance(row, dict)
-    )
-    if not (recorded and archived):
-        return False
-    try:
-        return feasibility_study_draft_hash(draft) == draft_hash
-    except ValueError:
-        return False
 
 
 def _amount(value: Any) -> int | None:
@@ -220,7 +174,7 @@ def reconcile_workbook_inputs(project: dict) -> dict:
                                         "message": "보관한 상봉 일반분양 원본을 사업수지 검토 화면에서 선택하세요."}}
     state = feasibility_review_state(project)
     mapping = state.get("workbookFinancialReview")
-    if not mapping or mapping.get("profile") != "sangbong-sale-feasibility" or not _registered_source(project, mapping):
+    if not mapping or mapping.get("profile") != "sangbong-sale-feasibility" or not is_registered_workbook_candidate(project, mapping.get("sourceDocument") or {}):
         return report
     rows = [_row(key, label, mapping["sourceFields"].get(key) or {}, state) for key, label in _FIELDS.items()]
     row_states = {row["status"] for row in rows}

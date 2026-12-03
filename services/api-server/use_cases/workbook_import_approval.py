@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Tuple
 from uuid import uuid4
@@ -525,6 +526,51 @@ def _source_with_identifier(*candidates: Any) -> Dict[str, Any]:
         if isinstance(candidate, dict) and _source_identifiers(candidate):
             return candidate
     return {}
+
+
+def is_registered_workbook_candidate(project: Dict[str, Any], document: Dict[str, Any]) -> bool:
+    """Verify a current workbook candidate against the same archived object and draft hash."""
+    draft = project.get("feasibilityStudyV2Draft") or {}
+    raw = draft.get("raw_import") or {}
+    candidate = raw.get("candidateImport") or {}
+    metadata = project.get("_meta") or {}
+    digest = document.get("originalFileHash")
+    draft_hash = candidate.get("draftHash")
+    import_id = candidate.get("importId")
+    project_id = project.get("id") or (project.get("project") or {}).get("id")
+    if not (
+        project_id is not None
+        and str(draft.get("project_id")) == str(project_id)
+        and isinstance(digest, str)
+        and re.fullmatch(r"[a-f0-9]{64}", digest)
+        and document.get("archiveId")
+        and isinstance(draft_hash, str)
+        and import_id
+        and import_id == metadata.get("latestFeasibilityWorkbookCandidateId")
+        and candidate.get("status") == "candidate"
+    ):
+        return False
+    recorded = any(
+        row.get("importId") == import_id and row.get("draftHash") == draft_hash
+        and digest in (row.get("sourceDocumentHashes") or [])
+        and row.get("status") == "candidate"
+        for row in metadata.get("feasibilityWorkbookCandidates") or []
+        if isinstance(row, dict)
+    )
+    archived = any(
+        row.get("archiveId") == document["archiveId"] and row.get("originalFileHash") == digest
+        and row.get("feasibilityStudyV2DraftHash") == draft_hash
+        and row.get("objectVersion") == document.get("objectVersion")
+        and row.get("documentType") == "feasibility_workbook"
+        for row in project.get("source_documents") or []
+        if isinstance(row, dict)
+    )
+    if not (recorded and archived):
+        return False
+    try:
+        return feasibility_study_draft_hash(draft) == draft_hash
+    except ValueError:
+        return False
 
 
 def feasibility_study_draft_hash(draft: Dict[str, Any]) -> str:

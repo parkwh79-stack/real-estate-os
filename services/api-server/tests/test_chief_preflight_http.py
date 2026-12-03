@@ -18,7 +18,8 @@ def boundary(monkeypatch):
         "source_documents": [{"archiveId": "source-one"}],
         "feasibility_input": {"total_cost": 100, "total_revenue": 200},
     }
-    state = {"actor": "reviewer", "tenant": "tenant-a", "allowed": True, "calls": [], "receipts": {}, "changeDuringRun": False}
+    state = {"actor": "reviewer", "tenant": "tenant-a", "allowed": True, "calls": [], "receipts": {}, "changeDuringRun": False,
+             "savedEvidence": {}, "evidenceSeen": {}, "changeEvidenceDuringRun": False}
     app = FastAPI()
     app.include_router(projects.router)
 
@@ -43,6 +44,9 @@ def boundary(monkeypatch):
 
     def run(pid, source, *, workflow_track, previous_state, retry_failed):
         state["calls"].append((deepcopy(previous_state), retry_failed))
+        state["evidenceSeen"] = deepcopy(source["_chiefPreflightEvidence"])
+        if state["changeEvidenceDuringRun"]:
+            state["savedEvidence"]["permitEvidenceStatus"] = "authority_unavailable"
         revision = review.source_revision(source, workflow_track)
         resume = {
             "runnerVersion": review.RUNNER_VERSION, "sourceRevision": revision,
@@ -82,6 +86,7 @@ def boundary(monkeypatch):
     monkeypatch.setattr(projects, "authoritative_project", fetch)
     monkeypatch.setattr(projects, "enforce_project_tenant_scope", scoped)
     monkeypatch.setattr(projects, "_hydrated_project_source", hydrate)
+    monkeypatch.setattr(projects, "_chief_preflight_evidence", lambda *_: deepcopy(state["savedEvidence"]))
     monkeypatch.setattr(projects, "_persist_shared_deal_state_graph", forbidden)
     monkeypatch.setattr(projects, "persist_project", forbidden)
     monkeypatch.setattr(projects, "upsert_agent_handoff_record", forbidden)
@@ -97,6 +102,25 @@ URL = "/projects/p/chief-orchestration/preflight"
 
 def previous(response):
     return {key: response.json()[key] for key in ("receiptId", "resumeState")}
+
+
+def test_preflight_uses_scoped_repositories_and_rejects_changed_evidence(boundary):
+    client, state, _ = boundary
+    state["savedEvidence"] = {
+        "parsedDocuments": [{"archiveId": "source-one", "evidenceStage": "approved"}],
+        "_reviewedMarketEvidence": [{"recordKey": "reviewed-one", "reviewStatus": "approved"}],
+    }
+    response = client.post(URL, json={
+        "workflowTrack": "pf",
+        "_chiefPreflightEvidence": {"parsedDocuments": [{"archiveId": "untrusted-doc"}]},
+    })
+    assert response.status_code == 200, response.text
+    assert state["evidenceSeen"] == state["savedEvidence"]
+    count = len(state["receipts"])
+    state["changeEvidenceDuringRun"] = True
+    changed = client.post(URL, json={"workflowTrack": "pf"})
+    assert changed.status_code == 409, changed.text
+    assert len(state["receipts"]) == count
 
 
 def test_hash_receipt_reuses_verified_browser_state_after_input_changes(boundary):

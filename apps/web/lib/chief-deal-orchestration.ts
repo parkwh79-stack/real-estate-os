@@ -11,8 +11,11 @@ export type ChiefPreflightMaterial = {
   requiredFor?: string[];
   acceptableSources?: string[];
   action?: "provide_material" | "review_document";
+  nextActor?: "pod" | "user";
+  lookupStatus?: ChiefPreflightLookupStatus;
   purpose?: string;
   podKeys?: PodKey[];
+  sourceLocators?: ChiefPreflightSourceLocator[];
 };
 
 export type ChiefPreflightAgent = {
@@ -22,6 +25,49 @@ export type ChiefPreflightAgent = {
   round: number;
   reason?: string;
 };
+
+export type ChiefPreflightSourceLocator = {
+  sourceName?: string;
+  documentName?: string;
+  pageNumber?: number | string;
+  sheetName?: string;
+  cell?: string;
+  cellRange?: string;
+};
+
+export type ChiefPreflightCashFlowReview = {
+  status: "replayed";
+  sourceBasis: "captured_workbook_cash_flow";
+  analysisOnly: true;
+  reportEligible: false;
+  periodKind: string | null;
+  calendarStart: string | null;
+  periodCount: number;
+  businessDeclaredTotals: { total_revenue?: number; total_cost?: number };
+  operatingReceiptsKrw: number;
+  operatingPaymentsKrw: number;
+  peakUnfinancedOperatingRequirementKrw: number;
+  peakPeriod: string | null;
+  sourceDocument: { archiveId?: string; originalFileName?: string; originalFileHash: string };
+  requestHash: string;
+  resultHash: string;
+};
+
+export type ChiefPreflightFundingReview = {
+  status: "review_required";
+  comparisonBasis: "captured_workbook_plan_limit_vs_peak_before_all_financing";
+  analysisOnly: true;
+  reportEligible: false;
+  sourceResultHash: string;
+  workbookPlannedPfLimitKrw: number | null;
+  peakLessWorkbookPlannedPfLimitKrw: number | null;
+  scheduledPfDrawKrw: number | null;
+  scheduledPrincipalRepaymentKrw: number | null;
+  scheduledEquityContributionKrw: number | null;
+  unconfirmedItems?: string[];
+};
+
+type ChiefPreflightLookupStatus = "available" | "checked" | "unavailable" | "needs_input" | "failed" | "deferred" | "empty";
 
 export type ChiefPreflightResult = {
   schemaVersion: "realytics-chief-pod-preflight-v1";
@@ -37,16 +83,27 @@ export type ChiefPreflightResult = {
     executionStatus: "completed" | "needs_material" | "failed" | "pending";
     agentExecutions?: ChiefPreflightAgent[];
     statutoryCostReview?: { items: StatutoryCostItem[] };
-    checks: Array<{ key: string; label: string; status: "available" | "missing" | "needs_review" }>;
+    sourceCashFlowReview?: ChiefPreflightCashFlowReview;
+    sourceCashFlowFundingReview?: ChiefPreflightFundingReview;
+    checks: Array<{ key: string; label: string; status: "available" | "missing" | "needs_review"; sourceLocators?: ChiefPreflightSourceLocator[] }>;
   }>;
   materialRequests: ChiefPreflightMaterial[];
   publicLookups: Array<{
     key: string;
     label: string;
-    status: "available" | "checked" | "unavailable" | "needs_input" | "failed" | "deferred" | "empty";
+    status: ChiefPreflightLookupStatus;
+    comparisonBasis?: "stored_project_type" | "approved_workbook" | "registered_workbook";
+    comparisonScope?: "district";
+    segmentResults?: Array<{ assetType: string; status: "checked" | "empty" | "failed" | "deferred"; resultCount: number }>;
+    previewOnly?: boolean;
     checkedCount?: number;
     requestedCount?: number;
     message: string;
+  }>;
+  handoffs?: Array<{
+    handoffType?: string;
+    status?: string;
+    payload?: { fromPod?: PodKey; toPod?: PodKey; analysisOnly?: boolean };
   }>;
   reviewLoop: {
     status: "stable" | "needs_material" | "retry_needed" | "limit_reached";

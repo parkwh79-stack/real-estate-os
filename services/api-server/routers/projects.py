@@ -7643,6 +7643,17 @@ def plan_chief_deal_orchestration(project_id: str, request: Request, input_data:
     return plan
 
 
+def _chief_preflight_evidence(project_id: str, project: Dict[str, Any]) -> Dict[str, Any]:
+    # The project is already scoped by the request. Reuse the same reviewed
+    # repositories as formal Pod execution and leave working inputs untouched.
+    options = _stored_chief_evidence_options(project_id, project, {})
+    return {
+        key: options[key] for key in (
+            "_reviewedMarketEvidence", "marketEvidenceStatus", "parsedDocuments", "permitEvidenceStatus",
+        ) if options.get(key)
+    }
+
+
 @router.post("/{project_id}/chief-orchestration/preflight")
 def preflight_chief_deal_orchestration(
     project_id: str, request: Request, input_data: Dict[str, Any] | None = None,
@@ -7672,6 +7683,8 @@ def preflight_chief_deal_orchestration(
     source = _hydrated_project_source(project_id, {}, authoritative_source=project, include_active_cures=False)
     track = _workflow_track(source, {"workflowTrack": track})
     revision = source_revision(source, track)
+    saved_evidence = _chief_preflight_evidence(project_id, source)
+    source = {**source, "_chiefPreflightEvidence": saved_evidence}
     context = {
         "project_id": project_id, "tenant_id": tenant, "actor_id": actor,
         "workflow_track": track, "engine_version": RUNNER_VERSION, "input_revision": revision,
@@ -7684,7 +7697,8 @@ def preflight_chief_deal_orchestration(
         latest = authoritative_project(project_id, request)
         enforce_project_tenant_scope(request, latest)
         current_source = _hydrated_project_source(project_id, {}, authoritative_source=latest, include_active_cures=False)
-        if source_revision(current_source, track) != revision:
+        if (source_revision(current_source, track) != revision
+                or _chief_preflight_evidence(project_id, current_source) != saved_evidence):
             raise HTTPException(status_code=409, detail="검토 중 자료가 변경됐습니다. 최신 자료로 새 검토를 시작하세요.")
         if result.get("inputRevision") != revision:
             raise HTTPException(status_code=503, detail="검토의 입력 기준을 확인하지 못했습니다. 다시 시도하세요.")

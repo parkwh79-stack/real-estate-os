@@ -83,6 +83,98 @@ test("collection progress shows matched parcels and remaining private evidence",
   await expect(page.getByText("공개 근거는 이번 분석에서만 사용합니다. 공사 견적·대출 약정·최종 승인 자료는 원본 확인이 필요합니다.")).toBeVisible();
 });
 
+test("automatically recovered evidence, Pod retry and user document review stay distinct", async ({ page }) => {
+  const workbook = {
+    status: "replayed", sourceBasis: "captured_workbook_cash_flow", analysisOnly: true, reportEligible: false,
+    periodKind: "calendar_monthly", calendarStart: "2025-03", periodCount: 185,
+    businessDeclaredTotals: { total_revenue: 235_000_000_000, total_cost: 196_000_000_000 },
+    operatingReceiptsKrw: 240_637_734_065, operatingPaymentsKrw: 216_932_077_902,
+    peakUnfinancedOperatingRequirementKrw: 96_126_379_942, peakPeriod: "2025-12",
+    sourceDocument: { originalFileName: "상봉 일반분양 사업수지.xlsx", originalFileHash: "d".repeat(64) },
+    requestHash: "e".repeat(64), resultHash: "f".repeat(64),
+  };
+  const publicRequest = {
+    ...material, itemId: "regulation_data_missing", description: "용도지역 공개 근거를 이어서 확인합니다.",
+    requiredFor: ["land_legal"], nextActor: "pod", lookupStatus: "failed",
+  };
+  const userRequest = {
+    ...material, itemId: "pf_structure_missing", description: "대출조건이 기록된 원본을 대조해 주세요.",
+    requiredFor: ["pf_credit"], nextActor: "user", action: "review_document",
+    sourceLocators: [{ documentName: "대출 조건.xlsx", sheetName: "약정", cellRange: "B7:D12" }],
+  };
+  const state = await mockLoop(page, (index, revision) => {
+    const base = result(revision, index, "retry_needed");
+    return { body: {
+      ...base,
+      pods: base.pods.map((pod) => ({
+        ...pod,
+        ...(["feasibility_cashflow", "pf_credit"].includes(pod.podKey) ? { sourceCashFlowReview: workbook } : {}),
+        ...(pod.podKey === "pf_credit" ? { sourceCashFlowFundingReview: {
+          status: "review_required", comparisonBasis: "captured_workbook_plan_limit_vs_peak_before_all_financing",
+          analysisOnly: true, reportEligible: false, sourceResultHash: index === 0 ? workbook.resultHash : "0".repeat(64),
+          workbookPlannedPfLimitKrw: 80_000_000_000, peakLessWorkbookPlannedPfLimitKrw: 16_126_379_942,
+          scheduledPfDrawKrw: 76_000_000_000, scheduledPrincipalRepaymentKrw: 76_000_000_000,
+          scheduledEquityContributionKrw: 20_000_000_000,
+          unconfirmedItems: ["실제 대출 한도·금리·수수료·만기·상환순위"],
+        } } : {}),
+      })),
+      materialRequests: index === 0 ? [publicRequest, userRequest] : [{ ...publicRequest, nextActor: "user" }, userRequest],
+      reviewLoop: {
+        ...base.reviewLoop,
+        stopReason: "public_lookup_error", canRunAvailablePods: true, canRetryFailed: index === 0,
+      },
+      publicLookups: [
+        { key: "market", status: "checked", label: "국토교통부 실거래가", message: "유형별 거래를 확인했습니다.",
+          comparisonBasis: "registered_workbook", comparisonScope: "district", previewOnly: true, checkedCount: 1, requestedCount: 2,
+          segmentResults: [{ assetType: "apartment", status: "checked", resultCount: 3 },
+            { assetType: "commercial", status: "empty", resultCount: 0 }] },
+        { key: "land_use_planning", status: "failed", label: "용도지역·토지이용계획", message: "공개자료 조회가 지연됐습니다." },
+      ],
+      handoffs: [
+        { handoffType: "preflight_agent_result", status: "accepted",
+          payload: { analysisOnly: true, fromPod: "feasibility_cashflow", toPod: "pf_credit" } },
+        { handoffType: "pod_preflight_evidence", status: "accepted",
+          payload: { analysisOnly: true, fromPod: "land_legal", toPod: "pf_credit" } },
+      ],
+    } };
+  });
+  await page.getByRole("button", { name: "사전 검토 실행", exact: true }).click();
+  const outcome = page.getByRole("region", { name: "자동 검토 결과", exact: true });
+  const cashflow = outcome.getByRole("region", { name: "원본 사업수지 현금흐름", exact: true });
+  await expect(cashflow).toHaveCount(1);
+  await expect(cashflow).toContainText("상봉 일반분양 사업수지.xlsx · 기준월 2025-03 · 185개월");
+  await expect(cashflow).toContainText("235,000,000,000원");
+  await expect(cashflow).toContainText("240,637,734,065원");
+  await expect(cashflow).toContainText("96,126,379,942원");
+  await expect(cashflow).toContainText("부족 시점 2025-12");
+  await expect(cashflow).toContainText("사전 분석용");
+  const funding = outcome.getByRole("region", { name: "원본 PF 계획 대조", exact: true });
+  await expect(funding).toContainText("80,000,000,000원");
+  await expect(funding).toContainText("16,126,379,942원");
+  await expect(funding.getByRole("list", { name: "정식 심사에서 확인할 조달 조건" })).toContainText("실제 대출 한도·금리·수수료·만기·상환순위");
+  await expect(cashflow.getByRole("link", { name: "원본 문서 검토" }))
+    .toHaveAttribute("href", "/project/" + projectId + "/documents/review?track=development");
+  await expect(outcome.getByText("보관 Excel의 상품 유형 기준 · 시군구·유형별 참고 조회")).toBeVisible();
+  await expect(outcome.getByText("국토교통부 실거래가 · 1/2개 유형 · 유형별 거래를 확인했습니다.", { exact: true })).toBeVisible();
+  await expect(outcome.getByText("아파트 · 조회 확인 3건", { exact: true })).toBeVisible();
+  await expect(outcome.getByText("상업·업무시설 · 조회 결과 없음", { exact: true })).toBeVisible();
+  await outcome.getByText("검토 영역 간 결과 전달 1건", { exact: true }).click();
+  await expect(outcome.getByText("사업성·현금흐름 → PF·금융구조 · 검토에 전달")).toBeVisible();
+  await expect(outcome.getByRole("region", { name: "Pod가 이어서 확인할 항목" })).toContainText(publicRequest.description);
+  const next = page.getByRole("region", { name: "다음 할 일", exact: true });
+  await expect(next.getByText(publicRequest.description)).toHaveCount(0);
+  await next.getByText("검토할 항목 1건", { exact: true }).click();
+  await expect(next.getByText(userRequest.description, { exact: true })).toBeVisible();
+  await expect(next.getByText("대출 조건.xlsx · 약정 · B7:D12", { exact: true })).toBeVisible();
+  await next.getByRole("button", { name: "실패한 공개자료 조회 다시 시도", exact: true }).click();
+  await expect(next.getByRole("heading", { name: "필지와 토지 근거 확인" })).toBeVisible();
+  await expect(funding).toHaveCount(0);
+  await expect(next.getByRole("button", { name: "실패한 공개자료 조회 다시 시도", exact: true })).toHaveCount(0);
+  expect(state.bodies[1]).toMatchObject({ workflowTrack: "development", retryFailed: true, previousReview: { receiptId: receipt(0) } });
+  expect(state.formalRuns).toBe(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+});
+
 test("failed preparation does not enable analysis and explicit retry restarts the failed request", async ({ page }) => {
   const state = await mockLoop(page, (index) => index === 0 ? { status: 503, body: { detail: "unavailable" } } : {});
   await page.getByRole("button", { name: "사전 검토 실행", exact: true }).click();

@@ -17,6 +17,7 @@ import {
 } from "../../lib/chief-deal-orchestration";
 import { TRACK_LABELS } from "../../lib/workflow-track";
 import type { ApprovalReadiness, ChiefDealOrchestrationPlan, ChiefReanalysisResult, PodKey } from "./chief-deal-room-map";
+import { ChiefPreflightOutcome, preflightSourceLabels } from "./chief-preflight-outcome";
 import styles from "./chief-deal-room-workspace.module.css";
 
 type PreflightMaterial = ChiefPreflightMaterial;
@@ -31,6 +32,8 @@ const podLabels = {
   pf_credit: { title: "PF·금융구조", description: "대출조건, 담보와 상환", path: "pf-structure", icon: Landmark },
   public_policy: { title: "도시계획·공공성", description: "지구단위계획, 공공 요건", path: "land", icon: FileCheck2 },
 } satisfies Record<PodKey, { title: string; description: string; path: string; icon: typeof MapPin }>;
+
+const preflightPodTitles = Object.fromEntries(Object.entries(podLabels).map(([key, value]) => [key, value.title]));
 
 const nextActions = {
   documents: { title: "심사 자료 올리기", path: "input-package", action: "자료 입력" },
@@ -295,14 +298,19 @@ export function ChiefDealRoomWorkspace({
     run.attempted || run.status === "completed" || run.status === "failed" || run.status === "needs_recalculation"));
   const serverMaterials = plan?.sharedDealStateGraph?.missingInputRegister ?? [];
   const preflightMaterials = preflight?.materialRequests ?? [];
+  const pendingLookups = preflightMaterials.filter((item) => item.nextActor === "pod"
+    && !(item.severity === "blocking" && item.requiredFor?.includes("all_pods")));
+  const pendingLookupIds = new Set(pendingLookups.map((item) => item.itemId));
   const missingById = new Map<string, PreflightMaterial>();
   if (canUsePreflight) {
     for (const item of serverMaterials) {
-      if (item.severity === "blocking" && (hasAnalysis || item.requiredFor?.includes("all_pods"))) {
+      if (!pendingLookupIds.has(item.itemId) && item.severity === "blocking" && (hasAnalysis || item.requiredFor?.includes("all_pods"))) {
         missingById.set(item.itemId, item);
       }
     }
-    for (const item of preflightMaterials) missingById.set(item.itemId, item);
+    for (const item of preflightMaterials) {
+      if (!pendingLookupIds.has(item.itemId)) missingById.set(item.itemId, item);
+    }
   }
   const missing = [...missingById.values()];
   const groups = taskGroups(missing);
@@ -422,6 +430,13 @@ export function ChiefDealRoomWorkspace({
         {plan ? "요청을 완료하지 못했습니다. 저장된 자료와 검토 상태를 다시 확인해 주세요." : "검토 상태를 확인하지 못했습니다. 상태 다시 확인을 눌러 주세요."}
       </p> : null}
 
+      {preflight ? <ChiefPreflightOutcome
+        result={preflight}
+        projectId={projectId}
+        podTitles={preflightPodTitles}
+        pendingLookups={pendingLookups}
+      /> : null}
+
       {preflight ? (
         <details className={styles.panel}>
           <summary className="cursor-pointer px-4 py-4 text-sm font-bold text-re-text sm:px-5">
@@ -434,13 +449,27 @@ export function ChiefDealRoomWorkspace({
               {preflight.pods.map((pod) => {
                 const meta = podLabels[pod.podKey];
                 if (!meta) return null;
+                const agentRuns = pod.agentExecutions ?? [];
+                const agentComplete = agentRuns.filter((agent) => agent.status === "completed").length;
+                const agentFailed = agentRuns.filter((agent) => agent.status === "failed").length;
+                const agentMissing = agentRuns.filter((agent) => agent.status === "needs_material").length;
                 return (
                   <li key={pod.podKey} className="rounded-xl border border-re-border bg-re-subtle px-3 py-2 text-sm">
                     <p className="font-bold text-re-text">{meta.title} <span className="ml-1 font-medium text-re-secondary">{
                       pod.executionStatus === "failed" ? "확인 실패" : pod.executionStatus === "pending" ? "확인 대기" : preflightPodStatus[pod.status]
                     }</span></p>
+                    {agentRuns.length ? <p className="mt-1 text-xs text-re-secondary">
+                      에이전트 {agentRuns.length}회 검토 · 완료 {agentComplete}회
+                      {agentMissing > 0 ? " · 입력 필요 " + agentMissing + "회" : ""}
+                      {agentFailed > 0 ? " · 실패 " + agentFailed + "회" : ""}
+                    </p> : null}
                     <ul className="mt-1 space-y-1 text-xs text-re-secondary">
-                      {pod.checks.map((check) => <li key={check.key}>{check.label} · {preflightCheckStatus[check.status]}</li>)}
+                      {pod.checks.map((check) => {
+                        const sources = preflightSourceLabels(check.sourceLocators);
+                        return <li key={check.key}>{check.label} · {preflightCheckStatus[check.status]}
+                          {sources.length ? <span className="block break-all pl-2">{sources.join(" / ")}</span> : null}
+                        </li>;
+                      })}
                     </ul>
                   </li>
                 );
@@ -451,12 +480,6 @@ export function ChiefDealRoomWorkspace({
               <StatutoryCostEvidence items={statutoryCosts} />
               <ProjectWorkspaceLink projectId={projectId} path="feasibility" className="text-sm font-medium text-blue-700 underline">사업성에서 비용 검토</ProjectWorkspaceLink>
             </div> : null}
-            {preflight.publicLookups.length ? <ul className="mt-3 space-y-1 text-xs text-re-secondary">
-              {preflight.publicLookups.map((lookup) => <li key={lookup.key}>
-                {lookup.label}{lookup.requestedCount ? ` · ${lookup.checkedCount ?? 0}/${lookup.requestedCount}필지` : ""} · {lookup.message}
-              </li>)}
-              <li className="pt-1">공개 근거는 이번 분석에서만 사용합니다. 공사 견적·대출 약정·최종 승인 자료는 원본 확인이 필요합니다.</li>
-            </ul> : null}
           </div>
         </details>
       ) : null}
@@ -494,13 +517,14 @@ export function ChiefDealRoomWorkspace({
                       </div>
                       <details className={styles.accordion}>
                         <summary className="flex cursor-pointer list-none items-center gap-1 text-sm font-medium text-re-secondary">
-                          필요한 자료 {group.items.length}건 <ChevronDown className="h-4 w-4 shrink-0" aria-hidden="true" />
+                          {group.items.every((item) => item.action === "review_document") ? "검토할 항목" : "필요한 자료"} {group.items.length}건 <ChevronDown className="h-4 w-4 shrink-0" aria-hidden="true" />
                         </summary>
                         <ul className="mt-2 space-y-3 text-sm leading-5 text-re-text">
                           {group.items.map((item) => (
                             <li key={item.itemId}>
                               <p>{materialDescription(item.description)}</p>
                               {item.purpose ? <p className="mt-0.5 text-xs text-re-secondary">사용 목적 · {item.purpose}</p> : null}
+                              {preflightSourceLabels(item.sourceLocators).map((label) => <p key={label} className="mt-0.5 break-all text-xs text-re-secondary">{label}</p>)}
                               {item.acceptableSources?.length ? <p className="mt-0.5 text-xs text-re-secondary">예시 자료 · {item.acceptableSources.join(" · ")}</p> : null}
                             </li>
                           ))}

@@ -200,6 +200,52 @@ def test_bound_workbook_draft_is_reviewed_without_promoting_candidate_numbers():
     assert next(row for row in unbound["materialRequests"] if row["itemId"] == "cost_assumption_missing")["action"] == "provide_material"
 
 
+def test_replayed_workbook_links_the_exact_cells_for_remaining_review():
+    source = {
+        "source_documents": [{"archiveId": "book", "originalFileName": "source.xlsx"}],
+        "feasibilityStudyV2Draft": {"raw_import": {
+            "sourceDocument": {"archiveId": "book"},
+            "financialMapping": {"sourceFields": {
+                "total_revenue": {"sourceCell": "Budget!K71"},
+                "total_cost": {"sourceCell": "Budget!K91"},
+                "pf_amount": {"sourceCell": "Loans!D2"},
+            }},
+        }},
+    }
+    requests = [{"itemId": key} for key in (
+        "revenue_assumption_missing", "cost_assumption_missing", "pf_structure_missing",
+    )]
+    review._draft_review_links(source, requests, {"sourceDocument": {"archiveId": "book"}})
+    assert [row["sourceLocators"][0]["cell"] for row in requests] == ["Budget!K71", "Budget!K91", "Loans!D2"]
+    assert all(row["action"] == "review_document" for row in requests)
+    assert "예산 한도" in requests[2]["description"]
+
+
+def test_preflight_agents_reuse_scoped_permits_and_market_records(monkeypatch):
+    saved = {"archiveId": "source-1", "evidenceStage": "approved"}
+    market = [{"recordKey": "case-checked", "reviewStatus": "approved"}]
+    called = {}
+
+    def legal(pid, source, options, persist):
+        assert persist is False
+        called["permit"] = options.get("parsedDocuments")
+        return {"legalReview": LegalReviewAgent().review(source)}
+
+    def market_depth(self, source, marketability, *, options, reviewed_market_evidence):
+        called["market"] = list(reviewed_market_evidence)
+        return {"priceBenchmark": {"status": "available", "subjects": []}}
+
+    monkeypatch.setattr(review, "run_legal_pod_use_case", legal)
+    monkeypatch.setattr(review.MarketProductDepthAgent, "analyze", market_depth)
+    review._execute_agents("deal", "land_legal", {
+        **project(), "_chiefPermitOptions": {"parsedDocuments": [saved]},
+    }, allow_public_lookups=True)
+    review._execute_agents("deal", "market_product", {
+        **project(), "_chiefReviewedMarketEvidence": market,
+    }, allow_public_lookups=False)
+    assert called == {"permit": [saved], "market": market}
+
+
 def test_public_rows_reach_actual_market_agents_before_requests_are_collected(monkeypatch):
     source = project()
     looked_up = []
@@ -420,7 +466,7 @@ def test_previous_runner_version_cannot_reuse_old_public_provenance():
     source = project()
     first = offline(source)
     previous = deepcopy(first["resumeState"])
-    previous["runnerVersion"] = "realytics-chief-preflight-review-v1"
+    previous["runnerVersion"] = "realytics-chief-preflight-review-v4"
     previous["publicState"] = {"patch": {"landEvidence": {"records": [{
         "pnu": PNU, "evidenceType": "cadastral", "sourceName": "old synthetic record",
     }]}}}
@@ -428,7 +474,7 @@ def test_previous_runner_version_cannot_reuse_old_public_provenance():
     assert result["reviewLoop"]["executedCount"] == 6
     assert result["reviewLoop"]["reusedCount"] == 0
     assert result["resumeState"]["publicState"] is None
-    assert result["reviewLoop"]["runnerVersion"] == "realytics-chief-preflight-review-v4"
+    assert result["reviewLoop"]["runnerVersion"] == review.RUNNER_VERSION
 
 
 def test_pnu_identification_does_not_borrow_unverified_same_pnu_document_locator():
@@ -447,3 +493,147 @@ def test_pnu_identification_does_not_borrow_unverified_same_pnu_document_locator
     assert checks._pnu_source_locators(source, confirmed, []) == [{
         "sourceType": "pnu_resolution", "sourceName": "VWorld address API", "reference": PNU,
     }]
+
+
+def _registered_market_workbook():
+    from use_cases.workbook_import_approval import feasibility_study_draft_hash
+
+    source = project()
+    source["project"]["type"] = "unknown"
+    archive = {"archiveId": "market-source", "originalFileHash": "a" * 64, "objectVersion": "version-1"}
+    draft = {
+        "project_id": "deal", "asset_type": "mixed_use",
+        "raw_import": {"sourceDocument": archive},
+        "product_mix": [
+            {"key": "apt-1", "product_name": "Apartments", "asset_type": "apartment"},
+            {"key": "apt-2", "product_name": "Apartments", "asset_type": "apartment"},
+            {"key": "stores", "product_name": "Stores", "asset_type": "commercial"},
+        ],
+    }
+    saved = {"importId": "import-1", "status": "candidate", "draftHash": feasibility_study_draft_hash(draft),
+             "sourceDocumentHashes": [archive["originalFileHash"]]}
+    draft["raw_import"]["candidateImport"] = deepcopy(saved)
+    source["feasibilityStudyV2Draft"] = draft
+    source["_meta"] = {"latestFeasibilityWorkbookCandidateId": saved["importId"], "feasibilityWorkbookCandidates": [saved]}
+    source["source_documents"] = [{**archive, "feasibilityStudyV2DraftHash": saved["draftHash"],
+                                   "documentType": "feasibility_workbook"}]
+    return source
+
+
+def _market_collection(monkeypatch, confirmed=None):
+    if confirmed is None:
+        confirmed = {PNU}
+    monkeypatch.setattr(review, "_confirmed_parcels", lambda *args, **kwargs: (
+        confirmed, {"key": "parcels", "status": "checked", "message": ""},
+    ))
+    monkeypatch.setattr(review, "collect_land_evidence", lambda *args, **kwargs: ([], {}))
+
+    class AvailableConnector:
+        def __init__(self, **kwargs):
+            pass
+        def configured(self):
+            return True
+
+    monkeypatch.setattr(review, "MolitRtmsConnector", AvailableConnector)
+
+
+def _collect_market_preview(source, previous=None, *, retry_failed=False):
+    result = review._collect_public(
+        "deal", source, previous, retry_failed=retry_failed, deadline=review.monotonic() + 20,
+    )
+    market = next(row for row in result["lookups"] if row["key"] == "market")
+    return result, market
+
+
+def _market_row(asset):
+    return {"source": "molit_rtms", "dealKind": "trade", "lawdCd": "11110", "productType": asset,
+            "sourceUrlOrEvidenceId": f"molit_rtms:{asset}:test-1", "pricePerPy": 1_000_000}
+
+
+def test_registered_mixed_workbook_queries_two_bounded_comparison_segments_without_pooling(monkeypatch):
+    _market_collection(monkeypatch)
+    source = _registered_market_workbook()
+    original = deepcopy(source)
+    called = []
+
+    def fetch(*args, **kwargs):
+        called.append(kwargs)
+        return [_market_row(kwargs["asset_type"]), {**_market_row("officetel")}, {
+            **_market_row(kwargs["asset_type"]), "lawdCd": "26110",
+        }], {"status": "ok"}
+
+    monkeypatch.setattr(review, "fetch_project_market_comparables", fetch)
+    result, lookup = _collect_market_preview(source)
+    assert source == original
+    assert lookup["status"] == "checked" and lookup["comparisonBasis"] == "registered_workbook"
+    assert lookup["previewOnly"] and lookup["comparisonScope"] == "district"
+    assert lookup["segmentResults"] == [
+        {"assetType": asset, "status": "checked", "resultCount": 1}
+        for asset in ("apartment", "commercial")
+    ]
+    assert {row["asset_type"] for row in called} == {"apartment", "commercial"}
+    assert sum(len(row["deal_yms"]) for row in called) == 4
+    assert sum(row["max_records"] for row in called) == 12
+    market = result["patch"]["market"]
+    assert "transactionComparables" not in market
+    preview = market["publicComparisonPreview"]
+    assert preview["analysisOnly"] and not preview["reportEligible"]
+    assert set(preview["recordsByAssetType"]) == {"apartment", "commercial"}
+    assert all(len(rows) == 1 for rows in preview["recordsByAssetType"].values())
+
+    _, reused = _collect_market_preview(source, result)
+    assert len(called) == 2 and reused == lookup
+
+
+@pytest.mark.parametrize("condition", [
+    "wrong_archive", "changed_draft", "no_verified_parcel", "two_districts", "conflicting_explicit_type",
+])
+def test_public_lookup_requires_workbook_binding_and_unambiguous_verified_district(monkeypatch, condition):
+    source = _registered_market_workbook()
+    confirmed = {PNU}
+    if condition == "wrong_archive":
+        source["source_documents"][0]["objectVersion"] = "wrong-version"
+    if condition == "changed_draft":
+        source["feasibilityStudyV2Draft"]["product_mix"].pop()
+    if condition == "conflicting_explicit_type":
+        source["project"]["type"] = "officetel"
+    if condition == "no_verified_parcel":
+        confirmed.clear()
+    if condition == "two_districts":
+        other_pnu = "2611010100100020000"
+        source["landLedger"] = {"parcels": [{"pnu": PNU}, {"pnu": other_pnu}]}
+        confirmed.add(other_pnu)
+    _market_collection(monkeypatch, confirmed)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unverified inputs must not drive public lookup")
+
+    monkeypatch.setattr(review, "fetch_project_market_comparables", forbidden)
+    result, lookup = _collect_market_preview(source)
+    assert lookup["status"] == "needs_input"
+    assert "market" not in result["patch"]
+
+
+def test_public_lookup_retries_only_failed_market_segment(monkeypatch):
+    _market_collection(monkeypatch)
+    source = _registered_market_workbook()
+    called = []
+
+    def fetch(*args, **kwargs):
+        asset = kwargs["asset_type"]
+        called.append(asset)
+        if asset == "commercial" and called.count(asset) == 1:
+            return [], {"status": "empty", "perMonth": [{"status": "empty"}, {"status": "error"}]}
+        return [_market_row(asset)], {"status": "ok"}
+
+    monkeypatch.setattr(review, "fetch_project_market_comparables", fetch)
+    first, lookup = _collect_market_preview(source)
+    assert lookup["status"] == "failed"
+    assert lookup["segmentResults"] == [
+        {"assetType": "apartment", "status": "checked", "resultCount": 1},
+        {"assetType": "commercial", "status": "failed", "resultCount": 0},
+    ]
+    second, retried = _collect_market_preview(source, first, retry_failed=True)
+    assert called == ["apartment", "commercial", "commercial"]
+    assert retried["status"] == "checked"
+    assert set(second["patch"]["market"]["publicComparisonPreview"]["recordsByAssetType"]) == {"apartment", "commercial"}

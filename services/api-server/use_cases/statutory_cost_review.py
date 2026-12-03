@@ -126,9 +126,9 @@ def _workbook_subtotal(project: dict[str, Any]) -> dict | None:
         raw = _object(study.get("raw_import"))
         document = _object(raw.get("sourceDocument"))
         if study_key == "feasibilityStudyV2Draft":
-            from use_cases.workbook_input_reconciliation import _registered_source
+            from use_cases.workbook_import_approval import is_registered_workbook_candidate
 
-            if not _registered_source(project, {"sourceDocument": document}):
+            if not is_registered_workbook_candidate(project, document):
                 continue
         profile = raw.get("profile")
         key, sheet, cell, label = _WORKBOOK_SUBTOTAL_CELLS.get(profile, _BONRI_SUBTOTAL_CELL) if isinstance(profile, str) else _BONRI_SUBTOTAL_CELL
