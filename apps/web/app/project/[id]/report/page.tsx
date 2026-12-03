@@ -248,6 +248,8 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
   const [report, setReport] = useState<GeneratedReportResponse | null>(null);
   const [reports, setReports] = useState<SavedReportMetadata[]>([]);
   const [selectedReportId, setSelectedReportId] = useState("");
+  const [latestRunId, setLatestRunId] = useState<string | null>(null);
+  const [reportListsChecked, setReportListsChecked] = useState(false);
   const [latestRun, setLatestRun] = useState<OrchestrationRun | null>(null);
   const [boundRun, setBoundRun] = useState<OrchestrationRun | null>(null);
   const [dealState, setDealState] = useState<DealStateGroups>(EMPTY_GROUPS);
@@ -284,9 +286,11 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
   const boundRunApproval = normalizeApprovalStatus(
     boundRun?.approvalStatus ?? (boundRun?.approval ? "approved" : "not_requested"),
   );
-  const selectedGate = boundRun?.artifacts?.approvalReadinessGate;
+  const boundRunVerified = Boolean(selectedReport?.run_id && boundRun?.run_id === selectedReport.run_id);
+  const selectedGate = boundRunVerified ? boundRun?.artifacts?.approvalReadinessGate : undefined;
   const publicationPdfEnabled = Boolean(
     selectedReport?.run_id
+      && boundRunVerified
       && selectedReport.project_id === projectId
       && report?.report_id === selectedReportId
       && !report?.report?.cashFlowComparisonSnapshot
@@ -294,7 +298,7 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
       && !report?.report?.calculationSnapshots,
   );
   const publicationPdf = usePublicationPdf(
-    projectId, publicationPdfEnabled && !selectingReport ? selectedReportId : null, pdfRevision, selectedReport?.status,
+    projectId, publicationPdfEnabled && !loading && !selectingReport ? selectedReportId : null, pdfRevision, selectedReport?.status,
   );
   const selectedGatePass = publicationPdf.data?.approvalReadinessPass ?? selectedGate?.pass;
   const selectedReportEligibility = !selectedReport
@@ -316,10 +320,17 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
   const publishBlockReason = reportPublishBlockReason(
     selectedReport, boundRun, boundRunApproval, selectedGate, selectedGatePass, publicationPdf.data?.status === "verified",
   );
+  const boundRunActions = [...new Set([
+    ...(selectedGate?.blockers?.map((item) => item.message || item.code || "") ?? []),
+    ...(selectedGate?.requiredActions ?? []),
+  ].filter(Boolean))];
 
   const loadData = useCallback(async (preferredReportId = requestedReportId ?? undefined) => {
     setLoading(true);
     setError(null);
+    setReportListsChecked(false);
+    setLatestRun(null);
+    setBoundRun(null);
     if (preferredReportId !== undefined) {
       setSelectedReportId("");
       setReport(null);
@@ -355,23 +366,27 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
         setError("지정된 보고서를 열 수 없습니다. 저장 보고서 목록에서 검토할 버전을 선택하세요.");
       }
 
-      const latestRunDetail = latestRunSummary
-        ? await fetchOrchestrationRun(projectId, latestRunSummary.run_id)
-        : null;
-      const selectedBoundRun = targetReport?.run_id
-        ? targetReport.run_id === latestRunDetail?.run_id
-          ? latestRunDetail
-          : await fetchOrchestrationRun(projectId, targetReport.run_id)
-        : null;
-      const selectedDetail = targetReport
-        ? await fetchSavedReport(projectId, targetReport.report_id)
-        : null;
+      const latestRunRequest = latestRunSummary
+        ? fetchOrchestrationRun(projectId, latestRunSummary.run_id).catch(() => null)
+        : Promise.resolve(null);
+      const boundRunRequest = targetReport?.run_id
+        ? targetReport.run_id === latestRunSummary?.run_id
+          ? latestRunRequest
+          : fetchOrchestrationRun(projectId, targetReport.run_id).catch(() => null)
+        : Promise.resolve(null);
+      const [latestRunDetail, selectedBoundRun, selectedDetail] = await Promise.all([
+        latestRunRequest,
+        boundRunRequest,
+        targetReport ? fetchSavedReport(projectId, targetReport.report_id, targetReport.run_id) : Promise.resolve(null),
+      ]);
 
       setProject((await projectRes.json()) as ProjectResponse);
       setTemplates(loadedTemplates);
       setSelectedReportId(targetReport?.report_id ?? "");
       setPdfRevision((current) => current + 1);
       setReport(selectedDetail ? generatedResponseFromSavedReport(selectedDetail) : null);
+      setLatestRunId(latestRunSummary?.run_id ?? null);
+      setReportListsChecked(true);
       setLatestRun(latestRunDetail);
       setBoundRun(selectedBoundRun);
       setDealState(recordGroups);
@@ -419,10 +434,11 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
     setSelectingReport(true);
     setError(null);
     setMessage(null);
+    setBoundRun(null);
     try {
       const [detail, selectedBoundRun] = await Promise.all([
-        fetchSavedReport(projectId, reportId),
-        metadata.run_id ? fetchOrchestrationRun(projectId, metadata.run_id) : Promise.resolve(null),
+        fetchSavedReport(projectId, reportId, metadata.run_id),
+        metadata.run_id ? fetchOrchestrationRun(projectId, metadata.run_id).catch(() => null) : Promise.resolve(null),
       ]);
       setSelectedReportId(reportId);
       setPdfRevision((current) => current + 1);
@@ -470,7 +486,7 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
       <header className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
         <div className="flex items-start gap-3">
           <Link
-            href={`/project/${projectId}`}
+            href={projectWorkspaceHref(projectId, "", track)}
             className="mt-1 inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
             aria-label="프로젝트로 돌아가기"
           >
@@ -566,8 +582,8 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
             </div>
           ) : (
             <div className="mt-4 rounded-lg border border-dashed border-slate-300 p-5 text-center dark:border-slate-700">
-              <p className="text-sm font-bold text-slate-700 dark:text-slate-200">저장된 보고서가 없습니다.</p>
-              <p className="mt-1 text-xs text-slate-500">아래에서 분석용 초안을 먼저 생성하세요.</p>
+              <p className="text-sm font-bold text-slate-700 dark:text-slate-200">{reportListsChecked ? "저장된 보고서가 없습니다." : "저장 보고서 목록을 확인하지 못했습니다."}</p>
+              <p className="mt-1 text-xs leading-5 text-slate-500">{reportListsChecked ? "정식 보고서는 자료 사전 검토 후 PF 심사를 실행해 준비하세요. 분석용 초안은 아래에서 생성할 수 있습니다." : "새로고침해 원장 상태를 확인한 뒤 검토할 보고서를 선택하세요."}</p>
             </div>
           )}
         </div>
@@ -590,40 +606,46 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
                 <span className="font-mono text-[11px] text-slate-500">{latestRun.run_id}</span>
               </div>
             ) : (
-              <p className="mt-2 text-sm font-semibold text-slate-500">실행된 PF Review가 없습니다.</p>
+              <p className="mt-2 text-sm font-semibold text-slate-500">{loading ? "PF 심사 이력을 확인 중입니다." : !reportListsChecked ? "PF 심사 이력을 확인하지 못했습니다. 보고서 상태를 새로고침해 주세요." : latestRunId ? "최신 PF 심사 상세를 불러오지 못했습니다. 선택 보고서의 결합된 실행을 별도로 확인합니다." : "실행된 PF Review가 없습니다."}</p>
             )}
           </div>
 
           {selectedReport?.run_id ? (
             <div className="mt-3 rounded-lg border border-slate-200 p-4 dark:border-slate-700">
               <p className="text-xs font-bold text-slate-500">선택 보고서에 결합된 PF Review</p>
-              <div className="mt-2 flex flex-wrap gap-2">
+              {boundRunVerified ? <div className="mt-2 flex flex-wrap gap-2">
                 <ExecutionStatusBadge status={normalizeExecutionStatus(boundRun?.status)} />
                 <ApprovalStatusBadge status={boundRunApproval} />
                 <ReportEligibilityBadge
                   status={selectedReport.status === "published" ? "eligible" : selectedGatePass === true ? "analysis_only" : "blocked"}
                 />
-              </div>
-              <p className="mt-2 text-xs leading-5 text-slate-500">
+              </div> : <p role="status" className="mt-2 text-sm font-semibold text-amber-800 dark:text-amber-200">결합된 PF 심사 상세를 확인하지 못했습니다. 저장 보고서는 열 수 있지만 PDF 검증과 최종 발행은 잠겨 있습니다.</p>}
+              {boundRunVerified ? <p className="mt-2 text-xs leading-5 text-slate-500">
                 승인 준비도 {selectedGatePass === true ? "통과" : "미통과"}
                 {selectedGatePass !== true && typeof selectedGate?.summary?.blockingIssueCount === "number"
                   ? ` · 차단 ${selectedGate.summary.blockingIssueCount}건`
                   : ""}
-              </p>
+              </p> : null}
+              {selectedGatePass !== true && boundRunActions.length ? <ul aria-label="결합된 PF 심사 보완 항목" className="mt-3 list-disc space-y-1 pl-4 text-xs leading-5 text-amber-800 dark:text-amber-200">
+                {boundRunActions.slice(0, 4).map((action) => <li key={action}>{action}</li>)}
+              </ul> : null}
+              <Link href={{ pathname: projectWorkspaceHref(projectId, "orchestration"), query: { runId: selectedReport.run_id, ...(track ? { track } : {}) } }}
+                className="mt-3 inline-block text-xs font-bold text-blue-700 hover:underline dark:text-blue-300">
+                PF 심사 승인 열기
+              </Link>
+              <p className="mt-1 text-xs leading-5 text-slate-500">이 보고서에 결합된 실행의 자료·근거와 보완 항목을 확인합니다. 수정한 자료는 새 PF 심사에 반영되며 기존 보고서는 유지됩니다.</p>
             </div>
           ) : (
             <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-4 text-xs leading-5 text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
-              수동 생성 보고서는 PF Review 실행에 결합되지 않은 분석 전용 초안입니다. 내보낸 파일도 최종 승인 자료로 사용할 수 없습니다.
+              <p>{selectedReport ? "수동 생성 보고서는 PF Review 실행에 결합되지 않은 분석 전용 초안입니다. 내보낸 파일도 최종 승인 자료로 사용할 수 없습니다." : "정식 보고서를 준비하려면 자료 사전 검토에서 필요한 원본과 보완 항목을 확인한 뒤 PF 심사를 시작하세요."}</p>
+              <div className="mt-3 flex flex-wrap gap-x-4 gap-y-2 font-bold">
+                <Link href={projectWorkspaceHref(projectId, "chief-orchestration", track)} className="text-blue-700 hover:underline dark:text-blue-300">자료 사전 검토 열기</Link>
+                <Link href={projectWorkspaceHref(projectId, "orchestration", track)} className="text-blue-700 hover:underline dark:text-blue-300">{reportListsChecked && !latestRunId ? "첫 PF 심사 시작" : "PF 심사 실행·승인 열기"}</Link>
+              </div>
             </div>
           )}
 
           {publicationPdfEnabled ? <PublicationPdfPanel pdf={publicationPdf} disabled={loading || selectingReport || publishing} /> : null}
-          {selectedReport?.status === "draft" && selectedReport.run_id && publicationPdf.data?.status === "verified"
-            && (boundRunApproval !== "approved" || selectedGatePass !== true)
-            ? <Link href={{ pathname: projectWorkspaceHref(projectId, "orchestration"), query: { runId: selectedReport.run_id, ...(track ? { track } : {}) } }}
-                className="mt-3 inline-block text-xs font-bold text-blue-700 hover:underline dark:text-blue-300">
-                PF 심사 승인 열기
-              </Link> : null}
           <button
             type="button"
             onClick={publishReport}
@@ -1035,13 +1057,18 @@ function sortRuns(items: OrchestrationSummary[]) {
     );
 }
 
-async function fetchSavedReport(projectId: string, reportId: string): Promise<SavedReportDetail> {
+async function fetchSavedReport(projectId: string, reportId: string, expectedRunId?: string | null): Promise<SavedReportDetail> {
   const response = await fetch(`${apiBase}/projects/${projectId}/reports/${reportId}`, {
     cache: "no-store",
     headers: authHeaders("web"),
   });
   if (!response.ok) throw new Error(await responseError(response));
-  return (await response.json()) as SavedReportDetail;
+  const detail = (await response.json()) as SavedReportDetail | null;
+  if (!detail || detail.report_id !== reportId || (detail.project_id && detail.project_id !== projectId)
+    || (detail.run_id ?? null) !== (expectedRunId ?? null)) {
+    throw new Error("선택한 보고서의 저장 버전과 PF 심사 연결을 확인하지 못했습니다.");
+  }
+  return detail;
 }
 
 async function fetchOrchestrationRun(projectId: string, runId: string): Promise<OrchestrationRun> {
@@ -1050,7 +1077,9 @@ async function fetchOrchestrationRun(projectId: string, runId: string): Promise<
     headers: authHeaders("web"),
   });
   if (!response.ok) throw new Error(await responseError(response));
-  return (await response.json()) as OrchestrationRun;
+  const run = (await response.json()) as OrchestrationRun | null;
+  if (!run || run.run_id !== runId) throw new Error("요청한 PF 심사 실행의 상세를 확인하지 못했습니다.");
+  return run;
 }
 
 function generatedResponseFromSavedReport(detail: SavedReportDetail): GeneratedReportResponse {

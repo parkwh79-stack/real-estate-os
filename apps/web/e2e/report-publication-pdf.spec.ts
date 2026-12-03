@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 test("reviewer inspects the stored PDF bytes, clears step-up, and downloads the same official export", async ({ page }) => {
   test.setTimeout(90_000);
@@ -290,4 +290,144 @@ test("the publication links keep the linked versions when a newer run and report
   await expect(page.getByText(/지정된 PF 심사 실행을 열 수 없습니다/)).toBeVisible();
   expect(openedReports).not.toContain(newReport);
   expect(openedReports).not.toContain("unavailable");
+});
+
+async function mockReportRecovery(page: Page) {
+  const projectId = "publication-recovery";
+  const reportId = "pinned-report";
+  const runId = "pinned-run";
+  const state = {
+    empty: false,
+    listUnavailable: false,
+    latestUnavailable: false,
+    boundMode: "available" as "available" | "unavailable" | "mismatched",
+    gatePass: true,
+    pdfStatus: "verified",
+    pdfReads: 0,
+    writes: [] as string[],
+  };
+  const metadata = () => [
+    { report_id: reportId, project_id: projectId, run_id: runId, status: "draft", version: 2, created_at: "2026-12-02T01:00:00Z" },
+    { report_id: "manual-report", project_id: projectId, status: "draft", version: 1 },
+  ];
+  const run = (id: string) => ({
+    run_id: id, status: "completed_with_warnings", approvalStatus: "approved",
+    artifacts: { approvalReadinessGate: {
+      pass: state.gatePass,
+      blockers: state.gatePass ? [] : [{ code: "LAND_ACQUISITION_READY", message: "토지 매매계약서의 매매대금 근거가 필요합니다." }],
+      requiredActions: state.gatePass ? [] : ["원본 계약서의 페이지를 확인한 뒤 토지 매입 근거를 보완하세요."],
+    } },
+  });
+  await page.route("**/api/backend/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname.replace(/\/$/, "");
+    if (request.method() !== "GET") state.writes.push(path);
+    let body: unknown = {};
+    if (path.endsWith("/auth/me")) body = {
+      authenticated: true,
+      user: { userId: "reviewer", role: "reviewer", status: "active", tenantId: "synthetic" },
+      session: { userId: "reviewer", tenantId: "synthetic" },
+      permissions: ["project:read", "project:review", "report:export"],
+    };
+    else if (path.endsWith("/workspace/context")) body = { projectId, projectMemory: { projectName: "보고서 재개 검증" }, pageData: {} };
+    else if (path.endsWith("/report-templates")) body = { templates: [] };
+    else if (path.endsWith("/deal-state-records")) body = { records: [] };
+    else if (path.endsWith("/cash-flow/comparison")) body = { availableRuns: [], comparisonHash: "a".repeat(64), selection: null };
+    else if (path.endsWith("/orchestrations")) {
+      if (state.listUnavailable) return void await route.fulfill({ status: 503, json: { detail: "심사 이력 조회 실패" } });
+      body = state.empty ? [] : [
+        { run_id: "newer-run", started_at: "2026-12-03T01:00:00Z" },
+        { run_id: runId, started_at: "2026-12-02T01:00:00Z" },
+      ];
+    } else if (path.endsWith("/orchestrations/newer-run")) {
+      if (state.latestUnavailable) return void await route.fulfill({ status: 503, json: { detail: "최신 실행 상세 조회 실패" } });
+      body = run("newer-run");
+    } else if (path.endsWith("/orchestrations/" + runId)) {
+      if (state.boundMode === "unavailable") return void await route.fulfill({ status: 503, json: { detail: "결합 실행 상세 조회 실패" } });
+      body = run(state.boundMode === "mismatched" ? "newer-run" : runId);
+    } else if (path.endsWith("/reports")) body = state.empty ? [] : metadata();
+    else if (path.endsWith("/reports/" + reportId + "/publication-pdf")) {
+      state.pdfReads += 1;
+      body = { status: state.pdfStatus, exportId: "pinned-pdf", pdfSha256: "a".repeat(64), approvalReadinessPass: state.gatePass };
+    } else if (path.endsWith("/reports/" + reportId) || path.endsWith("/reports/manual-report")) {
+      body = { ...metadata()[path.endsWith("/manual-report") ? 1 : 0], report_markdown: "# 선택한 PF 보고서 원문", report: { title: "저장 보고서", sectionOrder: [], sections: {} } };
+    }
+    await route.fulfill({ json: body });
+  });
+  return { projectId, reportId, runId, state };
+}
+
+test("a new report workspace offers source preflight and a first PF review without generating a draft", async ({ page }) => {
+  const { projectId, state } = await mockReportRecovery(page);
+  state.empty = true;
+  await page.goto(`/project/${projectId}/report?track=pf`, { waitUntil: "domcontentloaded" });
+  await expect(page.getByText("저장된 보고서가 없습니다.", { exact: true })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByRole("link", { name: "자료 사전 검토 열기", exact: true })).toHaveAttribute("href", `/project/${projectId}/chief-orchestration?track=pf`);
+  await expect(page.getByRole("link", { name: "첫 PF 심사 시작", exact: true })).toHaveAttribute("href", `/project/${projectId}/orchestration?track=pf`);
+  await expect(page.getByRole("button", { name: "최종 발행", exact: true })).toBeDisabled();
+  expect(state.writes).toEqual([]);
+});
+
+test("an unavailable latest run preserves the selected report and exposes its own source blockers before PDF review", async ({ page }) => {
+  const { projectId, reportId, runId, state } = await mockReportRecovery(page);
+  state.latestUnavailable = true;
+  state.gatePass = false;
+  state.pdfStatus = "not_prepared";
+  await page.goto(`/project/${projectId}/report?reportId=${reportId}&track=pf`, { waitUntil: "domcontentloaded" });
+  await expect(page.getByLabel("검토할 보고서 버전")).toHaveValue(reportId, { timeout: 60_000 });
+  await expect(page.getByText("# 선택한 PF 보고서 원문", { exact: true })).toBeVisible();
+  await expect(page.getByText(/최신 PF 심사 상세를 불러오지 못했습니다/)).toBeVisible();
+  await expect(page.getByRole("list", { name: "결합된 PF 심사 보완 항목" })).toContainText("토지 매매계약서의 매매대금 근거가 필요합니다.");
+  await expect(page.getByRole("list", { name: "결합된 PF 심사 보완 항목" })).toContainText("원본 계약서의 페이지");
+  await expect(page.getByRole("link", { name: "PF 심사 승인 열기", exact: true })).toHaveAttribute("href", `/project/${projectId}/orchestration?runId=${runId}&track=pf`);
+  await expect(page.getByRole("region", { name: "발행 PDF 검증" })).toContainText("검토용 PDF 준비 전");
+  await expect(page.getByRole("button", { name: "최종 발행", exact: true })).toBeDisabled();
+  state.gatePass = true;
+  state.pdfStatus = "verified";
+  await page.getByRole("button", { name: "PDF 상태 새로고침", exact: true }).click();
+  await expect(page.getByRole("region", { name: "발행 PDF 검증" })).toContainText("PDF 검증 완료");
+  await expect(page.getByRole("list", { name: "결합된 PF 심사 보완 항목" })).toHaveCount(0);
+  expect(state.writes).toEqual([]);
+});
+
+for (const boundMode of ["unavailable", "mismatched"] as const) {
+  test(`a ${boundMode} bound run cannot inherit another run or previous PDF authority on refresh or selection`, async ({ page }) => {
+    const { projectId, reportId, runId, state } = await mockReportRecovery(page);
+    await page.goto(`/project/${projectId}/report?reportId=${reportId}&track=pf`, { waitUntil: "domcontentloaded" });
+    const versions = page.getByLabel("검토할 보고서 버전");
+    const publish = page.getByRole("button", { name: "최종 발행", exact: true });
+    const panel = page.getByRole("region", { name: "발행 PDF 검증" });
+    await expect(publish).toBeEnabled({ timeout: 60_000 });
+    const pdfReads = state.pdfReads;
+    state.boundMode = boundMode;
+    await page.getByRole("button", { name: "보고서 상태 새로고침", exact: true }).click();
+    await expect(versions).toHaveValue(reportId);
+    await expect(page.getByRole("status")).toContainText("결합된 PF 심사 상세를 확인하지 못했습니다.");
+    await expect(page.getByText("# 선택한 PF 보고서 원문", { exact: true })).toBeVisible();
+    await expect(panel).toHaveCount(0);
+    await expect(publish).toBeDisabled();
+    await expect(page.getByRole("link", { name: "PF 심사 승인 열기", exact: true })).toHaveAttribute("href", `/project/${projectId}/orchestration?runId=${runId}&track=pf`);
+    expect(state.pdfReads).toBe(pdfReads);
+    await versions.selectOption("manual-report");
+    await expect(versions).toHaveValue("manual-report");
+    await versions.selectOption(reportId);
+    await expect(versions).toHaveValue(reportId);
+    await expect(page.getByRole("status")).toContainText("결합된 PF 심사 상세를 확인하지 못했습니다.");
+    await expect(panel).toHaveCount(0);
+    await expect(publish).toBeDisabled();
+    expect(state.pdfReads).toBe(pdfReads);
+    expect(state.writes).toEqual([]);
+  });
+}
+
+test("a failed mandatory PF run listing is unavailable rather than a confirmed first-review state", async ({ page }) => {
+  const { projectId, state } = await mockReportRecovery(page);
+  state.listUnavailable = true;
+  await page.goto(`/project/${projectId}/report?track=pf`, { waitUntil: "domcontentloaded" });
+  await expect(page.getByText("저장 보고서 목록을 확인하지 못했습니다.", { exact: true })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText("실행된 PF Review가 없습니다.", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "첫 PF 심사 시작", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "PF 심사 실행·승인 열기", exact: true })).toHaveAttribute("href", `/project/${projectId}/orchestration?track=pf`);
+  await expect(page.getByRole("button", { name: "최종 발행", exact: true })).toBeDisabled();
+  expect(state.writes).toEqual([]);
 });

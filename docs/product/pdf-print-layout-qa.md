@@ -1,6 +1,6 @@
 # PDF Print Layout QA
 
-Updated: 2026-12-02
+Updated: 2026-12-03
 
 ## Scope
 
@@ -119,6 +119,12 @@ This presentation leaves the sealed report body and the saved result unchanged.
 서버 프로젝트 입력을 고정한다. 요청자와 테넌트는 인증된 실행 주체에서 기록한다.
 운영에서는 자료 접수와 정식 실행을 각각 진행한다. 법률 검토, 약정 대조, PDF 검토 및
 독립 승인 기준은 발행 단계에서 확인한다.
+
+보고서 화면에서 저장된 PF 실행이 없는 경우 자료 준비와 첫 심사 화면을 연다.
+보고서에 PF 실행이 연결돼 있으면 PDF 검증 전에도 그 실행의 심사 화면을 열고
+서버가 반환한 준비도 차단 항목을 확인할 수 있다. 해당 실행 상세를 불러오지 못하면
+선택 보고서는 계속 읽을 수 있고 재조회할 수 있다. 보고서에 연결된 실행을 확인한
+경우에 발행용 PDF 검증과 정식 발행 상태를 다룬다.
 
 ### 3. Automated validation
 
