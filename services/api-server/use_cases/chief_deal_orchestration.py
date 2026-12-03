@@ -1608,7 +1608,7 @@ def _execute_pod_artifact(
                 },
                 executor=lambda: MarketProductDepthAgent().analyze(
                     project_data, artifact["marketabilityAnalysis"], options=options,
-                    reviewed_market_evidence=options.get("_reviewedMarketEvidence"),
+                    reviewed_market_evidence=options.get("_reviewedMarketEvidence") or (),
                 ),
                 output_schema_name="MarketProductDepthAnalysis",
             )
