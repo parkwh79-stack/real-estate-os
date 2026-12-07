@@ -19,10 +19,29 @@ test("사업수지 화면에서 운영 부족과 Excel 차이를 확인하고 �
         monthlyCashFlow: [{ period: "M0", endingCash: 200_000_000 }] },
       }] : model === "dated_financing" && stored ? [stored] : [] };
     } else if (url.pathname.endsWith("/workbook-reconciliation")) {
-      body = { status: "differences", sourceDocument: { originalFileName: "대사 예시.xlsx" },
+      body = { status: "differences", sourceDocument: { archiveId: "a".repeat(64), originalFileName: "대사 예시.xlsx" },
         rows: [{ key: "total_cost", label: "총사업비", workbookValue: 100, workingValue: 120, differenceWon: 20,
           sourceCell: "수지!A1", sourceUnit: "원", unit: "KRW", status: "different", nextAction: "변경 사유를 확인하세요." }],
-        periodComparison: { message: "기간 대응 확인이 필요합니다." } };
+        periodComparison: { message: "기간 대응 확인이 필요합니다." },
+        collectionBasisReview: {
+          status: "group_reconciled", baseMonth: "2025-03", lastMonth: "2040-07", periodCount: 185,
+          operatingReceiptsKrw: 100_000_000, housingCollectionsByTypeAvailable: false,
+          groups: [
+            { key: "private_housing", label: "민간 공동주택", sourceCell: "현금흐름!123행", amountKrw: 100_000_000,
+              firstReceiptMonth: "2025-03", lastReceiptMonth: "2025-03",
+              monthlyReceipts: [{ month: "2025-03", amountKrw: 100_000_000, sourceCell: "현금흐름!J123" }] },
+          ],
+          housingTypes: [{ key: "housing_84", label: "84㎡", unitCount: 10, declaredPlanRevenueKrw: 120_000_000, sourceCell: "개요!H25" }],
+          nextAction: "승인 분양가를 반영하려면 주택형별 월 수금 자료를 확인하세요.",
+        },
+        capturedCostReconciliation: { items: [{
+          key: "school_site_charge", label: "학교용지부담금", status: "scheduled", rows: [{
+            sourceRow: 187, sourceLabel: "학교용지부담금", sourceLocator: { sheetName: "현금흐름", cell: "G187" },
+            declaredTotalKrw: 10_000_000, scheduledPaymentKrw: 10_000_000, scheduledRefundKrw: 0,
+            transactions: [{ calendarMonth: "2026-03", kind: "scheduled_payment", amountKrw: 10_000_000,
+              sourceLocator: { sheetName: "현금흐름", cell: "V187" } }],
+          }],
+        }] } };
     } else if (url.pathname.endsWith("/feasibility/model-review")) {
       const inputSnapshot = route.request().postDataJSON() as Record<string, unknown>;
       expect(inputSnapshot.model).toBe("dated_financing");
@@ -41,6 +60,24 @@ test("사업수지 화면에서 운영 부족과 Excel 차이를 확인하고 �
   await page.getByRole("button", { name: "최신 입력 대사" }).click();
   await expect(page.getByRole("row", { name: /총사업비/ })).toContainText("수지!A1");
   await expect(page.getByRole("row", { name: /총사업비/ })).toContainText("20원");
+  const receipts = page.getByRole("region", { name: "원본 월별 수금 대사" });
+  await expect(receipts).toContainText("2025-03 ~ 2040-07 · 185개월");
+  await expect(receipts).toContainText("수입 항목별 대사 확인");
+  await expect(receipts).toContainText("주택형별 월 수금 자료를 확인하세요.");
+  await expect(page.getByRole("link", { name: "대사 예시.xlsx" })).toHaveAttribute(
+    "href", "/project/model-demo/documents/review?archiveId=" + "a".repeat(64),
+  );
+  await expect(receipts.getByText("현금흐름!J123", { exact: true })).toBeHidden();
+  await receipts.getByText("월별 수금 1개월", { exact: true }).click();
+  await expect(receipts.getByText("현금흐름!J123", { exact: true })).toBeVisible();
+  await receipts.getByText("주택형별 원본 사업계획 금액", { exact: true }).click();
+  await expect(receipts).toContainText("120,000,000원");
+  await expect.poll(() => receipts.evaluate((panel) => panel.scrollWidth <= panel.clientWidth)).toBe(true);
+  const costs = page.getByRole("region", { name: "원본 부담금·법정 비용" });
+  await expect(costs).toContainText("학교용지부담금");
+  await expect(costs).toContainText("원본 계획 지출 확인");
+  await costs.getByText("계획 지급 10,000,000원", { exact: true }).click();
+  await expect(costs.getByText("현금흐름!V187", { exact: true })).toBeVisible();
   await page.getByText("날짜별 금융과 임대·회수 검토", { exact: true }).click();
   await page.getByRole("button", { name: "합성 예시 입력" }).click();
   await page.getByRole("textbox", { name: "입력 근거와 검토 사유" }).fill("만기 상환 검토");

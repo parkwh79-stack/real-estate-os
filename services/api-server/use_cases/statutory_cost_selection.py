@@ -5,13 +5,16 @@ from math import isclose, isfinite
 import re
 from typing import Annotated, Any, Literal
 
+from openpyxl.utils import get_column_letter
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from agents.cash_flow_engine import cash_flow_cost_schedule_for_review
 from agents.cash_flow_mapper import statutory_cost_key_from_label
+from agents.sangbong_workbook_cash_flow import PROFILE_VERSION, SCALE, SHEET_NAME
 from core.cash_flow_periods import period_basis, require_monthly_financing_period
 from core.schedule import schedule_event_map, schedule_month_indices
-from use_cases.cash_flow import CASH_FLOW_REQUEST_TYPE, _external_candidate_request
+from domains.feasibility.numeric import excel_round_int, to_decimal
+from use_cases.cash_flow import CASH_FLOW_REQUEST_TYPE, _external_candidate_request, execute_cash_flow_request_use_case
 from use_cases.cash_flow_dependencies import financial_input_hash
 from use_cases.school_site_law_basis import SchoolSiteEvent, SchoolSiteLawSelection, resolve_school_site_law_basis
 from use_cases.statutory_cost_review import STATUTORY_COST_CATALOG
@@ -166,6 +169,156 @@ def _calendar_month_number(value: Any) -> int | None:
     except ValueError:
         return None
     return day.year * 12 + day.month - 1
+
+
+_CAPTURED_COST_LABELS = {
+    "school_site_charge": ("학교용지부담금", "학교용지분담금"),
+    "building_artwork": ("건축물미술작품", "미술작품설치", "예술장식품비"),
+    "wide_area_transport_charge": ("광역교통시설부담금",),
+    "overcrowding_charge": ("과밀부담금",),
+}
+_CAPTURED_COST_DISPLAY = {
+    **STATUTORY_COST_CATALOG,
+    "wide_area_transport_charge": "광역교통시설부담금",
+    "overcrowding_charge": "과밀부담금",
+}
+_BUNDLED_COST_LABELS = {"제세공과금", "각종부담금", "인허가부담금"}
+_CAPTURED_TRANSACTION_KEY = re.compile(r"row_([0-9]{1,3})_(.+)")
+
+
+def _defined_captured_cost_rows(source_review: dict, locator: dict[str, str]) -> dict[int, dict]:
+    definitions = source_review.get("rowDefinitions")
+    if not isinstance(definitions, list) or len(definitions) > 240:
+        return {}
+    rows = {}
+    for entry in definitions:
+        if not isinstance(entry, dict) or entry.get("kind") != "cash_out":
+            continue
+        index, label = entry.get("row"), entry.get("label")
+        if (type(index) is not int or not 1 <= index <= 240 or not isinstance(label, str)
+                or not label.strip() or entry.get("sourceCell") != f"B{index}:G{index}" or index in rows):
+            return {}
+        declared = entry.get("declaredTotal")
+        if not isinstance(declared, dict) or declared.get("cell") != f"G{index}":
+            return {}
+        raw_amount = declared.get("rawValue")
+        amount = (
+            excel_round_int(to_decimal(raw_amount) * SCALE)
+            if type(raw_amount) in (int, float) and abs(raw_amount) < 9_000_000_000 else None
+        )
+        rows[index] = {
+            "sourceRow": index, "sourceLabel": label, "sourceLocator": {**locator, "cell": f"B{index}:G{index}"},
+            "declaredTotalKrw": amount, "declaredTotalLocator": {**locator, "cell": f"G{index}"},
+            "scheduledPaymentKrw": 0, "scheduledRefundKrw": 0, "transactions": [],
+        }
+    return rows
+
+
+def captured_statutory_cost_reconciliation(
+    request_snapshot: dict, source_review: dict, *, replay_result: dict | None = None,
+) -> dict | None:
+    """Locate budgeted charges in an archived, validated Sangbong general-sale replay.
+
+    The caller supplies raw review data from the same registered workbook draft.
+    A supplied replay must be freshly executed by the server for that draft.
+    This projection never adopts a notice or treats saved budget dates as due dates.
+    """
+    capture = request_snapshot.get("capturedWorkbookCashFlow")
+    if (not isinstance(capture, dict) or capture.get("sourceProfile") != "sangbong-sale-feasibility"
+            or not isinstance(source_review, dict) or source_review.get("schemaVersion") != PROFILE_VERSION
+            or source_review.get("sourceSheet") != SHEET_NAME or source_review.get("variant") != "sale"
+            or source_review.get("sourceUnit") != "KRW_MILLION"
+            or not isinstance(capture.get("periodChecks"), list)
+            or source_review.get("periodChecks") != capture["periodChecks"]):
+        return None
+    if replay_result is None:
+        try:
+            replay_result = execute_cash_flow_request_use_case(request_snapshot)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return None
+    archive_id = capture.get("originalFileHash")
+    basis = replay_result.get("periodBasis") or {}
+    provenance = (replay_result.get("scheduleProvenance") or {}).get("costSchedule") or {}
+    monthly, periods = replay_result.get("monthlyCashFlow"), basis.get("periods")
+    if (replay_result.get("sourceBasis") != "captured_workbook_cash_flow"
+            or provenance.get("sourceFileHash") != archive_id or replay_result.get("reportEligible") is not False
+            or basis.get("kind") != "calendar_monthly" or not isinstance(periods, list)
+            or not isinstance(monthly, list) or not 1 <= len(monthly) == len(periods) <= 240
+            or len(capture["periodChecks"]) != len(periods)):
+        return None
+    base_month = basis.get("calendarStart")
+    first = _calendar_month_number(base_month)
+    if first is None or len(base_month) != 7:
+        return None
+    locator = {"archiveId": archive_id, "sheetName": SHEET_NAME}
+    definitions = _defined_captured_cost_rows(source_review, locator)
+    if not definitions:
+        return None
+    for index, (row, period) in enumerate(zip(monthly, periods, strict=True)):
+        if not isinstance(row, dict) or not isinstance(period, dict):
+            return None
+        column = get_column_letter(index + 10)
+        date_locator = period.get("sourceLocator") or {}
+        month = row.get("period")
+        if (_calendar_month_number(month) != first + index or month != period.get("label")
+                or len(month) != 7 or row.get("monthIndex") != index or not isinstance(date_locator, dict)
+                or date_locator.get("sheet") != SHEET_NAME
+                or date_locator.get("cell") != f"{column}8"):
+            return None
+        for kind, entries, counter in (
+            ("scheduled_payment", row["cashOut"]["sourceBreakdown"], "scheduledPaymentKrw"),
+            ("scheduled_refund", row["cashIn"]["salesCollection"], "scheduledRefundKrw"),
+        ):
+            for name, value in entries.items():
+                if not (match := _CAPTURED_TRANSACTION_KEY.fullmatch(name)):
+                    continue
+                definition = definitions.get(int(match[1]))
+                if definition is None:
+                    if kind == "scheduled_payment":
+                        return None
+                    continue
+                if (definition["sourceLabel"] != match[2] or type(value) not in (int, float)
+                        or not 0 <= value < 9_000_000_000_000_000 or value != int(value)):
+                    return None
+                definition[counter] += int(value)
+                definition["transactions"].append({
+                    "monthIndex": index, "calendarMonth": month, "kind": kind, "amountKrw": int(value),
+                    "sourceLocator": {**locator, "cell": f"{column}{definition['sourceRow']}"},
+                })
+    items, bundled = [], []
+    for definition in definitions.values():
+        amount = definition["scheduledPaymentKrw"] - definition["scheduledRefundKrw"]
+        declared = definition["declaredTotalKrw"]
+        if declared is None:
+            status, difference = "declared_total_missing", None
+        else:
+            difference = amount - declared
+            rounding_bound = (len(definition["transactions"]) + 2) // 2
+            status = "matched" if difference == 0 else (
+                "within_rounding_bound" if abs(difference) <= rounding_bound else "different"
+            )
+        definition.update(netScheduledKrw=amount, differenceKrw=difference, reconciliationStatus=status)
+        definition["transactions"] = [entry for entry in definition["transactions"] if entry["amountKrw"] != 0]
+        if "".join(definition["sourceLabel"].rsplit(" · ", 1)[-1].split()) in _BUNDLED_COST_LABELS:
+            bundled.append({key: value for key, value in definition.items() if key != "transactions"})
+    for key, aliases in _CAPTURED_COST_LABELS.items():
+        rows = [row for row in definitions.values()
+                if any(alias in "".join(row["sourceLabel"].split()) for alias in aliases)]
+        if not rows:
+            status = "not_identified"
+        elif len(rows) != 1 or "".join(rows[0]["sourceLabel"].rsplit(" · ", 1)[-1].split()) not in aliases:
+            status = "bundled_or_ambiguous"
+        elif rows[0]["scheduledPaymentKrw"]:
+            status = "scheduled"
+        elif rows[0]["scheduledRefundKrw"]:
+            status = "refunds_only"
+        else:
+            status = "no_scheduled_payment"
+        items.append({"key": key, "label": _CAPTURED_COST_DISPLAY[key], "status": status, "rows": rows})
+    return {
+        "analysisOnly": True, "reportEligible": False, "sourceFileHash": archive_id, "sourceSheet": SHEET_NAME,
+        "calendarBaseMonth": base_month, "periodCount": len(monthly), "items": items, "bundledCostRows": bundled,
+    }
 
 
 def statutory_cost_calendar_base_month(snapshot: dict) -> str | None:

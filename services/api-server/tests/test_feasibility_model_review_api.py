@@ -277,3 +277,21 @@ def test_permit_schedule_applies_same_evidence_dates_to_both_draw_dates(draw_rev
     assert client.post(MODEL_REVIEW, json=payload).status_code == 422
     assert client.post(MODEL_REVIEW, json={**payload, "model": "rental_exit"}).status_code == 422
     assert len(saved) == 1
+
+
+@pytest.mark.parametrize("role,allowed", [("analyst", True), ("viewer", False)])
+def test_workbook_monthly_capture_respects_evidence_read_permission(normalized_cash_flow, monkeypatch, role, allowed):
+    from use_cases import workbook_input_reconciliation
+
+    _authority, _events, client, saved = normalized_cash_flow
+
+    def reconcile(project, *, include_source_cash_flow):
+        assert project["id"] == "p"
+        return {"sourceDetailsAllowed": include_source_cash_flow}
+
+    monkeypatch.setattr(workbook_input_reconciliation, "reconcile_workbook_inputs", reconcile)
+    result = client.get("/projects/p/feasibility-input/workbook-reconciliation", headers={"x-test-role": role})
+    assert result.status_code == 200, result.text
+    assert result.json() == {"sourceDetailsAllowed": allowed}
+    assert result.headers["cache-control"] == "private, no-store"
+    assert saved == []

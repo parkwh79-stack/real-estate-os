@@ -212,3 +212,71 @@ def test_working_input_changes_do_not_reuse_older_registered_source_plan():
     assert request["sourcesAndUses"]["revenue"]["totalSalesRevenue"] == 200
     with pytest.raises(ValueError, match="서버에 등록된 동일 원본"):
         build_cash_flow_request_use_case(project, original_request)
+
+
+
+def _statutory_cost_workbook_snapshot(school_label="제세공과금 · 학교용지부담금"):
+    from agents.sangbong_workbook_cash_flow import PROFILE_VERSION, SHEET_NAME
+
+    study = _captured_study()
+    first, second = study["monthly_cash_flow"]
+    first["cash_out"] = {f"row_187_{school_label}": 13, "row_151_공사비 계": 67}
+    second["cash_in"] = {f"row_187_{school_label}": 1, "net_sale": 89}
+    basis = study["raw_import"]["cashFlowPeriodBasis"]
+    basis["calendarStart"] = "2025-01"
+    for column, period in zip(("J", "K"), basis["periods"], strict=True):
+        period["sourceLocator"] = {"sheet": SHEET_NAME, "cell": f"{column}8"}
+    review = study["raw_import"]["cashFlowReview"]
+    review.update(schemaVersion=PROFILE_VERSION, sourceSheet=SHEET_NAME, variant="sale", sourceUnit="KRW_MILLION")
+    review["rowDefinitions"] = [
+        {"kind": "cash_out", "row": row, "label": label, "sourceCell": f"B{row}:G{row}",
+         "declaredTotal": {"cell": f"G{row}", "rawValue": amount}}
+        for row, label, amount in ((151, "공사비 계", 0.000067), (187, school_label, 0.000012), (191, "과밀부담금", 0))
+    ]
+    study["raw_import"]["sourceFinancialInputHash"] = captured_study_financial_binding(study)
+    return build_cash_flow_run_request_from_feasibility_study(study), review
+
+
+def test_captured_school_charge_displays_payment_and_reversal_at_exact_source_cells():
+    from use_cases.statutory_cost_selection import captured_statutory_cost_reconciliation
+
+    request, source_review = _statutory_cost_workbook_snapshot()
+    original = deepcopy((request, source_review))
+    reconciliation = captured_statutory_cost_reconciliation(request, source_review)
+    assert (request, source_review) == original
+    assert reconciliation["analysisOnly"] is True and reconciliation["reportEligible"] is False
+    assert reconciliation["calendarBaseMonth"] == "2025-01" and reconciliation["periodCount"] == 2
+    items = {item["key"]: item for item in reconciliation["items"]}
+    school_charge, = items["school_site_charge"]["rows"]
+    assert items["school_site_charge"]["status"] == "scheduled"
+    assert school_charge["declaredTotalKrw"] == school_charge["netScheduledKrw"] == 12
+    assert school_charge["scheduledPaymentKrw"] == 13 and school_charge["scheduledRefundKrw"] == 1
+    assert school_charge["declaredTotalLocator"]["cell"] == "G187"
+    assert school_charge["reconciliationStatus"] == "matched"
+    assert [(transaction["calendarMonth"], transaction["kind"], transaction["sourceLocator"]["cell"])
+            for transaction in school_charge["transactions"]] == [
+        ("2025-01", "scheduled_payment", "J187"), ("2025-02", "scheduled_refund", "K187"),
+    ]
+    assert items["overcrowding_charge"]["status"] == "no_scheduled_payment"
+    assert items["overcrowding_charge"]["rows"][0]["declaredTotalKrw"] == 0
+    assert len(items["overcrowding_charge"]["rows"][0]["transactions"]) == 0
+    assert items["building_artwork"]["status"] == "not_identified"
+
+
+def test_captured_bundled_charge_keeps_proof_without_assigning_a_standalone_amount():
+    from use_cases.statutory_cost_selection import captured_statutory_cost_reconciliation
+
+    request, source_review = _statutory_cost_workbook_snapshot("제세공과금 · 학교용지부담금 포함 기타부담금")
+    result = captured_statutory_cost_reconciliation(request, source_review, replay_result=run_cash_flow_engine(request))
+    school = next(item for item in result["items"] if item["key"] == "school_site_charge")
+    assert school["status"] == "bundled_or_ambiguous"
+    assert school["rows"][0]["scheduledPaymentKrw"] == 13
+
+
+def test_malformed_or_mutated_capture_never_produces_a_cost_reconciliation():
+    from use_cases.statutory_cost_selection import captured_statutory_cost_reconciliation
+
+    request, source_review = _statutory_cost_workbook_snapshot()
+    assert captured_statutory_cost_reconciliation(request, {**source_review, "rowDefinitions": [{}]}) is None
+    request["capturedWorkbookCashFlow"]["rows"][0]["cash_out"]["row_151_공사비 계"] += 1
+    assert captured_statutory_cost_reconciliation(request, source_review) is None

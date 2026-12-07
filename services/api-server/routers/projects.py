@@ -3459,13 +3459,16 @@ def calculate_feasibility(project_id: str, input_data: Dict[str, Any]):
 
 
 @router.get("/{project_id}/feasibility-input/workbook-reconciliation")
-def get_workbook_input_reconciliation(project_id: str, request: Request):
+def get_workbook_input_reconciliation(project_id: str, request: Request, response: Response):
     from use_cases.workbook_input_reconciliation import reconcile_workbook_inputs
 
-    authorize_request(request, "project:read")
+    authorization = authorize_request(request, "project:read")
     project = authoritative_project(project_id, request)
     enforce_project_tenant_scope(request, project)
-    return reconcile_workbook_inputs(project)
+    response.headers["Cache-Control"] = "private, no-store"
+    return reconcile_workbook_inputs(
+        project, include_source_cash_flow="evidence:read" in authorization.get("permissions", []),
+    )
 
 
 @router.get("/{project_id}/feasibility/draw-condition-sources")

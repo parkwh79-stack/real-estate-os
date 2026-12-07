@@ -1,12 +1,18 @@
 """Compare a project's archived workbook mapping with reviewed working inputs."""
 
 from copy import deepcopy
+from datetime import date
 import math
+import re
 from typing import Any
+
+from agents.cash_flow_mapper import build_cash_flow_run_request_from_feasibility_study
+from agents.sangbong_workbook_cash_flow import SHEET_NAME
 
 from core.schedule import schedule_month_indices
 from use_cases.cash_flow import build_cash_flow_request_use_case, execute_cash_flow_request_use_case
 from use_cases.feasibility_workbook_llm import FEASIBILITY_INPUT_KEYS, feasibility_review_state
+from use_cases.statutory_cost_selection import captured_statutory_cost_reconciliation
 from use_cases.workbook_import_approval import is_registered_workbook_candidate
 
 
@@ -163,7 +169,106 @@ def _period_comparison(project: dict, working: dict | None) -> dict:
     return {"status": status, "workbook": source, "working": working, "message": message}
 
 
-def reconcile_workbook_inputs(project: dict) -> dict:
+_RECEIPT_GROUPS = {
+    "private_housing": ("공동주택 분양대금", (123,)),
+    "housing_options": ("공동주택 발코니 옵션", (124,)),
+    "public_housing": ("공공주택 매각대금", (128,)),
+    "commercial": ("상업시설 매각대금", (130,)),
+    "interest": ("중도금 이자 등 수입", (132, 133, 134, 135)),
+}
+
+
+def _source_cash_flow_reviews(draft: dict) -> tuple[dict, dict | None]:
+    """Audit monthly operating receipt groups without inferring a unit's payment timing."""
+    result = {
+        "status": "needs_review", "baseMonth": None, "lastMonth": None, "periodCount": None,
+        "groups": [], "housingTypes": [], "operatingReceiptsKrw": None,
+        "housingCollectionsByTypeAvailable": False,
+        "nextAction": "원본의 달력·거래·검산 기록을 확인한 뒤 월별 수금 근거를 다시 조회하세요.",
+    }
+    cost_review = None
+    try:
+        request = build_cash_flow_run_request_from_feasibility_study(draft)
+        if not request.get("capturedWorkbookCashFlow"):
+            return result, cost_review
+        replay = execute_cash_flow_request_use_case(request)
+        periods = request["periodBasis"]["periods"]
+        rows = replay["monthlyCashFlow"]
+        cells = [period["sourceLocator"] for period in periods]
+        if any(not isinstance(cell, dict) for cell in cells):
+            return result, cost_review
+        columns = [re.fullmatch(r"([A-Z]{1,3})8", cell.get("cell") or "") for cell in cells]
+        first = date.fromisoformat(rows[0]["period"] + "-01")
+        for index, (period, cell, column) in enumerate(zip(rows, cells, columns, strict=True)):
+            month = date.fromisoformat(period["period"] + "-01")
+            if (not column or cell.get("sheet") != SHEET_NAME or period["monthIndex"] != index
+                    or (month.year - first.year) * 12 + month.month - first.month != index):
+                return result, cost_review
+    except (ValueError, KeyError, TypeError):
+        return result, cost_review
+    raw_import = draft.get("raw_import") or {}
+    cost_review = captured_statutory_cost_reconciliation(
+        request, raw_import.get("cashFlowReview"), replay_result=replay,
+    )
+    column_names = [column.group(1) for column in columns]
+    group_by_row = {row: key for key, (_, source_rows) in _RECEIPT_GROUPS.items() for row in source_rows}
+    labels = dict(_RECEIPT_GROUPS)
+    receipts = {}
+    for row, column in zip(rows, column_names, strict=True):
+        monthly = {}
+        for name, value in row["cashIn"]["salesCollection"].items():
+            match = re.fullmatch(r"row_(\d{1,3})_(.+)", name)
+            amount = _amount(value)
+            if not match or amount is None or amount < 0:
+                return result, cost_review
+            if amount == 0:
+                continue
+            row_number = int(match[1])
+            key = group_by_row.get(row_number, f"other_{row_number}")
+            labels.setdefault(key, (f"기타 영업유입 · {match[2]}", (row_number,)))
+            detail = monthly.setdefault(key, {"month": row["period"], "amountKrw": 0, "cells": []})
+            detail["amountKrw"] += amount
+            detail["cells"].append(f"{column}{row_number}")
+        for key, detail in monthly.items():
+            cells_text = ", ".join(detail.pop("cells"))
+            receipts.setdefault(key, []).append({**detail, "sourceCell": f"{SHEET_NAME}!{cells_text}"})
+    groups = []
+    for key, (label, source_rows) in labels.items():
+        monthly = receipts.get(key)
+        if not monthly:
+            continue
+        ranges = ", ".join(f"{column_names[0]}{number}:{column_names[-1]}{number}" for number in source_rows)
+        groups.append({"key": key, "label": label, "sourceCell": f"{SHEET_NAME}!{ranges}",
+                       "amountKrw": sum(item["amountKrw"] for item in monthly),
+                       "firstReceiptMonth": monthly[0]["month"], "lastReceiptMonth": monthly[-1]["month"],
+                       "monthlyReceipts": monthly})
+    total = sum(group["amountKrw"] for group in groups)
+    if not groups or total != _amount(replay["summary"]["totalRevenue"]):
+        return result, cost_review
+    mappings = raw_import.get("productRevenueMappings") or {}
+    housing = []
+    for product in draft.get("product_mix") or []:
+        key = product.get("key")
+        if key not in {f"source_product_{row}" for row in range(25, 30)}:
+            continue
+        mapping = mappings.get(key) or {}
+        value = _amount(mapping.get("value"))
+        units = _amount(product.get("unit_count"))
+        source_cells = mapping.get("sourceCells")
+        if not (value is not None and value == _amount(product.get("revenue")) and units and units > 0
+                and isinstance(source_cells, list) and source_cells
+                and all(isinstance(cell, str) and cell for cell in source_cells)):
+            continue
+        housing.append({"key": key, "label": product["product_name"], "unitCount": units,
+                        "declaredPlanRevenueKrw": value, "sourceCell": ", ".join(source_cells)})
+    return {
+        **result, "status": "group_reconciled", "baseMonth": rows[0]["period"], "lastMonth": rows[-1]["period"],
+        "periodCount": len(rows), "groups": groups, "housingTypes": housing, "operatingReceiptsKrw": total,
+        "nextAction": "공동주택 월별 수금은 전체 합계입니다. 분양가를 반영하려면 주택형별 계약금·중도금·잔금의 월별 근거를 연결하세요.",
+    }, cost_review
+
+
+def reconcile_workbook_inputs(project: dict, *, include_source_cash_flow: bool = True) -> dict:
     """Use only the authorized project's registered draft and its saved inputs."""
     report = {"schemaVersion": _SCHEMA, "analysisOnly": True, "reportEligible": False,
               "status": "source_unavailable", "sourceDocument": None, "profile": None, "mappingVersion": None,
@@ -185,4 +290,9 @@ def reconcile_workbook_inputs(project: dict) -> dict:
     report.update(status=status, sourceDocument=mapping["sourceDocument"], profile=mapping["profile"],
                   mappingVersion=mapping["schemaVersion"], reviewHash=state["reviewHash"], rows=rows,
                   periodComparison=_period_comparison(project, working_axis), calculationComparison=comparison)
+    if include_source_cash_flow:
+        collection, costs = _source_cash_flow_reviews(project["feasibilityStudyV2Draft"])
+        report["collectionBasisReview"] = collection
+        if costs is not None:
+            report["capturedCostReconciliation"] = costs
     return report

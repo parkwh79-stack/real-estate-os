@@ -4,8 +4,13 @@ from copy import deepcopy
 
 import pytest
 
+from agents.cash_flow_mapper import captured_study_financial_binding
+from test_sangbong_cash_flow_revenue import _captured_study
 from test_sangbong_financial_review import Repository, source
-from use_cases.workbook_import_approval import persist_feasibility_workbook_candidate_use_case
+from use_cases.workbook_import_approval import (
+    feasibility_study_draft_hash,
+    persist_feasibility_workbook_candidate_use_case,
+)
 from use_cases.workbook_input_reconciliation import reconcile_workbook_inputs
 
 
@@ -128,3 +133,67 @@ def test_detailed_loans_are_not_computed_as_aggregate_budget_inputs(project):
     result = reconcile_workbook_inputs(project)
     assert result["status"] == "matched"
     assert result["calculationComparison"]["status"] == "unavailable"
+
+
+def _attach_monthly_source(project, *, unverifiable_month=False):
+    original = project["feasibilityStudyV2Draft"]
+    draft = _captured_study()
+    draft["project_id"] = original["project_id"]
+    raw = draft["raw_import"]
+    summary = original["raw_import"]
+    raw.update(sourceDocument=deepcopy(summary["sourceDocument"]),
+               financialMapping=deepcopy(summary["financialMapping"]),
+               candidateImport=deepcopy(summary["candidateImport"]),
+               productRevenueMappings={"source_product_25": {
+                   "value": 100, "sourceCells": ["1. 사업수지!K23", "1. 사업수지!K29"],
+               }})
+    draft["monthly_cash_flow"][0]["cash_in"] = {"row_162_매입세액 환입": 5}
+    draft["monthly_cash_flow"][1]["cash_in"] = {"row_123_공동주택": 80, "row_124_공동주택옵션": 10}
+    draft["product_mix"] = [{"key": "source_product_25", "asset_type": "apartment",
+                             "unit_count": 2, "product_name": "민간주택 59㎡", "revenue": 100}]
+    for column, period in zip(("J", "K"), raw["cashFlowPeriodBasis"]["periods"], strict=True):
+        period["sourceLocator"] = {"sheet": "2. 캐쉬_분양률100%", "cell": column + "8"}
+    if unverifiable_month:
+        draft["monthly_cash_flow"][1]["period"] = "2025-03"
+        raw["cashFlowPeriodBasis"]["periods"][1]["label"] = "2025-03"
+    raw["sourceFinancialInputHash"] = captured_study_financial_binding(draft)
+    digest = feasibility_study_draft_hash(draft)
+    raw["candidateImport"]["draftHash"] = digest
+    project["_meta"]["feasibilityWorkbookCandidates"][0]["draftHash"] = digest
+    project["source_documents"][0]["feasibilityStudyV2DraftHash"] = digest
+    project["feasibilityStudyV2Draft"] = draft
+
+
+def test_calendar_receipt_groups_show_original_cash_only_and_distinguish_type_budget(project):
+    _attach_monthly_source(project)
+    before = deepcopy(project)
+    audit = reconcile_workbook_inputs(project)["collectionBasisReview"]
+    assert project == before
+    assert audit["status"] == "group_reconciled"
+    assert audit["housingCollectionsByTypeAvailable"] is False
+    assert (audit["baseMonth"], audit["lastMonth"], audit["periodCount"]) == ("2025-01", "2025-02", 2)
+    groups = {group["key"]: group for group in audit["groups"]}
+    assert audit["operatingReceiptsKrw"] == 95
+    assert [groups[key]["amountKrw"] for key in ("private_housing", "housing_options", "other_162")] == [80, 10, 5]
+    assert groups["private_housing"]["monthlyReceipts"] == [{
+        "month": "2025-02", "amountKrw": 80, "sourceCell": "2. 캐쉬_분양률100%!K123",
+    }]
+    assert audit["housingTypes"] == [{
+        "key": "source_product_25", "label": "민간주택 59㎡", "unitCount": 2, "declaredPlanRevenueKrw": 100,
+        "sourceCell": "1. 사업수지!K23, 1. 사업수지!K29",
+    }]
+
+
+def test_collection_audit_does_not_fill_a_missing_calendar_month(project):
+    _attach_monthly_source(project, unverifiable_month=True)
+    audit = reconcile_workbook_inputs(project)["collectionBasisReview"]
+    assert audit["status"] == "needs_review"
+    assert audit["operatingReceiptsKrw"] is None and audit["groups"] == []
+
+
+def test_project_readers_keep_budget_summary_without_monthly_source_evidence(project):
+    _attach_monthly_source(project)
+    review = reconcile_workbook_inputs(project, include_source_cash_flow=False)
+    assert review["rows"]
+    assert "collectionBasisReview" not in review
+    assert "capturedCostReconciliation" not in review
