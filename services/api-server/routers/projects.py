@@ -43,7 +43,7 @@ from core.cash_flow_periods import require_stress_calendar_period
 from core.financial_input_validation import FinancialInputError
 from schemas.report import ReportCashFlowBasis, ReportCalculationSelection
 from use_cases.report_calculation_basis import (
-    CALCULATION_SLOTS, calculation_choice, freeze_cash_flow_basis, freeze_calculation_basis,
+    CALCULATION_SLOTS, calculation_choice, freeze_cash_flow_basis, freeze_calculation_basis, verify_cash_flow_basis,
 )
 from use_cases.stored_permit_evidence import resolve_stored_permit_documents
 from use_cases.land_legal_preview import (
@@ -4419,6 +4419,42 @@ def get_project_cashflow_export_eligibility(
     return {"anchorCalculationRunId": anchor_calculation_run_id, "scopes": scopes}
 
 
+def _integrated_statement_for_run(project_id: str, project: dict, request: Request, run: dict,
+                                  *, allow_archived_detail: bool, periods: list[dict] | None = None):
+    from use_cases.integrated_feasibility_statement import build_integrated_feasibility_statement
+
+    content = None
+    inputs = run.get("inputSnapshot") or {}
+    result = run.get("resultSnapshot") or {}
+    if allow_archived_detail and result.get("sourceBasis") == "captured_workbook_cash_flow":
+        from zipfile import BadZipFile
+
+        from parsing_platform.adapters import MAX_SOURCE_BYTES, inspect_office_container_safety
+
+        capture = inputs.get("capturedWorkbookCashFlow") or {}
+        archive_id = capture.get("originalFileHash")
+        if isinstance(archive_id, str) and re.fullmatch(r"[0-9a-f]{64}", archive_id):
+            try:
+                archive_repository = upload_archive_repository()
+                view = get_source_document_view_metadata_use_case(
+                    project_source_document_read_repository(project_id, project), archive_repository, project_id, archive_id,
+                )
+                if (view and view.get("archiveId") == archive_id
+                        and (storage_backend() not in {"postgres", "postgresql"}
+                             or view.get("archiveTenantId") == tenant_id_from_request(request))
+                        and 0 < view.get("fileSizeBytes", 0) <= MAX_SOURCE_BYTES
+                        and view["document"].get("documentType") == "feasibility_workbook"
+                        and view["document"].get("storageLifecycleStatus") == "active"
+                        and view["document"].get("malwareScanStatus") == "clean"):
+                    candidate = require_full_view_content(archive_repository, view)
+                    if inspect_office_container_safety(candidate)[0]:
+                        content = candidate
+            except (HTTPException, BadZipFile, OSError, ValueError):
+                # Keep the immutable saved-plan totals available when source detail cannot be read.
+                pass
+    return build_integrated_feasibility_statement(run, archived_workbook=content, periods=periods)
+
+
 @router.get("/{project_id}/cashflow-export-package")
 def get_project_cashflow_export_package(
     project_id: str,
@@ -4435,6 +4471,14 @@ def get_project_cashflow_export_package(
         project_id, request, scope=scope, purpose=purpose, anchor_id=anchor_calculation_run_id,
     )
     policy = _cashflow_export_policy(project_id, request, runs_by_engine, purpose)
+    editable = editable_cashflow_inputs(anchor) if scope == "editable_cashflow" else None
+    if editable is not None:
+        statement = _integrated_statement_for_run(
+            project_id, project, request, anchor, periods=editable["periods"],
+            allow_archived_detail="evidence:read" in authorization.get("permissions", []),
+        )
+        if statement is not None:
+            editable["integratedStatement"] = statement
     record_sensitive_project_event(
         request,
         event_type="cashflow_export_package_read",
@@ -4465,7 +4509,7 @@ def get_project_cashflow_export_package(
         "missingEngineKeys": [],
         "ineligibleEngineKeys": [],
         "runs": runs_by_engine,
-        **({"editableInputs": editable_cashflow_inputs(anchor)} if scope == "editable_cashflow" else {}),
+        **({"editableInputs": editable} if editable is not None else {}),
     }
 
 
@@ -6372,6 +6416,10 @@ def generate_report(project_id: str, request: Request, input_data: Dict[str, Any
         input_data,
         cash_flow_run=cash_flow_run,
         calculation_runs=calculation_runs,
+        integrated_feasibility_statement=_integrated_statement_for_run(
+            project_id, project, request, cash_flow_run,
+            allow_archived_detail="evidence:read" in authorization.get("permissions", []),
+        ) if cash_flow_run is not None else None,
     )
     structured_report = result["generated"]["structuredReport"]
     md_report = result["generated"]["reportMarkdown"]
@@ -6445,15 +6493,32 @@ def get_report_calculation_bases(
 
 
 @router.get("/{project_id}/reports/{report_id}")
-def get_report(project_id: str, report_id: str, request: Request):
+def get_report(project_id: str, report_id: str, request: Request, response: Response):
     project = authoritative_project(project_id, request)
-    authorize_request(request, "project:read")
+    authorization = authorize_request(request, "project:read")
     enforce_project_tenant_scope(request, project)
     repo = report_repository(request)
     record = repo.get(project_id, report_id)
     if not record:
         raise HTTPException(status_code=404, detail="Report not found")
+    statement = None
+    body = record.get("report") or {}
+    if (record.get("status") == "draft" and isinstance(body, dict)
+            and "integratedFeasibilityStatement" not in body
+            and isinstance(body.get("cashFlowCalculationSnapshot"), dict)):
+        tenant = tenant_id_from_request(request) if storage_backend() in {"postgres", "postgresql"} else None
+        try:
+            verify_cash_flow_basis(body, project_id=project_id, tenant_id=tenant)
+        except (ValueError, TypeError, KeyError):
+            pass
+        else:
+            statement = _integrated_statement_for_run(
+                project_id, project, request, body["cashFlowCalculationSnapshot"],
+                allow_archived_detail="evidence:read" in authorization.get("permissions", []),
+            )
+    response.headers["Cache-Control"] = "private, no-store"
     return {
+        **({"integratedFeasibilityStatement": statement} if statement is not None else {}),
         **repo.metadata(record),
         "report": record.get("report"),
         "report_markdown": record.get("report_markdown"),
@@ -6805,7 +6870,10 @@ def _formal_pf_project_source(
 ) -> Dict[str, Any]:
     """Freeze the normalized, server-owned project basis for a persisted PF run."""
     from pydantic import ValidationError
-    from use_cases.formal_pf_cash_flow import FORMAL_PF_CASH_FLOW_BASIS_KEY, freeze_formal_cash_flow_basis
+    from use_cases.formal_pf_cash_flow import (
+        FORMAL_PF_CASH_FLOW_BASIS_KEY, FORMAL_PF_INTEGRATED_STATEMENT_KEY, freeze_formal_cash_flow_basis,
+    )
+    from use_cases.integrated_feasibility_statement import build_integrated_feasibility_statement
 
     selection = input_data.get("cashFlowBasis")
     normalized_storage = storage_backend() in {"postgres", "postgresql"}
@@ -6817,8 +6885,8 @@ def _formal_pf_project_source(
             })
         input_data = {}
     source = _hydrated_project_source(project_id, input_data, authoritative_source)
-    if FORMAL_PF_CASH_FLOW_BASIS_KEY in source:
-        source = {key: value for key, value in source.items() if key != FORMAL_PF_CASH_FLOW_BASIS_KEY}
+    source = {key: value for key, value in source.items()
+              if key not in {FORMAL_PF_CASH_FLOW_BASIS_KEY, FORMAL_PF_INTEGRATED_STATEMENT_KEY}}
     if selection is None:
         return source
     try:
@@ -6844,7 +6912,11 @@ def _formal_pf_project_source(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except CalculationRunRepositoryError as exc:
         raise HTTPException(status_code=503, detail={"error": "calculation_run_authority_unavailable"}) from exc
-    return {**source, FORMAL_PF_CASH_FLOW_BASIS_KEY: frozen}
+    statement = build_integrated_feasibility_statement(rows[0])
+    return {
+        **source, FORMAL_PF_CASH_FLOW_BASIS_KEY: frozen,
+        **({FORMAL_PF_INTEGRATED_STATEMENT_KEY: statement} if statement is not None else {}),
+    }
 
 
 def _formal_pf_route_options(

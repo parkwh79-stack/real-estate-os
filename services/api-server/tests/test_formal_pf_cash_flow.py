@@ -13,11 +13,12 @@ from test_consensus_agent_reexecution import _OPTIONS, _source
 from use_cases.approved_workbook_authority import GOVERNED_WORKBOOK_CORE_FIELDS
 from use_cases.cash_flow_dependencies import financial_input_hash
 from use_cases.formal_pf_cash_flow import (
-    FORMAL_PF_CASH_FLOW_BASIS_KEY,
+    FORMAL_PF_CASH_FLOW_BASIS_KEY, FORMAL_PF_INTEGRATED_STATEMENT_KEY,
     approved_cash_flow_basis,
     cash_flow_choice,
     freeze_formal_cash_flow_basis,
 )
+from use_cases.integrated_feasibility_statement import build_integrated_feasibility_statement
 from use_cases.report_pdf_publication import check_report_run_lineage
 
 
@@ -159,6 +160,10 @@ def test_formal_review_recalculates_and_exports_on_one_basis(selected_calculatio
         project, record, selection, project_id=project["project"]["id"], tenant_id=_OPTIONS["tenantId"],
     )
     project[FORMAL_PF_CASH_FLOW_BASIS_KEY] = basis
+    statement = build_integrated_feasibility_statement(record)
+    assert statement is not None
+    assert statement["financialInputHash"] == basis["effectiveInputHash"]
+    project[FORMAL_PF_INTEGRATED_STATEMENT_KEY] = statement
     run = OrchestrationAgent().run_pf_review(project["project"]["id"], project, _OPTIONS)
     assert not run["errors"], run["errors"]
     assert len(run["steps"]) == len(PF_REVIEW_STEPS)
@@ -200,7 +205,15 @@ def test_formal_review_recalculates_and_exports_on_one_basis(selected_calculatio
         **run["artifacts"]["phase11Report"], "report_id": "pf-report", "version": 1, "run_id": run["run_id"],
     }
     assert stored_report["report"]["sections"]["summaryCashFlow"]["calculationRunId"] == record["calculationRunId"]
+    assert artifacts["integratedFeasibilityStatement"] == statement
+    assert stored_report["report"]["integratedFeasibilityStatement"] == statement
+    assert "통합 사업수지" in stored_report["report_markdown"]
     check_report_run_lineage(stored_report, run)
+    changed_run = deepcopy(run)
+    changed_report = {**stored_report, **changed_run["artifacts"]["phase11Report"]}
+    changed_report["report"]["integratedFeasibilityStatement"]["sections"][0]["total"]["amountWon"] = 1
+    with pytest.raises(ReportPublicationConflict, match="통합 사업수지"):
+        check_report_run_lineage(changed_report, changed_run)
     # Even matching copies of a changed PDF source cannot hide a cash-flow mismatch.
     stored_report["report"]["sections"]["summaryCashFlow"]["rows"][0]["endingCash"] += 1
     with pytest.raises(ReportPublicationConflict, match="현금흐름"):

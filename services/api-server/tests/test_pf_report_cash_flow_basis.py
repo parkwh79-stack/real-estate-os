@@ -1,6 +1,10 @@
 """An explicitly selected run remains the CF report basis after working data changes."""
 from copy import deepcopy
+from io import BytesIO
 import json
+from zipfile import ZipFile
+
+import fitz
 
 import pytest
 from fastapi import HTTPException
@@ -49,6 +53,13 @@ def test_selected_run_saved_reopened_and_exported_without_current_project_merge(
     report, rid = created["report"], created["report_id"]
     assert report["cashFlowCalculationSnapshot"] == run
     assert report["cashFlowCalculationSnapshotHash"] == content_hash(run)
+    statement = report["integratedFeasibilityStatement"]
+    assert statement["calculationRunId"] == run["calculationRunId"]
+    assert statement["financialInputHash"] == run["financialInputHash"]
+    assert statement["basis"] == "calculation_budget"
+    assert report["integratedFeasibilityStatementHash"] == content_hash(statement)
+    amounts = {section["key"]: section["total"]["amountWon"] for section in statement["sections"]}
+    assert amounts == {"revenue": 1000, "cost": 600, "profit": 400}
     cf = report["sections"]["summaryCashFlow"]
     assert cf["summary"] == run["resultSnapshot"]["summary"]
     assert cf["rows"] == run["resultSnapshot"]["monthlyCashFlow"]
@@ -73,10 +84,44 @@ def test_selected_run_saved_reopened_and_exported_without_current_project_merge(
         if fmt in {"markdown", "html"}:
             assert run["calculationRunId"] in download.text
             assert "단가 검토용 가정" in download.text
+            assert "통합 사업수지" in download.text
         if fmt == "pdf":
-            assert download.content.startswith(b"%PDF-")
+            with fitz.open(stream=download.content, filetype="pdf") as pdf:
+                rendered = "".join("".join(page.get_text().split()) for page in pdf)
+            assert "통합사업수지" in rendered
+            assert "저장계산현금흐름" in rendered
         if fmt == "docx":
-            assert download.content.startswith(b"PK")
+            with ZipFile(BytesIO(download.content)) as docx:
+                body = docx.read("word/document.xml").decode()
+            assert "통합 사업수지" in body
+            assert "저장 계산 현금흐름" in body
+            assert "<w:tbl>" in body
+
+
+def test_existing_draft_gets_statement_from_its_frozen_run_without_rewriting_report(selected_run, monkeypatch):
+    client, pid, run, _ = selected_run
+    repo = projects.report_repository()
+    body = ReportAgent().generate_structured_report({})
+    attach_cash_flow_basis(body, run)
+    markdown = ReportExportAgent().export({"report": body}, "markdown")["content"]
+    saved = repo.create(pid, body, markdown)
+    rid = saved["report_id"]
+    monkeypatch.setattr(projects, "list_calculation_run_records", lambda *_a, **_kw: pytest.fail("Read the frozen run"))
+    reopened = client.get(f"/projects/{pid}/reports/{rid}")
+    assert reopened.status_code == 200, reopened.text
+    saved_again = reopened.json()
+    statement = saved_again["integratedFeasibilityStatement"]
+    assert statement["calculationRunId"] == run["calculationRunId"]
+    assert statement["financialInputHash"] == run["financialInputHash"]
+    assert "integratedFeasibilityStatement" not in saved_again["report"]
+    assert repo.get(pid, rid)["report"] == body
+    assert saved_again["report_markdown"] == markdown
+    assert "통합 사업수지" not in saved_again["report_display_markdown"]
+
+    repo.get(pid, rid)["report"]["cashFlowCalculationSnapshot"]["financialInputHash"] = "9" * 64
+    tampered = client.get(f"/projects/{pid}/reports/{rid}")
+    assert tampered.status_code == 409
+    assert "integratedFeasibilityStatement" not in tampered.json()
 
 
 @pytest.mark.parametrize("field", ["inputHash", "resultHash"])
@@ -140,7 +185,8 @@ def test_unavailable_calculation_store_does_not_create_a_partial_report(selected
     assert client.get(f"/projects/{pid}/reports").json() == []
 
 
-@pytest.mark.parametrize("mutation", ["snapshot", "rows", "markdown", "missing_snapshot", "export", "metadata"])
+@pytest.mark.parametrize("mutation", ["snapshot", "rows", "markdown", "missing_snapshot", "export", "metadata",
+                                      "integrated_statement"])
 def test_tampered_saved_report_is_not_reopened_or_downloaded(selected_run, mutation):
     client, pid, _, _ = selected_run
     created = generate(selected_run).json()
@@ -155,6 +201,8 @@ def test_tampered_saved_report_is_not_reopened_or_downloaded(selected_run, mutat
         stored["report"].pop("cashFlowCalculationSnapshotHash")
     if mutation == "export": stored["exports"][0]["content"] += "tampered"
     if mutation == "metadata": stored["metadata"]["cash_flow_snapshot_hash"] = "f" * 64
+    if mutation == "integrated_statement":
+        stored["report"]["integratedFeasibilityStatement"]["sections"][0]["total"]["amountWon"] = 999
     assert client.get(f"/projects/{pid}/reports/{rid}").status_code == 409
     assert client.get(f"/projects/{pid}/reports/{rid}/exports/{exported['export_id']}/download").status_code == 409
 

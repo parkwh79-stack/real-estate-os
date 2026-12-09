@@ -222,6 +222,14 @@ class ReportExportAgent:
             rows = [(meta, {"표시 안내": ReportExportAgent.ENGINE_INPUT_NOTE, **value})
                     if meta.get("key") in {"businessFeasibility", "salesRevenueDistribution", "exitStrategy"}
                     and isinstance(value, dict) else (meta, value) for meta, value in rows]
+        from use_cases.report_integrated_feasibility import INTEGRATED_STATEMENT, STATEMENT_TITLE, integrated_statement_document
+
+        statement = report.get(INTEGRATED_STATEMENT)
+        if statement is not None:
+            position = next((index + 1 for index, (meta, _) in enumerate(rows)
+                             if meta.get("key") == "businessFeasibility"), len(rows))
+            rows.insert(position, ({"index": "부록", "key": INTEGRATED_STATEMENT, "title": STATEMENT_TITLE},
+                                   integrated_statement_document(statement)))
         permit_schedule = (report.get("sections") or {}).get("permitScheduleComparison")
         if permit_schedule:
             permit_run = (report.get("calculationSnapshots") or {}).get("permit_schedule")
@@ -578,6 +586,8 @@ class ReportExportAgent:
                 blocks.append(self._docx_paragraph(f"{meta.get('index', '')}. {meta.get('title', '')}", "Heading1"))
                 if meta.get("key") == "calculationReconciliation":
                     blocks.append(self._docx_reconciliation(report["calculationReconciliation"]))
+                elif meta.get("key") == "integratedFeasibilityStatement":
+                    blocks.append(self._docx_integrated_statement(value))
                 elif meta.get("key") == "podEvidence":
                     blocks.append(self._docx_empty_pod_evidence(value))
                 elif report.get("financingBasis") and meta.get("key") in {"financialTerms", "fundingStructure", "useOfFunds"}:
@@ -644,6 +654,20 @@ class ReportExportAgent:
   <Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>''')
         return output.getvalue()
+
+    def _docx_integrated_statement(self, value: dict) -> str:
+        blocks = [self._docx_paragraph(f"{label} · {text}") for label, text in value.items() if isinstance(text, str)]
+        budget_columns = ("구분", "항목", "금액(원)", "원본 위치")
+        budget_rows = [budget_columns, *(tuple(self._scalar_text(row.get(key)) for key in budget_columns)
+                                        for row in value["사업수지 소계"])]
+        cash_columns = ("항목", "금액(원)")
+        cash_rows = [cash_columns, *(tuple(self._scalar_text(row.get(key)) for key in cash_columns)
+                                     for row in value["저장 계산 현금흐름"])]
+        blocks.append(self._docx_paragraph("사업수지 소계", "Heading1"))
+        blocks.append(self._docx_table(budget_rows, (2100, 2800, 2900, 1938), {2}))
+        blocks.append(self._docx_paragraph("저장 계산 현금흐름", "Heading1"))
+        blocks.append(self._docx_table(cash_rows, (5600, 4138), {1}))
+        return "\n".join(blocks)
 
     def _docx_empty_pod_evidence(self, evidence) -> str:
         """Summarize empty linkage metadata; keep every substantive record intact."""

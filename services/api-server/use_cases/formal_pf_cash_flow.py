@@ -8,6 +8,7 @@ from use_cases.cash_flow_comparison import content_hash, run_issues, run_summary
 from use_cases.cash_flow_dependencies import dependent_inputs
 
 FORMAL_PF_CASH_FLOW_BASIS_KEY = "_formalPFCashFlowBasis"
+FORMAL_PF_INTEGRATED_STATEMENT_KEY = "_formalPFIntegratedFeasibilityStatement"
 
 
 def approved_cash_flow_basis(project: dict) -> dict | None:

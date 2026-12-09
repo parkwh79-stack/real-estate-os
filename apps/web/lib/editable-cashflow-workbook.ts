@@ -1,4 +1,6 @@
 import type ExcelJS from "exceljs";
+import { addBusinessPlanSheet, BUSINESS_PLAN_SHEET } from "./integrated-business-statement-workbook.ts";
+import { isIntegratedFeasibilityStatement, type IntegratedFeasibilityStatement } from "./integrated-feasibility-statement.ts";
 
 type CashflowBreakdownLine = {
   key: string;
@@ -10,6 +12,7 @@ type CashflowBreakdownLine = {
 export type EditableCashflowInputs = {
   openingWon: number;
   capturedWorkbook: boolean;
+  integratedStatement?: IntegratedFeasibilityStatement | null;
   periodBasis?: { kind?: string } | null;
   archivedSource?: { name: string; sheetName: string; fileHash: string };
   archivedPlan?: {
@@ -49,7 +52,7 @@ const INPUT_FILL = "FFEFF6FF";
 const TOTAL_FILL = "FFF1F5F9";
 const MONTH_SHEET = "월별 수지표";
 const PERIOD_SHEET = "기간별 현금흐름";
-const SUMMARY_SHEET = "사업수지";
+const INTEGRATED_SHEET = "통합수지";
 const MAX_PERIODS = 16_382; // Excel permits 16,384 columns, including the two label columns.
 
 export function isEditableCashflowInputs(value: unknown): value is EditableCashflowInputs {
@@ -121,7 +124,7 @@ function sourcePosition(source: Period["sourceLocator"]) {
 
 function addOverview(
   sheet: ExcelJS.Worksheet, input: EditableCashflowInputs, run: EditBasis,
-  receiptLines: CashflowBreakdownLine[], costLines: CashflowBreakdownLine[],
+  receiptLines: CashflowBreakdownLine[], costLines: CashflowBreakdownLine[], summarySheet: string,
 ) {
   sheet.columns = [{ width: 25 }, { width: 38 }, { width: 85 }];
   heading(sheet, "사업개요 · 편집용 사업수지",
@@ -142,7 +145,7 @@ function addOverview(
     ["수입 세부 구분", receiptLines.length ? receiptLines.length + "개 항목" : "합계", "저장 실행에서 월별 합계와 대사된 구분만 사용"],
     ["비용 세부 구분", costLines.length ? costLines.length + "개 항목" : "합계", "별도 금융비는 확인된 금액만 반영"],
     ["수금 범위", "확인된 월별 수금", "계약금·중도금·잔금과 주택형별 배분은 각각의 월별 근거가 있는 범위에서 확인하세요."],
-    ["편집", "월별 수지표의 파란색 셀", "기초 잔액은 사업수지에서 편집합니다. 합계·현금흐름·검산 수식이 함께 바뀝니다."],
+    ["편집", "월별 수지표의 파란색 셀", "기초 잔액은 " + summarySheet + "에서 편집합니다. 합계·현금흐름·검산 수식이 함께 바뀝니다."],
     ["원본 대사", "최초 저장값과 수정 후 비교", "차이는 저장 실행 대비 변경을 뜻합니다. 수식 간 불일치는 검산 오류로 표시합니다."],
     ["별도 검토", "금리·대출 한도·상환순위·스트레스", "확정 금액이나 약정을 새로 계산할 때는 서버의 해당 검토 기능을 사용하세요."],
   ]);
@@ -153,7 +156,7 @@ function addOverview(
       { label: "총사업비", amount: plan.declaredCostWon },
       { label: "사업이익", amount: plan.declaredProfitWon },
     ].filter(({ amount }) => typeof amount === "number" && Number.isFinite(amount));
-    if (budgetRows.length) {
+    if (summarySheet !== INTEGRATED_SHEET && budgetRows.length) {
       band(sheet.addRow(["원본 사업계획", "원본 기재액 (원)", "원본의 사업계획 금액"]));
       for (const { label, amount } of budgetRows) {
         const row = sheet.addRow([label, amount, "월별 지급·수금과 별도 확인"]);
@@ -182,6 +185,7 @@ function addOverview(
 
 function addMonthlySheet(
   sheet: ExcelJS.Worksheet, input: EditableCashflowInputs, receiptLines: CashflowBreakdownLine[], costLines: CashflowBreakdownLine[],
+  summarySheet: string,
 ) {
   const { periods } = input;
   sheet.columns = [{ width: 34 }, ...Array.from({ length: periods.length + 1 }, () => ({ width: 18 }))];
@@ -258,7 +262,7 @@ function addMonthlySheet(
     + "-" + column + costWon + (financeCostWon ? "-" + column + financeCostWon : "") + "-" + column + principalWon + "-" + column + otherFundingOutWon,
   periods.map((period) => period.netWon));
   const closingWon = calculatedLine("기말 잔액", (column, index, targetRow) => {
-    const opening = index ? monthColumn(index - 1) + targetRow : sheetRef(SUMMARY_SHEET, "B11");
+    const opening = index ? monthColumn(index - 1) + targetRow : sheetRef(summarySheet, "B11");
     return opening + "+" + column + netWon;
   }, periods.map((period) => period.closingWon), true);
 
@@ -301,22 +305,32 @@ export function addEditableCashflowWorkbook(workbook: ExcelJS.Workbook, input: E
   if (!final) throw new RangeError("Editable cash flow requires at least one period.");
   const receiptLines = checkedBreakdown(input.receiptBreakdown, input.periods, "receiptsWon");
   const costLines = checkedBreakdown(input.costBreakdown, input.periods, "costWon");
+  const supplied = input.integratedStatement;
+  const statement = isIntegratedFeasibilityStatement(supplied) && supplied.calculationRunId === run.id
+    && supplied.financialInputHash === run.financialInputHash && supplied.cashFlow.periodCount === input.periods.length
+    && (!supplied.source?.fileHash || !input.archivedSource?.fileHash || supplied.source.fileHash === input.archivedSource.fileHash)
+    ? supplied : null;
+  const summarySheet = statement ? INTEGRATED_SHEET : BUSINESS_PLAN_SHEET;
   const overview = workbook.addWorksheet("사업개요");
-  const summary = workbook.addWorksheet(SUMMARY_SHEET);
+  const planTotals = statement ? addBusinessPlanSheet(workbook.addWorksheet(BUSINESS_PLAN_SHEET), statement) : null;
+  const summary = workbook.addWorksheet(summarySheet);
   const monthly = workbook.addWorksheet(MONTH_SHEET, {
     views: [{ state: "frozen", ySplit: 4, xSplit: 2 }],
     pageSetup: { orientation: "landscape", printTitlesRow: "1:4", printTitlesColumn: "A:B" },
   });
   const periods = workbook.addWorksheet(PERIOD_SHEET, { views: [{ state: "frozen", ySplit: 3, xSplit: 1 }] });
   const reconciliation = workbook.addWorksheet("원본 대사", { views: [{ state: "frozen", ySplit: 3, xSplit: 1 }] });
-  addOverview(overview, input, run, receiptLines, costLines);
-  const { totals: monthlyRows, receiptDetail, costDetail } = addMonthlySheet(monthly, input, receiptLines, costLines);
+  addOverview(overview, input, run, receiptLines, costLines, summarySheet);
+  const { totals: monthlyRows, receiptDetail, costDetail } = addMonthlySheet(monthly, input, receiptLines, costLines, summarySheet);
   addOriginalReconciliation(reconciliation, input.periods, monthlyRows, monthly);
 
   summary.columns = [{ width: 34 }, { width: 38 }, { width: 80 }];
-  heading(summary, "REALYTICS 편집용 사업수지", input.capturedWorkbook
-    ? "검토용 · 보관 원본의 저장값을 새 계산식에 연결했습니다. 원본 수식과 월별 지출의 근거는 문서 검토에서 확인하세요."
-    : "검토용 · 선택한 저장 계산의 사업비와 금융 계획으로 시작합니다.", 3);
+  const summaryNote = statement
+    ? "검토용 · 사업계획과 월별 수금·지급·조달을 같은 저장 실행에서 확인합니다."
+    : input.capturedWorkbook
+      ? "검토용 · 보관 원본의 저장값을 새 계산식에 연결했습니다. 원본 위치는 문서 검토에서 확인하세요."
+      : "검토용 · 선택한 저장 계산의 사업비와 금융 계획으로 시작합니다.";
+  heading(summary, statement ? "REALYTICS 통합수지" : "REALYTICS 편집용 사업수지", summaryNote, 3);
   band(summary.addRow(["항목", "금액 (원)", "근거"]));
 
   const lastRow = input.periods.length + 3;
@@ -324,8 +338,8 @@ export function addEditableCashflowWorkbook(workbook: ExcelJS.Workbook, input: E
   const total = (field: MoneyField) => input.periods.reduce((amount, row) => amount + (row[field] ?? 0), 0);
   summary.addRows([
     ["현금 수입 합계", { formula: "SUM(" + range("B") + ")", result: total("receiptsWon") }, "수금 및 저장된 영업 현금 수입"],
-    ["사업비 합계", { formula: "SUM(" + range("C") + "," + range("D") + ")", result: total("costWon") + total("financeCostWon") }, "기간별 사업비 및 구분된 금융비"],
-    ["수입·사업비 차이", { formula: "B4-B5", result: total("receiptsWon") - total("costWon") - total("financeCostWon") }, "수입과 해당 기간의 사업비 차이"],
+    [statement ? "현금 지급 합계" : "사업비 합계", { formula: "SUM(" + range("C") + "," + range("D") + ")", result: total("costWon") + total("financeCostWon") }, "기간별 사업비 및 구분된 금융비"],
+    [statement ? "현금 수입·지급 차이" : "수입·사업비 차이", { formula: "B4-B5", result: total("receiptsWon") - total("costWon") - total("financeCostWon") }, "수입과 해당 기간의 사업비 차이"],
     ["PF 인출 합계", { formula: "SUM(" + range("E") + ")", result: total("loanDrawWon") }, "월별 수지표의 PF 인출 합계"],
     ["원금 상환 합계", { formula: "SUM(" + range("G") + ")", result: total("principalWon") }, "월별 수지표의 원금 상환 합계"],
     ["조달 전 최대 부족액", { formula: "MAX(0,-MIN(" + range("K") + "))",
@@ -342,6 +356,17 @@ export function addEditableCashflowWorkbook(workbook: ExcelJS.Workbook, input: E
   subtotal(summary.getRow(6));
   subtotal(summary.getRow(10));
   inputCell(summary.getCell("B11"));
+  if (planTotals) {
+    subtotal(summary.addRow(["사업계획 합계", "금액 (원)", "사업수지 탭 근거"]));
+    const profitLabel = statement?.basis === "calculation_budget" ? "계획 수입·사업비 차이" : "계획 경상이익(세전)";
+    for (const [key, label] of [["revenue", "계획 수입"], ["cost", "계획 지출"], ["profit", profitLabel]] as const) {
+      const { row, amountWon } = planTotals[key];
+      const reference = sheetRef(BUSINESS_PLAN_SHEET, "K" + row);
+      const amount = { formula: 'IF(ISNUMBER(' + reference + '),' + reference + ',"")', result: amountWon ?? "" };
+      const line = summary.addRow([label, amount, BUSINESS_PLAN_SHEET + "!K" + row]);
+      line.getCell(2).numFmt = WON;
+    }
+  }
   for (const { heading: label, detail } of [
     { heading: "현금 수입 세부 합계", detail: receiptDetail },
     { heading: "사업비 지급 세부 합계", detail: costDetail },
@@ -370,7 +395,7 @@ export function addEditableCashflowWorkbook(workbook: ExcelJS.Workbook, input: E
       return result === null ? { formula: 'IF(ISBLANK(' + reference + '),"",' + reference + ')', result: "" }
         : { formula: reference, result };
     };
-    const opening = index ? "J" + (n - 1) : sheetRef(SUMMARY_SHEET, "B11");
+    const opening = index ? "J" + (n - 1) : sheetRef(summarySheet, "B11");
     const preFunding = (index ? "K" + (n - 1) + "+" : "") + "B" + n + "-C" + n + "-SUM(D" + n + ")";
     const row = periods.addRow([
       period.period, linked("receiptsWon"), linked("costWon"), linked("financeCostWon"), linked("loanDrawWon"),

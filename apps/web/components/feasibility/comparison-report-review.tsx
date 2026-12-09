@@ -16,7 +16,7 @@ export type ComparisonReportSnapshot = {
 };
 
 export type ReportCashFlowSnapshot = {
-  calculationRunId: string; createdAt?: string;
+  calculationRunId: string; createdAt?: string; financialInputHash?: string;
   resultSnapshot: { summary: { totalRevenue?: number; totalProjectCost?: number; endingCash?: number } };
 };
 

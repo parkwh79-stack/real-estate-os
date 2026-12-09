@@ -42,7 +42,10 @@ from db.repositories.request_project_repository import current_project_scope
 from schemas.orchestration import AgentHandoffEnvelope, AgentProgress, PF_REVIEW_STEPS, PF_REVIEW_WORKFLOW
 from agent_platform.domain_agent_runtime import run_domain_agent_callable_with_contract
 from use_cases.assumption_proposals import build_consensus_assumption_proposals
-from use_cases.formal_pf_cash_flow import FORMAL_PF_CASH_FLOW_BASIS_KEY, verify_selected_cash_flow_recalculation
+from use_cases.formal_pf_cash_flow import (
+    FORMAL_PF_CASH_FLOW_BASIS_KEY, FORMAL_PF_INTEGRATED_STATEMENT_KEY, verify_selected_cash_flow_recalculation,
+)
+from use_cases.report_integrated_feasibility import INTEGRATED_STATEMENT, attach_integrated_statement
 
 
 class OrchestrationAgent:
@@ -54,6 +57,7 @@ class OrchestrationAgent:
     ) -> Dict[str, Any]:
         project_data = deepcopy(project_data)
         selected_cash_flow_basis = project_data.pop(FORMAL_PF_CASH_FLOW_BASIS_KEY, None)
+        integrated_statement = project_data.pop(FORMAL_PF_INTEGRATED_STATEMENT_KEY, None)
         options, tenant_id = self._runtime_context(project_data, options or {})
         ai_connection = resolve_ai_context(
             options.get("ai_context"),
@@ -511,6 +515,10 @@ class OrchestrationAgent:
                     )
                 else:
                     report["formalCashFlowBasis"] = deepcopy(selected_cash_flow_basis)
+                    if integrated_statement is not None:
+                        attach_integrated_statement(report, integrated_statement,
+                            calculation_run_id=selected_cash_flow_basis["calculationRunId"],
+                            request=run["artifacts"]["cashFlowRunRequest"])
                     section = report["sections"]["summaryCashFlow"]
                     section["calculationRunId"] = selected_cash_flow_basis["calculationRunId"]
                     section["assumption"] = "선택한 승인 기준 계산을 동일한 입력으로 재실행하고 저장 결과의 일치를 확인했습니다."
@@ -531,6 +539,8 @@ class OrchestrationAgent:
                 input_snapshot={
                     "reportSource": report_source,
                     "formalCashFlowBasis": selected_cash_flow_basis,
+                    **({INTEGRATED_STATEMENT: integrated_statement}
+                       if selected_cash_flow_basis and integrated_statement is not None else {}),
                     "creditReviewDecision": credit_review,
                     "riskRegister": risk_register,
                     "artifactKeys": sorted(run["artifacts"]),
@@ -541,6 +551,8 @@ class OrchestrationAgent:
             structured_report = report_artifact["report"]
             report_markdown = report_artifact["report_markdown"]
             run["artifacts"]["phase11Report"] = report_artifact
+            if INTEGRATED_STATEMENT in structured_report:
+                run["artifacts"][INTEGRATED_STATEMENT] = deepcopy(structured_report[INTEGRATED_STATEMENT])
             self._complete_step(run, "phase11_report_generation", {
                 "template": structured_report["template"],
                 "sectionCount": structured_report["qualityChecks"]["actualSectionCount"],

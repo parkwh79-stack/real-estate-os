@@ -116,6 +116,7 @@ interface GeneratedReportResponse {
   version?: number;
   report_markdown?: string;
   report_display_markdown?: string;
+  integratedFeasibilityStatement?: unknown;
   paragraphEvidenceLinks?: ParagraphEvidenceLinks;
   metadata?: {
     complete?: boolean;
@@ -184,6 +185,7 @@ interface SavedReportMetadata {
 interface SavedReportDetail extends SavedReportMetadata {
   report_markdown?: string;
   report_display_markdown?: string;
+  integratedFeasibilityStatement?: unknown;
   report?: GeneratedReportResponse["report"] & {
     paragraphEvidenceLinks?: ParagraphEvidenceLinks;
   };
@@ -303,6 +305,11 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
     boundRun?.approvalStatus ?? (boundRun?.approval ? "approved" : "not_requested"),
   );
   const boundRunVerified = Boolean(selectedReport?.run_id && boundRun?.run_id === selectedReport.run_id);
+  const cashflowBasis = report?.report && report.report_id === selectedReport?.report_id
+    ? reportCashflowBasis(projectId, report.report, Boolean(selectedReport?.run_id),
+      boundRunVerified ? boundRun?.artifacts?.formalCashFlowBasis : undefined,
+      boundRunVerified && boundRun?.artifacts?.formalCashFlowBasisRequired === true)
+    : undefined;
   const selectedGate = boundRunVerified ? boundRun?.artifacts?.approvalReadinessGate : undefined;
   const publicationPdfEnabled = Boolean(
     selectedReport?.run_id
@@ -684,15 +691,16 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
         </div>
       </section>
 
-      {!loading && !selectingReport && selectedReport && report?.report_id === selectedReport.report_id && report.report ? (
+      {!loading && !selectingReport && cashflowBasis ? (
         <ReportCashflowBasisCard projectId={projectId} track={track}
-          content={report.report} pfRunBound={Boolean(selectedReport.run_id)}
-          orchestrationBasis={boundRunVerified ? boundRun?.artifacts?.formalCashFlowBasis : undefined}
-          formalBasisRequired={boundRunVerified && boundRun?.artifacts?.formalCashFlowBasisRequired === true} />
+          runId={cashflowBasis.runId} hasFormalBasis={cashflowBasis.hasFormalBasis} />
       ) : null}
 
       <PfReportPreview
         key={report?.report_id}
+        supplementalIntegratedStatement={report?.integratedFeasibilityStatement}
+        statementRunId={cashflowBasis?.runId}
+        statementInputHash={cashflowBasis?.financialInputHash}
         content={report?.report}
         markdown={report?.report_display_markdown || report?.report_markdown}
         title={selectedReport?.title}
@@ -1094,14 +1102,8 @@ async function fetchSavedReport(projectId: string, reportId: string, expectedRun
   return detail;
 }
 
-function ReportCashflowBasisCard({ projectId, track, content, pfRunBound, orchestrationBasis, formalBasisRequired }: {
-  projectId: string;
-  track?: string;
-  content: NonNullable<GeneratedReportResponse["report"]>;
-  pfRunBound: boolean;
-  orchestrationBasis?: FormalCashFlowBasis;
-  formalBasisRequired: boolean;
-}) {
+function reportCashflowBasis(projectId: string, content: NonNullable<GeneratedReportResponse["report"]>,
+  pfRunBound: boolean, orchestrationBasis: FormalCashFlowBasis | undefined, formalBasisRequired: boolean) {
   const basis = content.formalCashFlowBasis;
   const summary = content.sections?.summaryCashFlow as { calculationRunId?: string } | undefined;
   const manualRunId = content.cashFlowComparisonSnapshot ? undefined : content.cashFlowCalculationSnapshot?.calculationRunId;
@@ -1114,6 +1116,17 @@ function ReportCashflowBasisCard({ projectId, track, content, pfRunBound, orches
       "sourceSnapshotHash", "inputHash", "resultHash", "effectiveInputHash"] as const)
       .every((field) => typeof basis[field] === "string" && basis[field] && basis[field] === orchestrationBasis[field]);
   const runId = hasFormalBasis ? formalMatches ? basis?.calculationRunId : undefined : pfRunBound ? undefined : manualRunId;
+  const financialInputHash = hasFormalBasis ? basis?.effectiveInputHash
+    : content.cashFlowCalculationSnapshot?.financialInputHash;
+  return { runId, hasFormalBasis, financialInputHash };
+}
+
+function ReportCashflowBasisCard({ projectId, track, runId, hasFormalBasis }: {
+  projectId: string;
+  track?: string;
+  runId?: string;
+  hasFormalBasis: boolean;
+}) {
   if (!runId && !hasFormalBasis) return null;
 
   return <section aria-label="보고서의 현금흐름 기준"
@@ -1155,6 +1168,7 @@ function generatedResponseFromSavedReport(detail: SavedReportDetail): GeneratedR
     version: detail.version,
     report_markdown: detail.report_markdown,
     report_display_markdown: detail.report_display_markdown,
+    integratedFeasibilityStatement: detail.integratedFeasibilityStatement,
     report: detail.report,
     paragraphEvidenceLinks: detail.report?.paragraphEvidenceLinks,
     metadata: detail.metadata,

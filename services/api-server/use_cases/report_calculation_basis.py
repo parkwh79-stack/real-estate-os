@@ -4,6 +4,7 @@ import math
 
 from use_cases.cash_flow_comparison import content_hash, run_issues, run_summary
 from use_cases.report_permit_schedule import permit_schedule_section, valid_permit_schedule_run
+from use_cases.report_integrated_feasibility import attach_integrated_statement, verify_integrated_statement
 
 
 CALCULATION_SLOTS = {
@@ -185,12 +186,15 @@ def freeze_cash_flow_basis(run: dict, *, project_id: str, tenant_id: str, select
     return deepcopy(run)
 
 
-def attach_cash_flow_basis(report: dict, run: dict) -> None:
+def attach_cash_flow_basis(report: dict, run: dict, *, integrated_statement: dict | None = None) -> None:
     """Never deep-merge monthly rows or missing fields with a different run."""
     saved = run["resultSnapshot"]
     info = run_summary(run)
     report["cashFlowCalculationSnapshot"] = deepcopy(run)
     report["cashFlowCalculationSnapshotHash"] = content_hash(run)
+    if integrated_statement is not None:
+        attach_integrated_statement(report, integrated_statement, calculation_run_id=run["calculationRunId"],
+                                    request=run["inputSnapshot"])
     report["reportEligible"] = False
     report["sections"]["summaryCashFlow"] = {
         "status": saved["status"], "assumption": BASIS_NOTE,
@@ -226,3 +230,4 @@ def verify_cash_flow_basis(report: dict, *, project_id: str, tenant_id: str | No
         raise ValueError("Report cash-flow values differ from the captured run")
     if ("periodBasis" in result or "periodBasis" in section) and section.get("periodBasis") != result.get("periodBasis"):
         raise ValueError("Report period basis differs from the captured run")
+    verify_integrated_statement(report, calculation_run_id=run["calculationRunId"], request=run["inputSnapshot"])

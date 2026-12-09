@@ -4,6 +4,7 @@ import { useState, type ReactNode } from "react";
 import { BarChart3, FileText, Link2 } from "lucide-react";
 import { cashflowFromResult } from "../../lib/project-client";
 import { phase11SectionOrder } from "../../lib/report-types";
+import { isIntegratedFeasibilityStatement, type IntegratedFeasibilityStatement, type StatementSource } from "../../lib/integrated-feasibility-statement";
 import { CashFlowPeriodChart } from "./cash-flow-period-chart";
 import type { ReportCashFlowSnapshot } from "./comparison-report-review";
 
@@ -14,6 +15,7 @@ export interface ReportPreviewContent {
   sections?: Record<string, unknown>;
   sectionOrder?: ReadonlyArray<{ key: string; title: string }>;
   cashFlowCalculationSnapshot?: ReportSnapshot;
+  integratedFeasibilityStatement?: unknown;
 }
 
 interface PreviewProps {
@@ -24,6 +26,9 @@ interface PreviewProps {
   version?: number;
   loading: boolean;
   evidence?: Array<{ sectionKey?: string; linkedRecordCount?: number }>;
+  supplementalIntegratedStatement?: unknown;
+  statementRunId?: string;
+  statementInputHash?: string;
 }
 
 const card = "min-w-0 rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900";
@@ -125,7 +130,76 @@ function LegacyReport({ markdown }: { markdown: string }) {
   </div>;
 }
 
-export function PfReportPreview({ content, markdown, title, status, version, loading, evidence = [] }: PreviewProps) {
+function statementSource(source?: StatementSource | null): string {
+  return [source?.sheetName, source?.cell].filter(Boolean).join("!") || "—";
+}
+
+function IntegratedFeasibilityPreview({ statement, supplemental }: {
+  statement: IntegratedFeasibilityStatement;
+  supplemental: boolean;
+}) {
+  const cashFlow = statement.cashFlow;
+  const span = [cashFlow.baseMonth, cashFlow.lastMonth].filter(Boolean).join(" ~ ");
+  const cashMetrics = [
+    ["현금 수입 합계", cashFlow.totalReceiptsWon], ["현금 지급 합계", cashFlow.totalPaymentsWon],
+    ["PF 인출 합계", cashFlow.totalDrawWon], ["대출 원금 상환 합계", cashFlow.totalRepaymentWon],
+    ["기말 현금 잔액", cashFlow.endingCashWon], ["조달 전 최대 자금부족", cashFlow.peakFundingNeedWon],
+  ] as const;
+
+  return <section aria-labelledby="pf-integrated-feasibility" className={card + " space-y-4 p-4 sm:p-5"}>
+    <div className="space-y-1">
+      <h3 id="pf-integrated-feasibility" className="font-bold">통합 사업수지</h3>
+      <p className="text-sm text-slate-600 dark:text-slate-300">
+        {statement.basis === "archived_plan" ? "보관 원본의 사업계획 금액" : "저장 계산의 사업 예산"}
+        {statement.source?.name ? " · " + statement.source.name : ""}
+      </p>
+      <p className="break-all text-xs text-slate-500 dark:text-slate-400">계산 기록 {statement.calculationRunId}</p>
+      {supplemental ? <p className="text-xs text-slate-500 dark:text-slate-400">보고서와 연결된 저장 계산의 참고표입니다.</p> : null}
+    </div>
+    <div className="space-y-3">
+      {statement.sections.map((section) => {
+        const detailedGroups = section.groups.filter((group) =>
+          group.lines.length > 0 && (group.includeInSectionTotal !== false || group.total.amountWon !== null));
+        return <div key={section.key} className="space-y-2">
+          <h4 className="font-semibold">{section.title}</h4>
+          <ReportTable title={section.title + " 소계"} columns={["항목", "금액", "원본 위치"]}
+            rows={[
+              ...section.groups.flatMap((group) => {
+                const referenceOnly = group.includeInSectionTotal === false;
+                const entries = referenceOnly && group.total.amountWon === null && group.lines.length
+                  ? group.lines : [{ ...group.total, label: group.label }];
+                return entries.map(({ label, amountWon, source }) => [
+                  referenceOnly ? label + " · 원본 참고, 총계 제외" : label, formatWon(amountWon), statementSource(source),
+                ]);
+              }),
+              ["합계", formatWon(section.total.amountWon), statementSource(section.total.source)],
+            ]} />
+          {detailedGroups.length > 0 ? <ReportDisclosure
+            className="rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700" title={section.title + " 세부 항목"}>
+            {() => <div className="mt-3 space-y-3">{detailedGroups.map((group) => <div key={group.key} className="space-y-1">
+              <p className="text-sm font-semibold">{group.label}</p>
+              {group.total.differenceWon ? <p className="text-xs text-slate-600 dark:text-slate-300">
+                원본 소계와 세부 항목 합계의 차이 {formatWon(group.total.differenceWon)}
+              </p> : null}
+              <ReportTable title={group.label} columns={["항목", "금액", "매출 대비", "원본 위치"]}
+                rows={group.lines.map((line) => [line.label, formatWon(line.amountWon),
+                  line.ratio == null ? "—" : figure.format(line.ratio * 100) + "%", statementSource(line.source)])} />
+            </div>)}</div>}
+          </ReportDisclosure> : null}
+        </div>;
+      })}
+    </div>
+    <div className="space-y-2">
+      <h4 className="font-semibold">저장 계산 현금흐름</h4>
+      <p className="text-sm text-slate-600 dark:text-slate-300">{span ? span + " · " : ""}{figure.format(cashFlow.periodCount)}개 기간</p>
+      <ReportTable title="통합 사업수지의 저장 현금흐름" columns={["항목", "금액"]}
+        rows={cashMetrics.map(([label, value]) => [label, formatWon(value)])} />
+    </div>
+  </section>;
+}
+
+export function PfReportPreview({ content, markdown, title, status, version, loading, evidence = [],
+  supplementalIntegratedStatement, statementRunId, statementInputHash }: PreviewProps) {
   const snapshot = content?.cashFlowCalculationSnapshot;
   const sections = content?.sections ?? {};
   const sectionOrder = new Map((content?.sectionOrder ?? []).map((section) => [section.key, section.title]));
@@ -145,6 +219,11 @@ export function PfReportPreview({ content, markdown, title, status, version, loa
   ] as const;
   const hasSections = Array.from(sectionOrder.keys()).some((key) => key in sections);
   const published = status === "published";
+  const embeddedStatement = content?.integratedFeasibilityStatement;
+  const supplemental = embeddedStatement == null && supplementalIntegratedStatement != null && !published;
+  const selectedStatement = embeddedStatement ?? (supplemental ? supplementalIntegratedStatement : undefined);
+  const statement = isIntegratedFeasibilityStatement(selectedStatement) && selectedStatement.calculationRunId === statementRunId
+    && (!statementInputHash || selectedStatement.financialInputHash === statementInputHash) ? selectedStatement : undefined;
 
   return (
     <section aria-labelledby="pf-report-preview" aria-busy={loading} className="min-w-0 space-y-4">
@@ -170,6 +249,11 @@ export function PfReportPreview({ content, markdown, title, status, version, loa
           <Link2 className="h-4 w-4" aria-hidden="true" /> 문단별 근거 확인
         </a> : null}
       </header>
+
+      {!loading && statement ? <IntegratedFeasibilityPreview statement={statement} supplemental={supplemental} /> : null}
+      {!loading && selectedStatement != null && !statement ? <p role="status" className="text-sm text-amber-800 dark:text-amber-200">
+        보고서와 통합 사업수지에 연결된 계산 기록을 확인할 수 없습니다.
+      </p> : null}
 
       {!loading && snapshot?.calculationRunId ? (
         <div className="space-y-3">

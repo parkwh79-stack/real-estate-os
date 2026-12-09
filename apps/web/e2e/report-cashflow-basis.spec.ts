@@ -22,7 +22,27 @@ async function openReport(page: Page, kind: "formal" | "broken" | "analysis") {
     report_id: reportId, project_id: projectId, run_id: kind === "analysis" ? null : pfRunId,
     status: "draft", version: 1, title: "기준 계산 확인",
   };
+  const statement = {
+    schemaVersion: "realytics-integrated-feasibility-v1",
+    calculationRunId,
+    financialInputHash: formalBasis.effectiveInputHash,
+    basis: "archived_plan",
+    unit: "KRW",
+    sections: [
+      { key: "revenue", title: "수입", groups: [], total: { amountWon: 710_000_000, source: { sheetName: "사업수지", cell: "K24" } } },
+      { key: "cost", title: "사업비", groups: [], total: { amountWon: 632_000_000 } },
+      { key: "profit", title: "사업이익", groups: [{
+        key: "tax_adjustment", label: "부가세 조정", includeInSectionTotal: false, total: { amountWon: null },
+        lines: [
+          { key: "vat", label: "부가세 불공제", amountWon: 3_000_000, source: { sheetName: "사업수지", cell: "K148" } },
+          { key: "adjusted", label: "매출이익(세전)", amountWon: 75_000_000, source: { sheetName: "사업수지", cell: "K149" } },
+        ],
+      }], total: { amountWon: 78_000_000 } },
+    ],
+    cashFlow: { periodCount: 1, baseMonth: "2028-01", lastMonth: "2028-01", totalReceiptsWon: 500_000_000 },
+  };
   const calculation = {
+    financialInputHash: formalBasis.effectiveInputHash,
     calculationRunId: kind === "broken" ? "newer-cashflow" : calculationRunId,
     engineKey: "cash_flow_engine",
     resultSnapshot: {
@@ -63,9 +83,11 @@ async function openReport(page: Page, kind: "formal" | "broken" | "analysis") {
     } else if (path.endsWith("/reports/" + reportId)) {
       body = {
         ...report,
+        ...(kind === "analysis" ? { integratedFeasibilityStatement: statement } : {}),
         report: kind === "analysis"
           ? { cashFlowCalculationSnapshot: calculation }
-          : { formalCashFlowBasis: formalBasis, sections: { summaryCashFlow: { calculationRunId } } },
+          : { formalCashFlowBasis: formalBasis, sections: { summaryCashFlow: { calculationRunId } },
+              integratedFeasibilityStatement: statement },
       };
     } else if (path.endsWith("/cash-flow/comparison")) {
       body = { availableRuns: [], selection: null };
@@ -102,6 +124,12 @@ test("saved report reconciles the linked month's cash flow and eligible Excel wi
   await expect(basis.getByRole("link", { name: "월별 검토 Excel" })).toHaveAttribute("href",
     `/api/projects/${projectId}/cashflow/export?anchorCalculationRunId=${calculationRunId}&scope=monthly_cashflow`);
   await expect(basis).toContainText("할인 스트레스");
+  const statement = page.getByRole("region", { name: "통합 사업수지", exact: true });
+  await expect(statement.getByRole("region", { name: "수입 소계" })).toContainText("710,000,000원");
+  await expect(statement.getByRole("region", { name: "수입 소계" })).toContainText("사업수지!K24");
+  await expect(statement.getByRole("region", { name: "사업이익 소계" })).toContainText("매출이익(세전) · 원본 참고, 총계 제외");
+  await expect(statement.getByRole("region", { name: "사업이익 소계" })).toContainText("사업수지!K149");
+  await expect(statement.getByRole("region", { name: "통합 사업수지의 저장 현금흐름" })).toContainText("500,000,000원");
   await expect(basis.getByRole("link", { name: "전체 PF 계산서 Excel" })).toHaveCount(0);
   await basis.getByRole("link", { name: "보고서 기준 계산 열기" }).click();
   await expect(page.getByRole("link", { name: "최신 현금흐름 열기" })).toHaveAttribute("href", `${workspace}/cashflow?track=pf`);
@@ -118,6 +146,8 @@ test("unmatched report bindings and saved-run responses do not offer a replaceme
   const basis = page.getByRole("region", { name: "보고서의 현금흐름 기준" });
   await expect(basis.getByRole("status")).toContainText("공통으로 저장된 기준 계산을 확인할 수 없습니다.");
   await expect(basis.getByRole("link")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "통합 사업수지", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("status").filter({ hasText: "보고서와 통합 사업수지에 연결된 계산 기록을 확인할 수 없습니다." })).toBeVisible();
   await page.goto(`${workspace}/cashflow?calculationRunId=${calculationRunId}`, { waitUntil: "domcontentloaded" });
   await expect(page.getByRole("alert").filter({ hasText: "요청한 현금흐름 실행과 응답이 일치하지 않습니다." })).toBeVisible();
   await expect(page.getByRole("link", { name: "편집용 사업수지 Excel" })).toHaveCount(0);
@@ -131,6 +161,9 @@ test("a snapshot report can download its own editable workbook as a review draft
   const requests = await openReport(page, "analysis");
   const basis = page.getByRole("region", { name: "보고서의 현금흐름 기준" });
   await expect(basis).toContainText("분석 초안");
+  const statement = page.getByRole("region", { name: "통합 사업수지", exact: true });
+  await expect(statement).toContainText("보고서와 연결된 저장 계산의 참고표입니다.");
+  await expect(statement.getByRole("region", { name: "수입 소계" })).toContainText("710,000,000원");
   await expect(basis.getByRole("link", { name: "편집용 사업수지 Excel" })).toHaveAttribute("href",
     `/api/projects/${projectId}/cashflow/export?anchorCalculationRunId=${calculationRunId}&scope=editable_cashflow`);
   await expect(basis.getByRole("link", { name: "월별 검토 Excel" })).toHaveCount(0);

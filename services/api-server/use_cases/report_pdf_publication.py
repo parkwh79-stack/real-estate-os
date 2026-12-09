@@ -12,6 +12,9 @@ from db.repositories.report_repository import (
     is_cash_flow_comparison_report,
 )
 from use_cases.formal_pf_cash_flow import verify_selected_cash_flow_recalculation
+from use_cases.report_integrated_feasibility import (
+    INTEGRATED_STATEMENT, INTEGRATED_STATEMENT_HASH, verify_integrated_statement,
+)
 from use_cases.report_pdf_candidate import (
     render_report_pdf_candidate,
     verify_report_pdf_candidate,
@@ -57,6 +60,14 @@ def check_report_run_lineage(report: dict, run: dict) -> None:
             verify_selected_cash_flow_recalculation(basis, artifacts.get("cashFlowRunRequest"), cash_flow)
         except (TypeError, ValueError) as exc:
             raise ReportPublicationConflict("선택한 저장 계산의 입력과 결과를 확인할 수 없습니다.") from exc
+    if INTEGRATED_STATEMENT in body or INTEGRATED_STATEMENT_HASH in body or INTEGRATED_STATEMENT in artifacts:
+        try:
+            if not basis or body.get(INTEGRATED_STATEMENT) != artifacts.get(INTEGRATED_STATEMENT):
+                raise ValueError("Integrated feasibility report lineage differs")
+            verify_integrated_statement(body, calculation_run_id=basis["calculationRunId"],
+                                        request=artifacts["cashFlowRunRequest"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ReportPublicationConflict("통합 사업수지가 선택한 저장 계산과 일치하지 않습니다.") from exc
 
 
 def run_for_report(orchestrations: Any, report: dict) -> dict:

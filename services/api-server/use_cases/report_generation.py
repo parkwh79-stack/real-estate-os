@@ -169,11 +169,13 @@ def generate_and_save_pf_report_use_case(
     input_data: Dict[str, Any] | None = None,
     *, cash_flow_run: Dict[str, Any] | None = None,
     calculation_runs: Dict[str, Any] | None = None,
+    integrated_feasibility_statement: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Generate and persist a PF review report through the report repository."""
     generated = generate_pf_report_use_case(project_data, input_data)
     if cash_flow_run is not None:
-        attach_cash_flow_basis(generated["structuredReport"], cash_flow_run)
+        attach_cash_flow_basis(generated["structuredReport"], cash_flow_run,
+                               integrated_statement=integrated_feasibility_statement)
     if calculation_runs:
         attach_calculation_bases(generated["structuredReport"], calculation_runs)
     attach_financing_basis(generated["structuredReport"])
