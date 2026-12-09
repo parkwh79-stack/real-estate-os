@@ -223,7 +223,7 @@ export function WorkbookReconciliation({ projectId }: { projectId: string }) {
   const sourceDocument = result?.sourceDocument;
   const fileName = sourceDocument?.originalFileName ?? sourceDocument?.fileName ?? "연결된 원본";
 
-  return <details className="min-w-0 rounded-xl border border-re-border bg-re-surface p-5">
+  return <details id="workbook-review" className="min-w-0 scroll-mt-24 rounded-xl border border-re-border bg-re-surface p-5">
     <summary className="cursor-pointer font-bold">Excel과 검토 입력 대사</summary>
     <p className="mt-2 text-sm text-re-secondary">원본 셀의 저장값과 현재 사업수지 입력을 원 단위로 대조합니다.</p>
     <button type="button" onClick={() => void load()} disabled={busy}

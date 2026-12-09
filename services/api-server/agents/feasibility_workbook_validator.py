@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from openpyxl import load_workbook
+from openpyxl.cell.cell import ERROR_CODES
 from openpyxl.worksheet.formula import ArrayFormula
 from openpyxl.worksheet.worksheet import Worksheet
 
@@ -392,6 +393,42 @@ def _numeric_check(name: str, lhs: float, rhs: float, tolerance: float) -> Dict[
     }
 
 
+def inspect_feasibility_workbook_formulas(workbook_path: str | Path) -> Dict[str, Any]:
+    """Inspect archived formulas without importing a draft or returning raw formula expressions."""
+    with_formula = load_workbook(workbook_path, data_only=False, read_only=True)
+    try:
+        with_values = load_workbook(workbook_path, data_only=True, read_only=True)
+        try:
+            integrity = _formula_integrity(with_formula, with_values, max_error_samples=5, cell_scan_limit=1_000_000)
+        finally:
+            with_values.close()
+    finally:
+        with_formula.close()
+
+    counts = integrity["cachedErrorCounts"]
+    error_codes = {*ERROR_CODES, "#SPILL!", "#CALC!", "#FIELD!", "#BLOCKED!", "#CONNECT!", "#UNKNOWN!"}
+    visible_counts = {code: count for code, count in counts.items() if code in error_codes}
+    other_count = sum(count for code, count in counts.items() if code not in error_codes)
+    if other_count:
+        visible_counts["기타 오류"] = other_count
+    sheet_counts = integrity["sheetErrorCounts"]
+    return {
+        **{key: integrity[key] for key in (
+            "formulaCount", "formulaRefCount", "hasBlockingFormulaErrors", "scanStatus", "cellScanLimit", "scopedSheetNames",
+        )},
+        "cachedErrorCounts": visible_counts,
+        "sheetErrorCounts": [{**row, "sheetName": row["sheetName"][:255]} for row in sheet_counts[:100]],
+        "sheetErrorCountsTruncated": len(sheet_counts) > 100,
+        "formulaRefSamples": [
+            {"sheetName": cell["sheetName"][:255], "cell": cell["cell"]} for cell in integrity["formulaRefSamples"]
+        ],
+        "cachedErrorSamples": [{
+            "sheetName": cell["sheetName"][:255], "cell": cell["cell"],
+            "value": cell["value"] if cell["value"] in error_codes else "기타 오류",
+        } for cell in integrity["cachedErrorSamples"]],
+    }
+
+
 def _formula_integrity(
     formula_wb: Any,
     value_wb: Any,
@@ -404,6 +441,7 @@ def _formula_integrity(
     cached_error_samples: List[Dict[str, Any]] = []
     formula_ref_samples: List[Dict[str, Any]] = []
     formula_ref_count = 0
+    sheet_error_counts: List[Dict[str, Any]] = []
     formula_count = 0
     array_formula_count = 0
     volatile_formula_counts: Dict[str, int] = {}
@@ -431,6 +469,9 @@ def _formula_integrity(
             truncated |= not dimensions_known or (
                 columns != formula_sheet.max_column or rows != formula_sheet.max_row
             )
+        sheet_cached_errors = 0
+        sheet_broken_references = 0
+        sheet_overlapping_errors = 0
         for formula_row, value_row in zip(formula_sheet.iter_rows(**dimensions), value_sheet.iter_rows(**dimensions)):
             for formula_cell, value_cell in zip(formula_row, value_row):
                 raw_formula = formula_cell.value
@@ -459,7 +500,9 @@ def _formula_integrity(
                                 "cell": coordinate,
                                 "formula": formula,
                             })
-                if value_cell.data_type == "e" and isinstance(value_cell.value, str):
+                has_cached_error = value_cell.data_type == "e" and isinstance(value_cell.value, str)
+                if has_cached_error:
+                    sheet_cached_errors += 1
                     cached_error_counts[value_cell.value] = cached_error_counts.get(value_cell.value, 0) + 1
                     if len(cached_error_samples) < max_error_samples:
                         cached_error_samples.append({
@@ -470,6 +513,9 @@ def _formula_integrity(
                         })
                 if is_formula and "#REF!" in formula.upper():
                     formula_ref_count += 1
+                    sheet_broken_references += 1
+                    if has_cached_error:
+                        sheet_overlapping_errors += 1
                     if len(formula_ref_samples) < max_error_samples:
                         formula_ref_samples.append({
                             "sheetName": value_sheet.title,
@@ -477,11 +523,21 @@ def _formula_integrity(
                             "formula": formula,
                         })
 
+        if sheet_cached_errors or sheet_broken_references:
+            sheet_error_counts.append({
+                "sheetName": value_sheet.title,
+                "affectedCellCount": sheet_cached_errors + sheet_broken_references - sheet_overlapping_errors,
+                "cachedErrorCount": sheet_cached_errors,
+                "formulaRefCount": sheet_broken_references,
+                "overlapCount": sheet_overlapping_errors,
+            })
+
     return {
         "formulaCount": formula_count,
         "arrayFormulaCount": array_formula_count,
         "cachedErrorCounts": cached_error_counts,
         "formulaRefCount": formula_ref_count,
+        "sheetErrorCounts": sheet_error_counts,
         "cachedErrorSamples": cached_error_samples,
         "formulaRefSamples": formula_ref_samples,
         "volatileFormulaCounts": volatile_formula_counts,

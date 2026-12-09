@@ -33,6 +33,7 @@ import {
 import { fetchCashFlowDependentRuns, fetchLatestCashflow, fetchSavedCashflow, type CashflowResult } from "../../../../lib/project-client";
 import { CashFlowReviewWorkspace } from "../../../../components/feasibility/cash-flow-review-workspace";
 import { ModelReviewWorkspace } from "../../../../components/feasibility/model-review-workspace";
+import { SavedFeasibilityDiagnosis } from "../../../../components/feasibility/saved-feasibility-diagnosis";
 import { WorkbookReconciliation } from "../../../../components/feasibility/workbook-reconciliation";
 import { StatutoryCostWorkspace } from "../../../../components/feasibility/statutory-cost-workspace";
 import { MarketSaleAssumptionReview } from "../../../../components/feasibility/market-sale-assumption-review";
@@ -440,6 +441,10 @@ export default function FeasibilityPage() {
         recalculatedRunId={recalculation?.projectId === projectId ? recalculation.runId : undefined}
         disabled={loading || running} onCalculated={onMonthlyCalculated} onBusyChange={setRunning} />
 
+      {!loading && cashflow?.artifactType === "calculation_run" && cashflow.runId &&
+        <SavedFeasibilityDiagnosis key={JSON.stringify([projectId, cashflow.runId])} projectId={projectId} runId={cashflow.runId}
+          inputHash={typeof cashflow.inputSnapshot?.financialInputHash === "string" ? cashflow.inputSnapshot.financialInputHash : undefined} />}
+
       {cashflow && peakOperatingShortfall > 0 && (
         <section aria-label="운영 가용현금 부족" className="rounded-xl border border-amber-300 bg-re-surface p-4 text-sm">
           <h2 className="font-bold">운영 가용현금 부족</h2>
@@ -455,12 +460,12 @@ export default function FeasibilityPage() {
       )}
       <MarketSaleAssumptionReview key={"market-price-" + projectId} projectId={projectId} cashflow={cashflow} onSaved={load} />
       <ApprovedSalePriceReview key={"approved-price-" + projectId} projectId={projectId} cashflow={cashflow} onSaved={load} />
-      <StatutoryCostWorkspace key={"statutory-" + projectId} projectId={projectId} cashflow={cashflow} loading={loading}
+      <div id="statutory-cost-review" className="scroll-mt-24"><StatutoryCostWorkspace key={"statutory-" + projectId} projectId={projectId} cashflow={cashflow} loading={loading}
         onOpenRun={load} onSaved={async (result) => {
         setRecalculation({ projectId, runId: result.calculationRunId });
         setFollowupExecution(readPfFollowupExecution(result));
         await load(result.calculationRunId);
-      }} />
+      }} /></div>
       <WorkbookReconciliation key={`workbook-${projectId}`} projectId={projectId} />
       <ModelReviewWorkspace key={`model-${projectId}`} projectId={projectId} />
 

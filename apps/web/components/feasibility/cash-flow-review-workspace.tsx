@@ -236,7 +236,7 @@ export function CashFlowReviewWorkspace({ projectId, cashflow, recalculatedRunId
     && [baseline, changed].every((id) => state?.availableRuns.some((run) => run.calculationRunId === id)));
   const selectionSaved = state?.selection?.saved && state.selection.baselineRunId === baseline && state.selection.comparisonRunId === changed;
   const unsavedSelection = selectionDirty || reserveDirty || Boolean(baseline && changed && !selectionSaved);
-  return <section aria-label="금융 검토안 계산과 비교" className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900">
+  return <section id="cash-flow-comparison" aria-label="금융 검토안 계산과 비교" className="scroll-mt-24 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900">
     <h2 className="font-black">금융 조건 변경안 계산·비교</h2>
     <p className="mt-2 text-sm text-slate-500">저장한 금액·사업기간·대출 조건으로 별도 검토안을 만듭니다. 원본과 승인된 기준안은 유지되며 결과는 분석용입니다.</p>
     <Link href={`/project/${encodeURIComponent(projectId)}/input-package`} className="mt-2 inline-block text-sm font-bold text-indigo-600">저장된 입력·대출 조건 확인</Link>

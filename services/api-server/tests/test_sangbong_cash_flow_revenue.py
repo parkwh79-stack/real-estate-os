@@ -354,6 +354,8 @@ def test_editable_cashflow_reconciles_captured_financing_and_rejects_mixed_basis
     run = {"inputSnapshot": request, "resultSnapshot": result}
     editable = editable_cashflow_inputs(run)
     assert editable["capturedWorkbook"] is True
+    assert editable["archivedPlan"]["declaredRevenueWon"] == 100
+    assert editable["archivedPlan"]["declaredCostWon"] == 80
     assert editable["openingWon"] == 0
     assert editable["periods"][0]["loanDrawWon"] == 60
     assert editable["periods"][0]["otherFundingInWon"] == 30
@@ -362,6 +364,17 @@ def test_editable_cashflow_reconciles_captured_financing_and_rejects_mixed_basis
     assert editable["periods"][1]["principalWon"] == 60
     assert editable["periods"][1]["otherFundingOutWon"] == 20
     assert editable["periods"][1]["closingWon"] == 25
+
+    first, second = result["monthlyCashFlow"]
+    first["cashOut"]["sourceBreakdown"] = {"row_151_공사비": 70, "row_187_학교용지부담금": 10}
+    first["cashIn"]["salesCollection"] = {"row_163_세액 환급": 5}
+    second["cashIn"]["salesCollection"] = {"row_123_공동주택": 85, "row_124_옵션": 5}
+    editable = editable_cashflow_inputs(run)
+    assert editable["archivedSource"]["fileHash"] == request["capturedWorkbookCashFlow"]["originalFileHash"]
+    assert [(row["sourceRow"], row["amountsWon"]) for row in editable["costBreakdown"]] == [(151, [70, 0]), (187, [10, 0])]
+    assert [(row["label"], row["amountsWon"]) for row in editable["receiptBreakdown"]] == [("공동주택", [0, 85]), ("옵션", [0, 5]), ("세액 환급", [5, 0])]
+    first["cashOut"]["sourceBreakdown"]["row_151_공사비"] -= 1
+    assert "costBreakdown" not in editable_cashflow_inputs(run)
 
     result["monthlyCashFlow"][1]["endingCash"] += 1
     with pytest.raises(ValueError, match="editable_cashflow_reconciliation_failed"):

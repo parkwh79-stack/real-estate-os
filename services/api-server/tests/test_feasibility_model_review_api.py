@@ -67,6 +67,32 @@ def test_model_review_rejects_unknown_policy_and_missing_inputs(normalized_cash_
     assert saved == []
 
 
+def test_saved_diagnosis_uses_same_run_and_keeps_tenant_and_ai_permissions(normalized_cash_flow, monkeypatch):
+    authority, _events, client, saved = normalized_cash_flow
+    response = client.post("/projects/p/cash-flow/run", json={})
+    assert response.status_code == 200, response.text
+    run = next(record for record in saved if record["engineKey"] == "cash_flow_engine")
+    original = deepcopy((authority.row, saved))
+
+    def scoped_lookup(_self, project_id, run_id):
+        assert project_id == "p"
+        return deepcopy(run) if run_id == run["calculationRunId"] else None
+
+    monkeypatch.setattr(projects.PostgresCalculationRunRepository, "get_run", scoped_lookup, raising=False)
+    endpoint = f"/projects/p/feasibility/model-review/{run['calculationRunId']}/diagnosis"
+    reader = {"x-test-role": "viewer"}
+    diagnosis = client.post(endpoint, headers=reader)
+    assert diagnosis.status_code == 200, diagnosis.text
+    assert diagnosis.headers["cache-control"] == "private, no-store"
+    assert diagnosis.json()["calculationRunId"] == run["calculationRunId"]
+    assert diagnosis.json()["financialInputHash"] == run["financialInputHash"]
+    assert diagnosis.json()["reportEligible"] is False
+    assert client.post(endpoint + "?use_local_ai=true", headers=reader).status_code == 403
+    assert client.post(endpoint, headers={"x-test-tenant": "tenant-b"}).status_code == 404
+    assert client.post("/projects/p/feasibility/model-review/foreign-run/diagnosis").status_code == 404
+    assert (authority.row, saved) == original
+
+
 MODEL_REVIEW = "/projects/p/feasibility/model-review"
 DRAW_DOCUMENTS = "/projects/p/feasibility/draw-condition-sources"
 DRAW_REVIEW_RUNS = "/projects/p/calculation-runs?engine_key=dated_financing&limit=5"

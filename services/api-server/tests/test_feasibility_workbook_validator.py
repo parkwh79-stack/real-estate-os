@@ -7,7 +7,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.workbook.defined_name import DefinedName
 
 from agents.feasibility_workbook_importer import import_feasibility_study_from_workbook
-from agents.feasibility_workbook_validator import validate_feasibility_workbook
+from agents.feasibility_workbook_validator import _formula_integrity, validate_feasibility_workbook
 from use_cases.parser_v2_records import ParserV2RecordStore
 from use_cases.workbook_parser_v2_bridge import (
     WorkbookParserV2BridgeBlocked,
@@ -147,6 +147,35 @@ def test_validate_feasibility_workbook_blocks_cached_excel_errors(tmp_path):
     assert result["status"] == "failed"
     assert result["formulaIntegrity"]["cachedErrorCounts"]["#DIV/0!"] == 1
     assert result["formulaIntegrity"]["hasBlockingFormulaErrors"] is True
+
+
+def test_sheet_error_totals_count_all_scanned_cells_even_when_samples_are_limited():
+    formulas = Workbook()
+    values = Workbook()
+    for workbook in (formulas, values):
+        workbook.active.title = "사업수지"
+        workbook.create_sheet("산출기초")
+        workbook.create_sheet("개요")
+        workbook["사업수지"]["C1"] = "#DIV/0!"
+        workbook["산출기초"]["A1"] = "#N/A"
+        workbook["개요"]["A1"] = 100
+    formulas["사업수지"]["A1"] = "=SUM(#REF!)"
+    formulas["사업수지"]["B1"] = "=#REF!*1000"
+    values["사업수지"]["A1"] = "#REF!"
+
+    result = _formula_integrity(formulas, values, max_error_samples=1)
+
+    assert result["formulaRefCount"] == 2
+    assert result["cachedErrorCounts"] == {"#REF!": 1, "#DIV/0!": 1, "#N/A": 1}
+    assert len(result["formulaRefSamples"]) == len(result["cachedErrorSamples"]) == 1
+    assert result["sheetErrorCounts"] == [
+        {"sheetName": "사업수지", "affectedCellCount": 3, "cachedErrorCount": 2, "formulaRefCount": 2, "overlapCount": 1},
+        {"sheetName": "산출기초", "affectedCellCount": 1, "cachedErrorCount": 1, "formulaRefCount": 0, "overlapCount": 0},
+    ]
+
+    limited = _formula_integrity(formulas, values, max_error_samples=1, cell_scan_limit=3)
+    assert limited["scanStatus"] == "partial"
+    assert limited["sheetErrorCounts"] == result["sheetErrorCounts"][:1]
 
 
 def _build_realytics_formula_export_workbook(

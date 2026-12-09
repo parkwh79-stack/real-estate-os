@@ -171,6 +171,40 @@ def test_archived_workbook_validation_binds_candidate_without_reupload(archive_w
     assert candidate.json()["status"] == "candidate" and candidate.json()["authoritative"] is False
 
 
+def test_archived_workbook_formula_diagnostics_do_not_build_draft_or_update_project(archive_workbook, monkeypatch):
+    authority, calls, client, source, _, storage, payload = archive_workbook
+    before = deepcopy(authority.row)
+
+    def forbid_write_or_full_validation(*_args, **_kwargs):
+        pytest.fail("Formula diagnostics must not build a draft or update any project record")
+
+    monkeypatch.setattr(authority, "update", forbid_write_or_full_validation)
+    monkeypatch.setattr(projects, "validate_feasibility_workbook", forbid_write_or_full_validation)
+    monkeypatch.setattr(projects, "import_feasibility_study_from_workbook", forbid_write_or_full_validation)
+    endpoint = "/projects/p/feasibility-workbook/validate-archive?diagnostics_only=true"
+    response = client.post(endpoint, json=payload)
+
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "private, no-store"
+    body = response.json()
+    integrity = body.pop("formulaIntegrity")
+    assert body == {
+        "schemaVersion": "realytics-workbook-formula-diagnostics-v1", "projectId": "p",
+        "archiveId": payload["archiveId"], "archiveVersionId": payload["expectedArchiveVersionId"],
+        "analysisOnly": True, "recalculated": False,
+    }
+    assert integrity["formulaRefCount"] == 1
+    assert integrity["hasBlockingFormulaErrors"] is True
+    assert integrity["formulaRefSamples"] == [{"sheetName": "2. 캐쉬_분양률100%", "cell": "A1"}]
+    assert integrity["sheetErrorCounts"][0]["affectedCellCount"] == 1
+    assert authority.row == before
+    assert storage.range_calls == [(source["archiveObjectKey"], 0, source["fileSizeBytes"] - 1, "version-1", '"range-etag"')]
+    assert [params[1] for _, params in calls] == ["source_document_workbook_formula_view"]
+    assert client.post(endpoint, json={**payload, "expectedArchiveVersionId": "older-version"}).status_code == 409
+    assert client.post(endpoint, json=payload, headers={"x-test-deny": "true"}).status_code == 403
+    assert len(storage.range_calls) == len(calls) == 1
+
+
 @pytest.mark.parametrize(("case", "expected"), [
     ("stale_version", 409), ("tampered_bytes", 409), ("unverified", 404), ("wrong_tenant", 404),
     ("unauthorized", 403), ("unsupported", 422), ("concurrent_write", 409),

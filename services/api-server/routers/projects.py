@@ -65,7 +65,7 @@ from uuid import uuid4
 from time import monotonic
 from agents.ai_connection import resolve_ai_context
 from agents.feasibility_workbook_importer import import_feasibility_study_from_workbook
-from agents.feasibility_workbook_validator import validate_feasibility_workbook
+from agents.feasibility_workbook_validator import inspect_feasibility_workbook_formulas, validate_feasibility_workbook
 from agents.parser_agent import PARSER_AGENT_VERSION, ParserAgent
 from agents.parser_provenance import attach_parser_field_provenance
 from agents.risk_report_workbook_importer import import_risk_report_workbook
@@ -1776,7 +1776,7 @@ async def validate_uploaded_feasibility_workbook(project_id: str, file: UploadFi
 
 
 def _validate_feasibility_workbook_content(
-    project_id: str, content: bytes, suffix: str, upload_meta: Dict[str, Any],
+    project_id: str, content: bytes, suffix: str, upload_meta: Dict[str, Any], *, diagnostics_only: bool = False,
 ) -> Dict[str, Any]:
     from parsing_platform.source_review_candidates import PROFILE_ID, PROFILE_VERSION
 
@@ -1784,6 +1784,11 @@ def _validate_feasibility_workbook_content(
         tmp_path = os.path.join(directory, "source-workbook" + suffix)
         with open(tmp_path, "wb") as temporary_workbook:
             temporary_workbook.write(content)
+        if diagnostics_only:
+            try:
+                return {"formulaIntegrity": inspect_feasibility_workbook_formulas(tmp_path)}
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail={"error": "archived_workbook_formula_read_failed"}) from exc
         feasibility_study_v2_draft = None
         validation: Dict[str, Any] = {}
         try:
@@ -3015,8 +3020,10 @@ async def validate_project_feasibility_workbook(
 
 
 @router.post("/{project_id}/feasibility-workbook/validate-archive")
-def validate_archived_feasibility_workbook(project_id: str, request: Request, response: Response, input_data: Dict[str, Any]):
-    """Validate one pinned, already archived workbook and bind its review draft."""
+def validate_archived_feasibility_workbook(
+    project_id: str, request: Request, response: Response, input_data: Dict[str, Any], diagnostics_only: bool = Query(False),
+):
+    """Inspect a pinned workbook or validate it for use as a review draft."""
     from zipfile import BadZipFile
     from parsing_platform.adapters import MAX_SOURCE_BYTES, inspect_office_container_safety
 
@@ -3075,6 +3082,21 @@ def validate_archived_feasibility_workbook(project_id: str, request: Request, re
         "originalFileName": filename,
         "archiveVersionId": expected_version,
     }
+    if diagnostics_only:
+        result = _validate_feasibility_workbook_content(project_id, content, suffix, draft_source, diagnostics_only=True)
+        record_sensitive_project_event(
+            request, event_type="source_document_workbook_formula_view", project_id=project_id,
+            metadata={
+                "archiveId": archive_id, "archiveVersionId": expected_version,
+                "scanStatus": result["formulaIntegrity"]["scanStatus"], "authorization": authz.get("authorization"),
+            },
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        return {
+            "schemaVersion": "realytics-workbook-formula-diagnostics-v1", "projectId": project_id,
+            "archiveId": archive_id, "archiveVersionId": expected_version, "analysisOnly": True, "recalculated": False,
+            **result,
+        }
     result = _validate_feasibility_workbook_content(project_id, content, suffix, draft_source)
     validation = result["validation"]
     if result["feasibilityStudyV2Draft"] is None or validation.get("status") not in {"passed", "needs_review"}:
@@ -3773,6 +3795,35 @@ def get_project_calculation_run(
         raise HTTPException(status_code=404, detail="이 프로젝트에서 계산을 찾을 수 없습니다.")
     response.headers["Cache-Control"] = "private, no-store"
     return record
+
+
+@router.post("/{project_id}/feasibility/model-review/{calculation_run_id}/diagnosis")
+def diagnose_saved_feasibility_model(
+    project_id: str, request: Request, response: Response,
+    calculation_run_id: str = ApiPath(min_length=1, max_length=200),
+    use_local_ai: bool = Query(False),
+):
+    from use_cases.ai_feasibility_model_review import ai_review_context, review_feasibility_model
+
+    authorization = authorize_request(request, "project:analyze" if use_local_ai else "project:read")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    record = _scoped_calculation_run(project_id, request, calculation_run_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="이 프로젝트에서 저장 계산을 찾을 수 없습니다.")
+    context = None
+    if use_local_ai:
+        context = ai_review_context(
+            user_id=verified_actor_id(authorization),
+            tenant_id=str(tenant_id_from_request(request) or ""),
+            project_id=project_id,
+            calculation_run_id=calculation_run_id,
+        )
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return review_feasibility_model(record, ai_context=context)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="이 실행의 입력과 현금흐름을 대조할 수 없습니다.") from exc
 
 
 @router.get("/{project_id}/statutory-cost-review")

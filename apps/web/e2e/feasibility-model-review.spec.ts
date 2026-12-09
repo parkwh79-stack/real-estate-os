@@ -42,6 +42,20 @@ test("사업수지 화면에서 운영 부족과 Excel 차이를 확인하고 �
               sourceLocator: { sheetName: "현금흐름", cell: "V187" } }],
           }],
         }] } };
+    } else if (url.pathname.endsWith("/feasibility/model-review/baseline-run/diagnosis")) {
+      expect(route.request().method()).toBe("POST");
+      body = { schemaVersion: "realytics-ai-feasibility-model-review-v1", calculationRunId: "baseline-run",
+        financialInputHash: "f".repeat(64), mode: "deterministic",
+        aiStatus: url.searchParams.get("use_local_ai") === "true" ? "local_unavailable" : "not_requested",
+        analysisOnly: true, reportEligible: false, basis: { periodCount: 185, baseMonth: "2025-03" },
+        summary: { totalReceiptsWon: 100_000_000, totalPaymentsWon: 50_000_000, peakFundingNeedWon: 10_000_000 },
+        findings: [{ id: "test-source", severity: "review", title: "입금 시점 확인", detail: "원본 수금 계획을 확인하세요.",
+          action: "수금 시트를 검토하세요.", evidence: [{ label: "첫 계약금", value: 1_000_000, unit: "KRW",
+            sourceLocator: { sheetName: "현금흐름", cell: "J13" } }] }],
+        nextModels: [{ id: "monthly_basis", title: "기준월·현금흐름", description: "원본으로 이동" }] };
+    } else if (url.pathname.endsWith("/cashflow-export-eligibility")) {
+      body = { anchorCalculationRunId: "baseline-run",
+        scopes: { full: { available: false }, monthly_cashflow: { available: false }, editable_cashflow: { available: true } } };
     } else if (url.pathname.endsWith("/feasibility/model-review")) {
       const inputSnapshot = route.request().postDataJSON() as Record<string, unknown>;
       expect(inputSnapshot.model).toBe("dated_financing");
@@ -56,7 +70,16 @@ test("사업수지 화면에서 운영 부족과 Excel 차이를 확인하고 �
   });
   await page.goto("/project/model-demo/feasibility");
   await expect(page.getByRole("region", { name: "운영 가용현금 부족" })).toContainText("최대 100,000,000원");
-  await page.getByText("Excel과 검토 입력 대사", { exact: true }).click();
+  const diagnosis = page.getByRole("region", { name: "사업수지 모델 검토" });
+  await diagnosis.getByRole("button", { name: "저장 계산 검토" }).click();
+  await expect(diagnosis).toContainText("185개 기간 · 분석용");
+  await expect(diagnosis).toContainText("입금 시점 확인");
+  await diagnosis.getByText("검토 근거 보기", { exact: true }).click();
+  await expect(diagnosis.getByText("첫 계약금 · 1,000,000원 · 현금흐름!J13", { exact: true })).toBeVisible();
+  await diagnosis.getByRole("button", { name: "로컬 AI로 보완 순서 검토" }).click();
+  await expect(diagnosis).toContainText("사용 가능한 로컬 AI 설정이 없어 규칙 기반 검토 결과를 표시합니다.");
+  await diagnosis.getByRole("link", { name: "기준월·현금흐름" }).click();
+  await expect(page.getByText("Excel과 검토 입력 대사", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "최신 입력 대사" }).click();
   await expect(page.getByRole("row", { name: /총사업비/ })).toContainText("수지!A1");
   await expect(page.getByRole("row", { name: /총사업비/ })).toContainText("20원");

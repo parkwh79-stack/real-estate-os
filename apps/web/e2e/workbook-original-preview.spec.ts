@@ -7,7 +7,7 @@ const fileName = "합성검증_상봉_브릿지론현황.xlsx";
 const identity = { archiveId, sourceSha256: archiveId, fileName, archiveVersionId: "source-v1", archiveETag: "etag-v1", archiveIntegrityStatus: "verified", analysisOnly: true, approvalEligible: false };
 
 async function fixture(page: Page, options: { candidate?: boolean; viewer?: boolean; sheetsStatus?: number; mismatchedCells?: boolean; unknownDimensions?: boolean; feasibilityWorkbook?: boolean; evidencePermission?: boolean } = {}) {
-  const state = { candidate: Boolean(options.candidate), cellRequests: [] as URLSearchParams[], extractions: [] as Record<string, unknown>[], mutations: [] as string[], sheetsStatus: options.sheetsStatus ?? 200, mismatchedCells: options.mismatchedCells ?? false, validations: [] as Record<string, unknown>[], candidateSaves: [] as Record<string, unknown>[], validationStatus: 200, mismatchedValidation: false };
+  const state = { candidate: Boolean(options.candidate), cellRequests: [] as URLSearchParams[], extractions: [] as Record<string, unknown>[], mutations: [] as string[], sheetsStatus: options.sheetsStatus ?? 200, mismatchedCells: options.mismatchedCells ?? false, validations: [] as Record<string, unknown>[], diagnoses: [] as Record<string, unknown>[], candidateSaves: [] as Record<string, unknown>[], validationStatus: 200, mismatchedValidation: false };
   await page.route("**/api/backend/**", async (route) => {
     const request = route.request(); const path = new URL(request.url()).pathname;
     const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
@@ -61,17 +61,24 @@ async function fixture(page: Page, options: { candidate?: boolean; viewer?: bool
       return reply({ candidateOnly: true, authoritative: false, parsingRun: { projectId, parsingRunId: "run-new", executionStatus: "completed" }, candidateCollection: { candidateCount: body.archiveId === archiveId ? 1 : 0 } }, 201);
     }
     if (path.endsWith("/feasibility-workbook/validate-archive") && request.method() === "POST") {
-      state.validations.push(request.postDataJSON());
+      const diagnosticsOnly = new URL(request.url()).searchParams.get("diagnostics_only") === "true";
+      (diagnosticsOnly ? state.diagnoses : state.validations).push(request.postDataJSON());
       const version = state.mismatchedValidation ? "other-version" : identity.archiveVersionId;
       if (state.validationStatus === 409) return reply({ detail: { error: "archived_workbook_version_changed" } }, 409);
+      const formulaIntegrity = {
+        formulaCount: 81, formulaRefCount: 6, cachedErrorCounts: { "#DIV/0!": 3 }, hasBlockingFormulaErrors: true,
+        sheetErrorCounts: [{ sheetName: "sheet", affectedCellCount: 7, cachedErrorCount: 3, formulaRefCount: 6, overlapCount: 2 }],
+        formulaRefSamples: [{ sheetName: "sheet", cell: "F4" }],
+        cachedErrorSamples: [{ sheetName: "sheet", cell: "G4", value: "#DIV/0!" }], scopedSheetNames: ["sheet"],
+      };
+      if (diagnosticsOnly) return reply({
+        schemaVersion: "realytics-workbook-formula-diagnostics-v1", projectId, archiveId,
+        archiveVersionId: version, analysisOnly: true, recalculated: false, formulaIntegrity,
+      });
       return reply({
         project_id: projectId,
         upload: { archiveId, originalFileHash: archiveId, archiveVersionId: version, feasibilityStudyV2DraftHash: "f".repeat(64) },
-        validation: { status: "needs_review", sourceDocumentHash: archiveId, formulaIntegrity: {
-          formulaCount: 81, formulaRefCount: 6, cachedErrorCounts: { "#DIV/0!": 3 }, hasBlockingFormulaErrors: true,
-          formulaRefSamples: [{ sheetName: "sheet", cell: "F4" }],
-          cachedErrorSamples: [{ sheetName: "sheet", cell: "G4", value: "#DIV/0!" }], scopedSheetNames: ["sheet"],
-        } },
+        validation: { status: "needs_review", sourceDocumentHash: archiveId, formulaIntegrity },
         feasibilityStudyV2Draft: { version: "realytics-feasibility-study-v2", project_id: projectId },
       });
     }
@@ -172,13 +179,22 @@ test("archived feasibility validates the selected version and saves a replacemen
   const state = await fixture(page, { feasibilityWorkbook: true });
   const action = page.getByRole("region", { name: "보관 사업수지 검증" });
   await expect(action.getByRole("button", { name: "보관 Excel 재검증" })).toBeVisible({ timeout: 20_000 });
+  await action.getByRole("button", { name: "원본 수식 검사" }).click();
+  await expect(action.getByText("저장된 수식과 오류를 검사했습니다. Excel 수식 재계산은 별도입니다.")).toBeVisible();
+  await expect(action.getByRole("table", { name: "시트별 수식 오류" })).toBeVisible();
+  await expect(action.getByRole("button", { name: "현재 검토 후보를 이 원본으로 바꾸기" })).toHaveCount(0);
+  expect(state.diagnoses).toEqual([{ archiveId, expectedArchiveVersionId: identity.archiveVersionId }]);
   expect(state.validations).toEqual([]);
+  expect(state.candidateSaves).toEqual([]);
   await action.getByRole("button", { name: "보관 Excel 재검증" }).click();
   await expect(action.getByText("수식 오류가 있어 정식 입력 승인 전에 수정이 필요합니다.")).toBeVisible();
   expect(state.validations).toEqual([{ archiveId, expectedArchiveVersionId: identity.archiveVersionId }]);
   await expect(action.getByText("검사한 수식 81건")).toBeVisible();
   await expect(action.getByText("끊어진 참조 6건")).toBeVisible();
   await expect(action.getByText("저장 결과 #DIV/0! 3건")).toBeVisible();
+  const breakdown = action.getByRole("table", { name: "시트별 수식 오류" });
+  await expect(breakdown.getByRole("rowheader", { name: "sheet" })).toBeVisible();
+  await expect(breakdown.getByRole("cell")).toHaveText(["7건", "3건", "6건", "2건"]);
   await action.getByText("수식 오류가 발생한 시트·셀 보기").click();
   await expect(action.getByText("sheet!F4 · 끊어진 참조")).toBeVisible();
   await expect(action.getByText("sheet!G4 · 저장 결과 오류 #DIV/0!")).toBeVisible();
