@@ -6885,8 +6885,9 @@ def _formal_pf_project_source(
             })
         input_data = {}
     source = _hydrated_project_source(project_id, input_data, authoritative_source)
-    source = {key: value for key, value in source.items()
-              if key not in {FORMAL_PF_CASH_FLOW_BASIS_KEY, FORMAL_PF_INTEGRATED_STATEMENT_KEY}}
+    review_keys = {FORMAL_PF_CASH_FLOW_BASIS_KEY, FORMAL_PF_INTEGRATED_STATEMENT_KEY}
+    if not review_keys.isdisjoint(source):
+        source = {key: value for key, value in source.items() if key not in review_keys}
     if selection is None:
         return source
     try:
