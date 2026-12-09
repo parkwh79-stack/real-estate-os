@@ -10,13 +10,13 @@ class ReportCashFlowBasis(BaseModel):
 
 
 ReportCalculationSlot = Literal[
-    "feasibility", "pf", "returns", "waterfall", "unsold_ltv", "tranche_recovery", "permit_schedule", "discount_stress",
+    "feasibility", "pf", "returns", "waterfall", "unsold_ltv", "tranche_recovery", "permit_schedule", "discount_stress", "pf_liquidity_sizing",
 ]
 
 
 class ReportCalculationSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    calculationBases: dict[ReportCalculationSlot, ReportCashFlowBasis] = Field(min_length=1, max_length=8)
+    calculationBases: dict[ReportCalculationSlot, ReportCashFlowBasis] = Field(min_length=1, max_length=9)
 
 
 PHASE_11_TEMPLATE = "phase-11-pf-review"

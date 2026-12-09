@@ -2,6 +2,11 @@
 from copy import deepcopy
 import math
 
+from use_cases.report_pf_funding import (
+    SECTION as FUNDING_SECTION, SLOT as FUNDING_SLOT, TITLE as FUNDING_TITLE,
+    funding_reference, funding_section, validate_funding_basis,
+)
+
 from use_cases.cash_flow_comparison import content_hash, run_issues, run_summary
 from use_cases.report_permit_schedule import permit_schedule_section, valid_permit_schedule_run
 from use_cases.report_integrated_feasibility import attach_integrated_statement, verify_integrated_statement
@@ -20,6 +25,7 @@ CALCULATION_SLOTS = {
     "tranche_recovery": ("트랜치 회수 시나리오", ("tranche_recovery",)),
     "permit_schedule": ("인허가 지연 비교", ("dated_financing",)),
     "discount_stress": (STRESS_TITLE, ("discount_stress",)),
+    FUNDING_SLOT: (FUNDING_TITLE, (FUNDING_SLOT,)),
 }
 CALCULATION_NOTE = (
     "각 항목은 표시된 저장 계산의 입력·결과를 사용합니다. 서로 다른 계산의 입력 정합성이나 실제 약정이 "
@@ -58,6 +64,9 @@ def calculation_issue(run: dict, slot: str) -> str | None:
         if slot == "discount_stress":
             discount_stress_reference(run)
             valid = True
+        elif slot == FUNDING_SLOT:
+            funding_reference(run)
+            valid = True
         elif slot == "permit_schedule":
             valid = valid_permit_schedule_run(run)
         elif run["engineKey"] == "development_feasibility":
@@ -87,6 +96,8 @@ def calculation_issue(run: dict, slot: str) -> str | None:
 def calculation_choice(run: dict, slot: str) -> dict:
     issue = calculation_issue(run, slot)
     reference = discount_stress_reference(run) if issue is None and slot == "discount_stress" else {}
+    if issue is None and slot == FUNDING_SLOT:
+        reference = funding_reference(run)
     return {"slot": slot, **reference, "label": CALCULATION_SLOTS[slot][0],
             "calculationRunId": run.get("calculationRunId"), "createdAt": run.get("createdAt"),
             "engineKey": run.get("engineKey"), "eligible": issue is None, "issue": issue,
@@ -131,7 +142,9 @@ def calculation_sections(runs: dict, *, note: str = CALCULATION_NOTE) -> dict:
             stress["resultSnapshot"], parent_id=reference["parentCalculationRunId"],
             financial_hash=reference["financialInputHash"], calculation_id=stress["calculationRunId"],
         )
-    if not (runs.keys() - {"permit_schedule", "discount_stress"}):
+    if funding := runs.get(FUNDING_SLOT):
+        appendix[FUNDING_SECTION] = funding_section(funding)
+    if not (runs.keys() - {"permit_schedule", "discount_stress", FUNDING_SLOT}):
         return appendix
     return {
         **appendix,
@@ -147,6 +160,7 @@ def calculation_sections(runs: dict, *, note: str = CALCULATION_NOTE) -> dict:
 
 def attach_calculation_bases(report: dict, runs: dict) -> None:
     validate_discount_stress_basis(report.get("cashFlowCalculationSnapshot"), runs.get("discount_stress"))
+    validate_funding_basis(report.get("cashFlowCalculationSnapshot"), runs.get(FUNDING_SLOT))
     report["calculationSnapshots"] = deepcopy(runs)
     report["calculationSnapshotsHash"] = content_hash(runs)
     report["reportEligible"] = False
@@ -179,6 +193,7 @@ def verify_calculation_bases(report: dict, *, project_id: str, tenant_id: str | 
                 or calculation_issue(run, slot)):
             raise ValueError("Invalid calculation scope or payload")
     validate_discount_stress_basis(report.get("cashFlowCalculationSnapshot"), runs.get("discount_stress"))
+    validate_funding_basis(report.get("cashFlowCalculationSnapshot"), runs.get(FUNDING_SLOT))
     note = CONNECTED_CALCULATION_NOTE if "financingBasis" in report else CALCULATION_NOTE
     for key, expected in calculation_sections(runs, note=note).items():
         if report["sections"].get(key) != expected:

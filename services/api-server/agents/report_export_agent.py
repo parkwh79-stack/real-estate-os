@@ -221,7 +221,7 @@ class ReportExportAgent:
         """All formats consume the saved body and saved provenance, never live reviews."""
         rows = [(meta, (report.get("sections") or {}).get(meta.get("key")))
                 for meta in report.get("sectionOrder") or []]
-        if (report.get("calculationSnapshots") or {}).keys() - {"permit_schedule"}:
+        if (report.get("calculationSnapshots") or {}).keys() - {"permit_schedule", "pf_liquidity_sizing"}:
             rows = [(meta, {"표시 안내": ReportExportAgent.ENGINE_INPUT_NOTE, **value})
                     if meta.get("key") in {"businessFeasibility", "salesRevenueDistribution", "exitStrategy"}
                     and isinstance(value, dict) else (meta, value) for meta, value in rows]
@@ -239,6 +239,11 @@ class ReportExportAgent:
         sensitivity = (report.get("sections") or {}).get(SECTION)
         if sensitivity:
             rows.append(({"index": "부록", "key": SECTION, "title": TITLE}, sensitivity))
+        from use_cases.report_pf_funding import SECTION as FUNDING_SECTION, TITLE as FUNDING_TITLE
+
+        funding = (report.get("sections") or {}).get(FUNDING_SECTION)
+        if funding:
+            rows.append(({"index": "부록", "key": FUNDING_SECTION, "title": FUNDING_TITLE}, funding))
         permit_schedule = (report.get("sections") or {}).get("permitScheduleComparison")
         if permit_schedule:
             permit_run = (report.get("calculationSnapshots") or {}).get("permit_schedule")

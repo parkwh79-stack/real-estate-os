@@ -280,15 +280,20 @@ test("duplicate creation is blocked and a response after navigation is ignored",
 
 test("PF funding draft is bound to the report's cash flow, reopened and downloaded", async ({ page }) => {
   const { panel, selector, snapshot } = await fixture(page);
+  const singleDraw = { status: "covered_through_maturity", drawMonth: "2026-01", principalWon: 500, minimumCashWon: 0,
+    drawCount: 1, totalFinancingCostWon: 20, firstShortfallMonth: "2026-01", minimumProjectedCashWon: 0, firstUncoveredMonth: null,
+    endingOutstandingPrincipalWon: 0, maturityShortfallWon: 0,
+    monthly: [{ month: "2026-01", monthIndex: 9, sourceCell: "S240", baseClosingCashWon: -500,
+      drawWon: 500, interestWon: 0, feeWon: 0, principalRepaidWon: 0, projectedClosingCashWon: 0 }] };
   const paymentPlan = {
     calculationRunId: "sizing-saved-9",
     inputSnapshot: { parentCalculationRunId: snapshot.calculationRunId, stage: "main_pf", basisMode: "supplemental" },
     resultSnapshot: {
-      sizing: { status: "covered_through_maturity", drawMonth: "2026-01", principalWon: 500, minimumCashWon: 0,
-        firstShortfallMonth: "2026-01", minimumProjectedCashWon: 0, firstUncoveredMonth: null,
-        endingOutstandingPrincipalWon: 0, maturityShortfallWon: 0,
-        monthly: [{ month: "2026-01", monthIndex: 9, sourceCell: "S240", baseClosingCashWon: -500,
-          drawWon: 500, interestWon: 0, feeWon: 0, principalRepaidWon: 0, projectedClosingCashWon: 0 }] },
+      sizing: singleDraw,
+      comparison: { cashBasis: "saved_available_operating_cash", reserve: { requiredReserveWon: 0 },
+        singleDraw, stagedDraw: { ...singleDraw, principalWon: 490, drawCount: 2, totalFinancingCostWon: 10 } },
+      costUses: { categoryTotalsWon: { essential: 1000, unclassified: 100 },
+        items: [{ category: "essential", label: "토지비", grossPaymentsWon: 1000 }] },
       baseline: { recordedPlanMinCashWon: -500, archivedPfDrawWon: 0 },
       termSheet: { title: "본PF 추가 대출 거래조건서 초안",
         rows: [{ label: "추가 대출 필요액", value: "500원" }],
@@ -299,10 +304,15 @@ test("PF funding draft is bound to the report's cash flow, reopened and download
   await page.route("**/api/backend/projects/basis/pf-liquidity-sizing**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
+    if (url.pathname.endsWith("/sizing-saved-9/report")) {
+      expect(request.postDataJSON()).toEqual({ sourceReportId: "frozen-pf" });
+      return route.fulfill({ json: { report_id: "frozen-pf" } });
+    }
     if (request.method() === "POST") {
       expect(request.postDataJSON()).toEqual({ anchorCalculationRunId: snapshot.calculationRunId, stage: "main_pf",
         basisMode: "supplemental", minimumCashWon: 0, annualInterestRatePct: null, upfrontFeeRatePct: null,
-        availableFromMonth: null, maturityMonth: "2026-02" });
+        availableFromMonth: null, maturityMonth: "2026-02", compareDrawStrategies: true,
+        useSourceTerms: true, reservePercentOfEssentialCost: null, scheduledPrincipalWon: null });
       created = true;
       return route.fulfill({ json: paymentPlan });
     }
@@ -326,6 +336,10 @@ test("PF funding draft is bound to the report's cash flow, reopened and download
   await section.getByRole("button", { name: "계산하고 분석 초안 저장" }).click();
   await expect(section.getByRole("heading", { name: paymentPlan.resultSnapshot.termSheet.title })).toBeVisible();
   await expect(section.getByText("조달안 적용 후 최저잔액 · M9 · 2026-01", { exact: true })).toBeVisible();
+  await expect(section.getByRole("link", { name: "저장한 PF 보고서 열기" })).toBeVisible();
+  await expect(section.getByRole("region", { name: "일시·분할 인출 비교" })).toContainText("490원");
+  await section.getByText("필수 사업비와 분류 근거", { exact: true }).click();
+  await expect(section.getByText("필수 사업비 · 토지비 · 1,000원", { exact: true })).toBeVisible();
   await page.reload({ waitUntil: "domcontentloaded" });
   await section.locator(":scope > summary").click();
   await section.getByLabel("저장 초안 다시 열기").selectOption(paymentPlan.calculationRunId);

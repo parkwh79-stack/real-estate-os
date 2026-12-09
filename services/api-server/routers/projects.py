@@ -4419,10 +4419,8 @@ def get_project_cashflow_export_eligibility(
     return {"anchorCalculationRunId": anchor_calculation_run_id, "scopes": scopes}
 
 
-def _integrated_statement_for_run(project_id: str, project: dict, request: Request, run: dict,
-                                  *, allow_archived_detail: bool, periods: list[dict] | None = None):
-    from use_cases.integrated_feasibility_statement import build_integrated_feasibility_statement
-
+def _archived_workbook_for_run(project_id: str, project: dict, request: Request, run: dict,
+                               *, allow_archived_detail: bool) -> bytes | None:
     content = None
     inputs = run.get("inputSnapshot") or {}
     result = run.get("resultSnapshot") or {}
@@ -4452,6 +4450,14 @@ def _integrated_statement_for_run(project_id: str, project: dict, request: Reque
             except (HTTPException, BadZipFile, OSError, ValueError):
                 # Keep the immutable saved-plan totals available when source detail cannot be read.
                 pass
+    return content
+
+
+def _integrated_statement_for_run(project_id: str, project: dict, request: Request, run: dict,
+                                  *, allow_archived_detail: bool, periods: list[dict] | None = None):
+    from use_cases.integrated_feasibility_statement import build_integrated_feasibility_statement
+
+    content = _archived_workbook_for_run(project_id, project, request, run, allow_archived_detail=allow_archived_detail)
     return build_integrated_feasibility_statement(run, archived_workbook=content, periods=periods)
 
 
@@ -6463,9 +6469,11 @@ def generate_report(project_id: str, request: Request, input_data: Dict[str, Any
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from exc
         from use_cases.report_discount_stress import validate_discount_stress_basis
+        from use_cases.report_pf_funding import SLOT as funding_slot, validate_funding_basis
 
         try:
             validate_discount_stress_basis(cash_flow_run, calculation_runs.get("discount_stress"))
+            validate_funding_basis(cash_flow_run, calculation_runs.get(funding_slot))
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         input_data = {key: value for key, value in input_data.items() if key not in {"cashFlowBasis", "calculationBases"}}

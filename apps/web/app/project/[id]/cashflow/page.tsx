@@ -246,7 +246,7 @@ function CashflowWorkspace({ projectId, requestedRunId, track }: {
         ? <><CashflowExportOptions projectId={projectId} runId={cashflow.runId} />
           <CashflowWorkbookEdits key={`workbook-edits-${projectId}`} projectId={projectId} track={track} />
           {cashflow.periodBasis?.kind === "calendar_monthly" ? <PfLiquiditySizing key={`pf-sizing-${cashflow.runId}`}
-            projectId={projectId} runId={cashflow.runId}
+            projectId={projectId} runId={cashflow.runId} track={track}
             supportsReplacement={(cashflow.inputSnapshot?.capturedWorkbookCashFlow as { sourceProfile?: string } | undefined)?.sourceProfile === "sangbong-sale-feasibility"} /> : null}</> : null}
 
       {!viewingSavedRun ? <>

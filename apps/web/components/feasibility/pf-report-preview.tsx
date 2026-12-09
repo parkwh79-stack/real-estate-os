@@ -217,6 +217,8 @@ export function PfReportPreview({ content, markdown, title, status, version, loa
     ["최대 자금 부족", typeof summary.maxMinus === "number" && summary.maxMinus <= 0 ? Math.abs(summary.maxMinus) : undefined],
     ["기말 현금 잔액", summary.endingCash],
   ] as const;
+  const funding = statementRunId && asRecord(sections.pfFundingComparison)["기준 현금흐름 계산"] === statementRunId
+    ? sections.pfFundingComparison : undefined;
   const sensitivity = statementRunId && asRecord(sections.discountStressSensitivity)["기준 현금흐름 계산"] === statementRunId
     ? sections.discountStressSensitivity : undefined;
   const hasSections = Array.from(sectionOrder.keys()).some((key) => key in sections);
@@ -262,6 +264,10 @@ export function PfReportPreview({ content, markdown, title, status, version, loa
       {!loading && snapshot?.calculationRunId ? (
         cashflow ? <CashFlowPeriodChart cashflow={cashflow} /> : <p className={card + " flex items-center gap-2 p-4 text-sm text-slate-600 dark:text-slate-300"}><BarChart3 className="h-4 w-4 shrink-0" aria-hidden="true" /> 저장된 기간별 현금흐름이 없습니다.</p>
       ) : null}
+
+      {!loading && funding ? <ReportDisclosure className={card + " px-4 py-3"} title="PF 일시·분할 인출과 필수사업비">
+        {() => <div className="space-y-3 py-3 text-sm leading-6"><SectionValue value={funding} label="PF 인출 비교" /></div>}
+      </ReportDisclosure> : null}
 
       {!loading && sensitivity ? <ReportDisclosure className={card + " px-4 py-3"} title="할인 민감도와 최소 EXIT 분양률">
         {() => <div className="space-y-3 py-3 text-sm leading-6">

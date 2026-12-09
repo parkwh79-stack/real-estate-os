@@ -598,6 +598,7 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
       {report?.report?.cashFlowCalculationSnapshot?.calculationRunId ? <PfLiquiditySizing
         key={report.report.cashFlowCalculationSnapshot.calculationRunId}
         projectId={projectId} runId={report.report.cashFlowCalculationSnapshot.calculationRunId}
+        reportId={report.report_id} track={track}
         supportsReplacement={(report.report.cashFlowCalculationSnapshot.inputSnapshot?.capturedWorkbookCashFlow as { sourceProfile?: string } | undefined)?.sourceProfile === "sangbong-sale-feasibility"} /> : null}
       <ComparisonReportReview projectId={projectId} reportId={report?.report_id} snapshot={report?.report?.cashFlowComparisonSnapshot}
         cashFlowSnapshot={report?.report?.cashFlowCalculationSnapshot}

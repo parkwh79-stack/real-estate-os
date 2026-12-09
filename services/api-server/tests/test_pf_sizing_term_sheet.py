@@ -107,3 +107,33 @@ def test_infeasible_bridge_keeps_cost_and_maturity_unconfirmed():
     assert "책임준공" not in bridge["markdown"]
     with pytest.raises(ValueError, match="내려받을"):
         export_pf_sizing_term_sheet(bridge, "xlsx")
+
+@pytest.mark.parametrize("fmt", ["markdown", "pdf", "docx"])
+def test_dual_term_sheet_exports_exact_case_rows_and_expense_evidence(fmt):
+    from test_pf_sizing_workbook import _comparison_record
+    from use_cases.pf_sizing_term_sheet import pf_comparison_document
+
+    draft = _comparison_record()["resultSnapshot"]["termSheet"]
+    document = pf_comparison_document(draft)
+    assert draft["status"] == "draft" and not draft["reportEligible"]
+    assert "일시·분할" in draft["title"]
+    assert document["사업비 분류"][1] == "필수사업비 · 500원"
+    assert document["필수사업비 집행용도와 근거"] == ["토지비 · 500원 · =1+1 · 사업수지!M12:S12"]
+    assert draft["comparisonRows"][4]["singleDraw"] == "1회"
+    assert draft["comparisonRows"][4]["stagedDraw"] == "2회"
+    assert any(row["plan"] == "필요월 분할 인출" and row["month"] == "2025-05" for row in draft["scheduleRows"])
+
+    data, _, _ = export_pf_sizing_term_sheet(draft, fmt)
+    if fmt == "markdown":
+        assert data.decode("utf-8") == draft["markdown"]
+        visible = draft["markdown"]
+    elif fmt == "pdf":
+        with fitz.open(stream=data, filetype="pdf") as pdf:
+            visible = "".join(page.get_text() for page in pdf)
+    else:
+        with ZipFile(BytesIO(data)) as word:
+            visible = word.read("word/document.xml").decode("utf-8")
+    visible = "".join(visible.split())
+    for label in ("운영 가용 현금", "사업수지!M12:S12", "필수사업비", "인출안 비교",
+                  "약정 한도에 적용", "필요월 분할 인출", "2025-05", "거래조건서 초안"):
+        assert "".join(label.split()) in visible

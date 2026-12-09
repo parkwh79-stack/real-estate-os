@@ -256,3 +256,68 @@ def test_chief_pf_and_scenario_runs_keep_their_executed_inputs_and_run_reference
     attach_calculation_bases(report, runs)
     assert report["calculationSnapshots"] == runs
     assert all(row["원본 위치"]["runId"] == "chief-pf-run" for row in report["calculationSources"])
+
+
+def test_funding_comparison_uses_generic_typed_costs_and_flows_into_a_frozen_report(project):
+    from agents.cash_flow_engine import run_cash_flow_engine
+    from use_cases.cash_flow_dependencies import financial_input_hash
+    from test_reviewed_monthly_financing import _request
+
+    client, pid, _ = project
+    request = _request()
+    request["periodBasis"] = {"schemaVersion": "cash-flow-period-basis-v1", "kind": "calendar_monthly",
+                              "baseMonth": "2031-01"}
+    request["project"]["projectId"] = pid
+    digest = financial_input_hash(request)
+    result = run_cash_flow_engine(request)
+    anchor = upsert_calculation_run_record(pid, {
+        "calculationRunId": "new-sample-monthly-basis", "engineKey": "cash_flow_engine",
+        "financialInputHash": digest, "inputSnapshot": {**request, "financialInputHash": digest},
+        "resultSnapshot": result,
+    })
+    endpoint = f"/projects/{pid}/pf-liquidity-sizing"
+    calculated = client.post(endpoint, json={
+        "anchorCalculationRunId": anchor["calculationRunId"], "stage": "main_pf", "basisMode": "supplemental",
+        "compareDrawStrategies": True, "maturityMonth": "2031-03", "reservePercentOfEssentialCost": "3",
+        "annualInterestRatePct": "5", "upfrontFeeRatePct": "0",
+    })
+    assert calculated.status_code == 200, calculated.text
+    draft = calculated.json()
+    output = draft["resultSnapshot"]
+    assert output["costUses"]["categoryTotalsWon"]["essential"] == 100
+    assert output["comparison"]["reserve"]["requiredReserveWon"] == 3
+    assert output["comparison"]["cashBasis"] == "saved_available_operating_cash"
+    assert output["sourceTerms"]["modeledTerms"]["annualInterestRatePct"] == "5"
+    assert all(plan["monthly"][0]["month"] == "2031-01"
+               for plan in (output["comparison"]["singleDraw"], output["comparison"]["stagedDraw"]))
+    run_id = draft["calculationRunId"]
+    ref = {name: draft[name] for name in ("calculationRunId",)}
+    ref.update(inputHash=content_hash(draft["inputSnapshot"]), resultHash=content_hash(output))
+    missing_parent = client.post(f"/projects/{pid}/reports/generate", json={"calculationBases": {"pf_liquidity_sizing": ref}})
+    assert missing_parent.status_code == 409
+
+    created = client.post(f"{endpoint}/{run_id}/report", json={})
+    assert created.status_code == 200, created.text
+    payload = created.json()
+    section = payload["report"]["sections"]["pfFundingComparison"]
+    assert section["기준 현금흐름 계산"] == anchor["calculationRunId"]
+    assert section["PF 조달 비교 계산"] == run_id
+    assert "필수사업비 집행용도와 근거" in section
+    assert "분할" in payload["report_markdown"]
+    report = client.get(f"/projects/{pid}/reports/{payload['report_id']}").json()
+    assert report["report"]["sections"]["pfFundingComparison"] == section
+    assert report["report"]["reportEligible"] is False
+    assert client.post(f"{endpoint}/{run_id}/report", json={"sourceReportId": payload["report_id"]}).json()["report_id"] == payload["report_id"]
+    opts = client.get(f"/projects/{pid}/reports/calculation-bases").json()["records"]
+    assert any(row["calculationRunId"] == run_id and row["eligible"] and row["parentCalculationRunId"] == anchor["calculationRunId"]
+               for row in opts)
+    exported = client.post(f"/projects/{pid}/reports/{payload['report_id']}/exports", json={"format": "docx"})
+    assert exported.status_code == 200, exported.text
+    downloaded = client.get(f"/projects/{pid}/reports/{payload['report_id']}/exports/{exported.json()['export_id']}/download")
+    assert downloaded.status_code == 200
+    from io import BytesIO
+    from zipfile import ZipFile
+    with ZipFile(BytesIO(downloaded.content)) as package:
+        doc = package.read("word/document.xml").decode()
+        assert "PF 일시·분할 인출과 필수사업비" in doc
+        assert run_id in doc
