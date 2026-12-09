@@ -1,4 +1,5 @@
 from base64 import b64decode
+from copy import deepcopy
 import json
 from pathlib import Path
 import re
@@ -123,6 +124,86 @@ def test_saved_pod_findings_and_sources_are_present_in_every_output():
             assert finding["podKey"] in output
             assert f"review-{i}" in output and f"artifact-{i}" in output
             assert f"A{i}" in output
+
+
+def test_integrated_report_prints_verified_periods_and_keeps_complete_calculation():
+    agent = ReportExportAgent()
+    count = 185
+    peak_index = 53
+    rows = [{
+        "monthIndex": index,
+        "period": f"원본기간-{index:03}",
+        "cashIn": {"totalPfDraw": index * 1000},
+        "cashOut": {"sourceBreakdown": {"임의 검산 계정": index}},
+        "cumulativeCashFlowBeforePfDraw": -1_234_567 if index == peak_index else 500,
+        "netCashFlow": index - 50,
+        "endingCash": index * 100,
+        "sourceLocator": {"sheetName": "현금흐름", "cell": f"A{index + 33}"},
+    } for index in range(count)]
+    collections = [{"contract": index * 100_000, "interim": 0, "balance": 0} for index in range(count)]
+    report = {
+        "sectionOrder": [
+            {"key": "summaryCashFlow", "title": "요약 현금흐름표", "index": 12},
+            {"key": "salesPaymentSchedule", "title": "분양대금 납입 일정", "index": 10},
+        ],
+        "sections": {
+            "summaryCashFlow": {"summary": {"maxMinus": -1_234_567, "maxMinusMonth": peak_index + 1},
+                                "rows": rows},
+            "salesPaymentSchedule": {"저장된 수금 결과": collections},
+        },
+    }
+    evidence_records = [{
+        "recordId": f"evidence-{index}", "recordType": "evidence", "value": {"원본전체내용": 500 + index},
+        "sourceLocator": {"sourceName": "사업수지 원본.xlsx", "sheet": "사업수지", "cell": f"K{index + 69}"},
+    } for index in range(12)]
+    finding = {"findingId": "find-1", "podKey": "feasibility_cashflow", "severity": "high",
+               "message": "토지비 대사 검토", "recommendedAction": "계약서 확인",
+               "artifactBindingStatus": "matched",
+               "sourceLocators": [{"sourceName": "토지 계약서.pdf", "pageNumber": 8}]}
+    report["paragraphEvidenceLinks"] = {
+        "podReviewReadStatus": "loaded",
+        "links": [{"title": f"보고서 근거 {index:02}", "linkedRecords": evidence_records,
+                   "sourceLocatorCoverage": {"linkedWithLocator": len(evidence_records)},
+                   "podAiReviewFindings": [finding]} for index in range(20)],
+    }
+    legacy = {"report": deepcopy(report), "title": "상봉형 PF 검토"}
+    old_pdf = b64decode(agent.export(legacy, "pdf")["content"])
+    assert "원본기간-070" in "".join(_pdf_text_lines(old_pdf))
+    report["integratedFeasibilityStatement"] = {
+        "calculationRunId": "saved-sangbong-fixture", "basis": "archived_plan", "sections": [],
+        "cashFlow": {"periodCount": count, "peakFundingNeedWon": 1_234_567},
+    }
+    record = {"report": report, "title": legacy["title"]}
+    before = deepcopy(record)
+    pdf = b64decode(agent.export(record, "pdf")["content"])
+    html = agent.export(record, "html")["content"]
+    markdown = agent.export(record, "markdown")["content"]
+    rendered = "".join(_pdf_text_lines(pdf))
+    with ZipFile(BytesIO(b64decode(agent.export(record, "docx")["content"]))) as docx:
+        word = "".join(ElementTree.fromstring(docx.read("word/document.xml")).itertext())
+    for text in (html, markdown, rendered, word):
+        assert "원본기간-000" in text and "원본기간-053" in text and "원본기간-184" in text
+        assert "현금흐름!A86" in text and "1,234,567" in text
+        assert "원본기간-070" not in text and "임의 검산 계정" not in text
+        assert "보고서 근거 19" in text
+        assert "사업수지 원본.xlsx" in text and "사업수지!K69" in text
+        assert "토지 계약서.pdf" in text and text.count("토지비 대사 검토") == 1
+        assert "원본전체내용" not in text
+    with fitz.open(stream=pdf, filetype="pdf") as compact, fitz.open(stream=old_pdf, filetype="pdf") as unabridged:
+        assert compact.page_count <= 4
+        assert unabridged.page_count > compact.page_count * 5
+        assert all(page.get_pixmap().width > 0 for page in compact)
+    assert json.loads(agent.export(record, "json")["content"])["report"] == report
+    assert record == before
+    assert b64decode(agent.export(legacy, "pdf")["content"]) == old_pdf
+
+    # A mismatched peak ordinal is omitted, and arbitrary source buckets remain in JSON.
+    report["sections"]["summaryCashFlow"]["summary"]["maxMinusMonth"] = 2
+    report["sections"]["salesPaymentSchedule"]["저장된 수금 결과"] = [{"원본 수입": 12} for _ in rows]
+    printed = agent.export(record, "markdown")["content"]
+    assert "원본기간-001" not in printed and "원본기간-053" not in printed
+    assert "주요 분양수금 기간" not in printed
+    assert "원본 수입" in agent.export(record, "json")["content"]
 
 
 def test_report_renders_captured_cash_flow_without_synthetic_scenario_or_engine_call(monkeypatch):

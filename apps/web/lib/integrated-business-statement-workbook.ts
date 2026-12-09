@@ -101,7 +101,7 @@ function appendRow(
   row.getCell(17).value = cells.source ?? null;
   row.getCell(34).value = cells.note ?? null;
   row.getCell(11).numFmt = format;
-  row.getCell(15).numFmt = "0.00%";
+  row.getCell(15).numFmt = "0%";
   row.alignment = { wrapText: true, vertical: "middle" };
   const length = Math.max(cells.source?.length ?? 0, (cells.note?.length ?? 0) * 2);
   row.height = length > 92 ? 47 : length > 50 ? 34 : 26;

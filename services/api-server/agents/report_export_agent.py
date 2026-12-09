@@ -25,6 +25,7 @@ class ReportExportAgent:
     _PDF_FONT_SIZE = 10
     _PDF_CID_WIDTH = 1000
     DISPLAY_NOTE = "표시값은 반올림한 정수입니다. 금리·비율은 %로 환산하며 반올림된 비율에는 ‘약’을 표시합니다. 정확한 값은 JSON 다운로드에서 확인해 주세요."
+    CASH_FLOW_EXCERPT_NOTE = "전체 기간, 세부 계정과 원본 위치는 같은 계산의 사업수지 Excel과 보고서 JSON에서 확인하세요."
     ENGINE_INPUT_NOTE = "저장된 결과의 입력 요약에는 엔진 기본값이 포함될 수 있습니다. 확인된 원본 입력과 누락 여부는 ‘선택 계산의 입력 대조’ 및 JSON의 저장 입력에서 확인해 주세요."
     _PERCENT_LABELS = {
         "금리(소수)": "금리", "수수료율(소수)": "수수료율",
@@ -226,6 +227,7 @@ class ReportExportAgent:
 
         statement = report.get(INTEGRATED_STATEMENT)
         if statement is not None:
+            rows = ReportExportAgent._cash_flow_excerpt_sections(rows)
             position = next((index + 1 for index, (meta, _) in enumerate(rows)
                              if meta.get("key") == "businessFeasibility"), len(rows))
             rows.insert(position, ({"index": "부록", "key": INTEGRATED_STATEMENT, "title": STATEMENT_TITLE},
@@ -248,13 +250,147 @@ class ReportExportAgent:
                          reconciliation_document(reconciliation)))
         links = report.get("paragraphEvidenceLinks") or []
         if links:
-            rows.append(({"index": "부록", "key": "podEvidence", "title": "문단별 근거와 Pod 보완사항"}, links))
+            evidence = ReportExportAgent._pod_evidence_summary(links) if statement is not None else links
+            rows.append(({"index": "부록", "key": "podEvidence", "title": "문단별 근거와 Pod 보완사항"}, evidence))
         sources = report.get("calculationSources")
         if sources:
             rows.append(({"index": "부록", "key": "calculationSources", "title": "저장된 계산과 입력 기준"}, sources))
         if report.get("templateApplication"):
             rows.append(({"index": "부록", "key": "templateApplication", "title": "적용 보고서 템플릿"}, report["templateApplication"]))
         return rows
+
+    @staticmethod
+    def _cash_flow_excerpt_sections(sections: list[tuple[dict, Any]]) -> list[tuple[dict, Any]]:
+        cash = next((value for meta, value in sections if meta.get("key") == "summaryCashFlow"), None)
+        periods = cash.get("rows") if isinstance(cash, dict) else None
+        if not isinstance(periods, list) or not periods or not all(isinstance(row, dict) for row in periods):
+            return sections
+
+        summary = cash.get("summary") or {}
+        selected = {0: ["첫 기간"]}
+        peak_ordinal, peak = summary.get("maxMinusMonth"), summary.get("maxMinus")
+        if (type(peak_ordinal) is int and 1 <= peak_ordinal <= len(periods)
+                and isinstance(peak, (int, float)) and peak < 0
+                and periods[peak_ordinal - 1].get("cumulativeCashFlowBeforePfDraw") == peak):
+            selected.setdefault(peak_ordinal - 1, []).append("최대 자금부족")
+        selected.setdefault(len(periods) - 1, []).append("마지막 기간")
+        excerpts = {}
+        for index, milestones in sorted(selected.items()):
+            row = periods[index]
+            locator = row.get("sourceLocator") or {}
+            source = "!".join(str(locator[key]) for key in ("sheetName", "cell") if locator.get(key))
+            excerpts[index] = {
+                "기간": row.get("period") or f"저장 순서 {index + 1}",
+                "선정": " · ".join(milestones),
+                "PF 인출(원)": (row.get("cashIn") or {}).get("totalPfDraw"),
+                "조달 전 잔액(원)": row.get("cumulativeCashFlowBeforePfDraw"),
+                "순현금흐름(원)": row.get("netCashFlow"),
+                "기말 잔액(원)": row.get("endingCash"),
+                **({"원본 위치": source} if source else {}),
+            }
+
+        result = []
+        for meta, value in sections:
+            key = meta.get("key")
+            if key == "summaryCashFlow":
+                value = {
+                    **{key: entry for key, entry in value.items() if key != "rows"},
+                    "전체 저장 기간 수": len(periods),
+                    "주요 현금흐름 기간": list(excerpts.values()),
+                    "세부 자료": ReportExportAgent.CASH_FLOW_EXCERPT_NOTE,
+                }
+            elif key == "salesPaymentSchedule" and isinstance(value, dict) and isinstance(value.get("저장된 수금 결과"), list):
+                collections = value["저장된 수금 결과"]
+                keys = ("contract", "interim", "balance")
+                # Workbook-specific buckets cannot be represented as installments.
+                samples = [
+                    {"기간": item["기간"], "선정": item["선정"],
+                     **{label: collections[index][field] for label, field in zip(("계약금(원)", "중도금(원)", "잔금(원)"), keys)}}
+                    for index, item in excerpts.items()
+                    if len(collections) == len(periods) and isinstance(collections[index], dict)
+                    and all(field in collections[index] for field in keys)
+                ]
+                value = {
+                    **{key: entry for key, entry in value.items() if key != "저장된 수금 결과"},
+                    "전체 저장 수금 기간 수": len(collections),
+                    **({"주요 분양수금 기간": samples} if samples else {}),
+                    "세부 자료": ReportExportAgent.CASH_FLOW_EXCERPT_NOTE,
+                }
+            result.append((meta, value))
+        return result
+
+    @staticmethod
+    def _evidence_location(locator: Any) -> tuple[str, str]:
+        if not isinstance(locator, dict):
+            return "", ""
+
+        def field(*keys):
+            return next((str(value) for key in keys if isinstance(value := locator.get(key), (str, int))
+                         and not isinstance(value, bool) and str(value).strip()), "")
+
+        name = field("sourceName", "sourceDocument", "documentName", "fileName")
+        sheet = field("sheetName", "sheet", "sourceSheet")
+        cell = field("cell", "cellReference", "sourceCell", "cellRef", "range", "cellRange")
+        page = field("pageNumber", "page", "pageNo")
+        return name, " · ".join(filter(None, ("!".join(filter(None, (sheet, cell))), f"{page}쪽" if page else "")))
+
+    @classmethod
+    def _pod_evidence_summary(cls, evidence: Any) -> Any:
+        if not isinstance(evidence, dict) or not isinstance(evidence.get("links"), list):
+            return evidence
+        sections, sources, findings = [], {}, {}
+        kinds = {"evidence": "증빙", "metric": "계산 지표", "risk_issue": "위험", "assumption": "가정", "parsed_fact": "파싱값"}
+        statuses = {"loaded": "조회 완료", "unavailable": "조회 실패"}
+        bindings = {"matched": "연결된 실행", "mismatch": "다른 실행", "unverified": "실행 연결 미확인"}
+        severities = {"blocking": "차단", "high": "높음", "medium": "중간"}
+
+        for link in evidence["links"]:
+            records = link.get("linkedRecords") or []
+            checks = link.get("podAiReviewFindings") or []
+            title = link.get("title") or link.get("sectionKey") or "미기록"
+            ready = (link.get("sourceLocatorCoverage") or {}).get("linkedWithLocator") or 0
+            counts = f"근거 {len(records)}건 · 위치 기록 {ready}건 · Pod 지적 {len(checks)}건"
+            if link.get("podAiReviewBlocking"):
+                counts += " · 보완 필요"
+            sections.append(f"{title} · {counts}")
+            for record in records:
+                name, position = cls._evidence_location(record.get("sourceLocator"))
+                origin = name or record.get("sourceType") or "출처 미기록"
+                labels = sources.setdefault(str(origin), {"roles": {}, "positions": {}})
+                role = kinds.get(record.get("recordType"), record.get("recordType")) or "구분 미기록"
+                labels["roles"][str(role)] = None
+                if position:
+                    labels["positions"][position] = None
+            for finding in checks:
+                message = finding.get("message") or finding.get("category") or "지적 내용 미기록"
+                action = finding.get("recommendedAction")
+                texts = [finding.get("podKey"), severities.get(finding.get("severity")), message]
+                if action:
+                    texts.append(str(action))
+                binding = finding.get("artifactBindingStatus")
+                if binding:
+                    texts.append(bindings.get(binding, str(binding)))
+                locations = [" ".join(filter(None, cls._evidence_location(item)))
+                             for item in finding.get("sourceLocators") or []]
+                if position := next((location for location in locations if location), ""):
+                    texts.append(position)
+                findings[" · ".join(str(part) for part in texts if part)] = None
+
+        citations = []
+        for origin, labels in sources.items():
+            positions = list(labels["positions"])
+            locations = ", ".join(positions[:3]) or "표시할 페이지·셀 위치 없음"
+            if len(positions) > 3:
+                locations += f" 외 {len(positions) - 3}곳"
+            citations.append(f"{origin} · {', '.join(labels['roles'])} · {locations}")
+        return {
+            "Pod 검토 조회": statuses.get(evidence.get("podReviewReadStatus"), "미기록"),
+            **({"조회 상태 안내": evidence["podReviewReadMessage"]} if evidence.get("podReviewReadMessage") else {}),
+            "검토 범위": "보고서에 연결된 근거와 지적의 요약입니다. 절별 원본 기록과 출처 전체는 보고서 JSON에서 확인하세요.",
+            "절별 연결": sections,
+            **({"근거별 출처와 대표 위치": citations} if citations else {}),
+            **({"Pod 보완사항": list(findings)} if findings else {}),
+        }
 
     def _render_json(self, report_record: Dict[str, Any]) -> str:
         payload = {
@@ -592,6 +728,10 @@ class ReportExportAgent:
                     blocks.append(self._docx_empty_pod_evidence(value))
                 elif report.get("financingBasis") and meta.get("key") in {"financialTerms", "fundingStructure", "useOfFunds"}:
                     blocks.append(self._docx_financing(value))
+                elif report.get("integratedFeasibilityStatement") and isinstance(value, dict) and "주요 현금흐름 기간" in value:
+                    blocks.append(self._docx_cash_flow_excerpt(value, "주요 현금흐름 기간"))
+                elif report.get("integratedFeasibilityStatement") and isinstance(value, dict) and "주요 분양수금 기간" in value:
+                    blocks.append(self._docx_cash_flow_excerpt(value, "주요 분양수금 기간"))
                 elif meta.get("key") == "summaryCashFlow":
                     blocks.append(self._docx_summary_cash_flow(value))
                 elif report.get("timingBasis") and meta.get("key") == "salesPaymentSchedule":
@@ -736,6 +876,20 @@ class ReportExportAgent:
                 rows = [("항목", "금액")]
                 rows.extend((item["항목"], amount(item["금액"])) for item in items)
                 blocks.append(self._docx_table(rows, (4838, 4800), {1}))
+        return '\n'.join(blocks)
+
+    def _docx_cash_flow_excerpt(self, section: dict, label: str) -> str:
+        projected = self.presentation_value(section)
+        rows = projected.pop(label)
+        blocks = [self._docx_paragraph(line) for line in self._flatten_presented_text(projected)]
+        blocks.append(self._docx_paragraph(label))
+        columns = list(dict.fromkeys(key for row in rows for key in row))
+        width = 9638 // len(columns)
+        headers = tuple(columns)
+        records = [tuple(self._scalar_text(row.get(key)) for key in columns) for row in rows]
+        blocks.append(self._docx_table([headers, *records], (width,) * len(columns),
+                                       {index for index, key in enumerate(columns) if key.endswith("(원)")},
+                                       font_size=18, cell_padding=80))
         return '\n'.join(blocks)
 
     def _docx_summary_cash_flow(self, section: dict) -> str:
