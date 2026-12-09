@@ -2508,13 +2508,6 @@ def _diagnostic(
     return result
 
 
-def _safe_row_id(value: Any, index: int) -> str:
-    raw = str(value or "").strip()
-    if raw and len(raw) <= 200:
-        return raw
-    return f"row:{index}"
-
-
 def _opaque_structured_row_id(row: Mapping[str, Any], index: int) -> str:
     metadata = row.get("metadata")
     source_row_id = (

@@ -4316,13 +4316,6 @@ def _non_negative_int(value: Any, name: str) -> int:
     return parsed
 
 
-def _non_negative_integer(value: Any) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
 def _missing_approval_readiness(
     *,
     snapshot_id: str | None,

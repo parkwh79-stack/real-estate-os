@@ -2746,19 +2746,6 @@ def _normalize_deal_state_record(
     }
 
 
-def _deal_state_typed_values(project_id: str, normalized: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "project_id": project_id,
-        "record_id": normalized["recordId"],
-        "record_type": normalized.get("recordType"),
-        "key": normalized.get("key"),
-        "calculation_run_id": normalized.get("calculationRunId"),
-        "source_type": normalized.get("sourceType"),
-        "review_status": normalized.get("reviewStatus"),
-        "updated_at": normalized.get("updatedAt"),
-    }
-
-
 def upsert_deal_state_records(
     project_id: str,
     records: list[Dict[str, Any]],
