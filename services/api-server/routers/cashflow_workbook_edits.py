@@ -20,7 +20,9 @@ router = APIRouter(prefix="/projects", tags=["reviewed Excel cash flow"])
 
 
 def _review(project_id: str, request: Request, file: UploadFile) -> tuple[dict, dict, dict]:
-    authorization = authorize_request(request, "assumption:override")
+    # This endpoint only creates a separate analysis run. Use the same scope
+    # as reviewed workbook inputs and leave approval to the existing gates.
+    authorization = authorize_request(request, "project:analyze")
     project = projects.authoritative_project(project_id, request)
     enforce_project_tenant_scope(request, project)
     actor = projects.verified_actor_id(authorization)
@@ -55,6 +57,8 @@ def _review(project_id: str, request: Request, file: UploadFile) -> tuple[dict, 
         )}
         snapshot.setdefault(EDIT_KEY, []).append(review)
         result = execute_cash_flow_request_use_case(snapshot) if changes else baseline["resultSnapshot"]
+        if result.get("analysisOnly") is not True or result.get("reportEligible") is not False:
+            raise ValueError("편집용 Excel은 승인과 분리된 분석 계산에서만 사용할 수 있습니다.")
         return preview, snapshot, result
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc

@@ -64,11 +64,10 @@ def workbook_api(monkeypatch):
     baseline.update(projectId="3", tenantId="test-tenant")
     records = {baseline["calculationRunId"]: baseline}
     saves = []
-    can_edit = True
-    def authorize(*_):
-        if not can_edit:
+    def authorize(_request, permission):
+        if permission != "project:analyze":
             raise HTTPException(403)
-        return {"user": {"userId": "reviewer"}}
+        return {"user": {"userId": "reviewer", "role": "analyst"}}
     def scoped(project_id, request, run_id):
         row = records.get(run_id)
         return row if row and row["projectId"] == project_id and row["tenantId"] == "test-tenant" else None
