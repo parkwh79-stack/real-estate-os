@@ -443,7 +443,7 @@ export default function FeasibilityPage() {
         disabled={loading || running} onCalculated={onMonthlyCalculated} onBusyChange={setRunning} />
 
       {!loading && cashflow?.artifactType === "calculation_run" && cashflow.runId &&
-        <CashflowWorkbookEdits key={projectId} projectId={projectId} />}
+        <CashflowWorkbookEdits key={`workbook-edits-${projectId}`} projectId={projectId} />}
 
       {!loading && cashflow?.artifactType === "calculation_run" && cashflow.runId &&
         <SavedFeasibilityDiagnosis key={JSON.stringify([projectId, cashflow.runId])} projectId={projectId} runId={cashflow.runId}

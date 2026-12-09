@@ -243,7 +243,7 @@ function CashflowWorkspace({ projectId, requestedRunId, track }: {
 
       {cashflow?.artifactType === "calculation_run" && cashflow.runId && !loading && !running && !buildingFeas
         ? <><CashflowExportOptions projectId={projectId} runId={cashflow.runId} />
-          <CashflowWorkbookEdits key={projectId} projectId={projectId} track={track} /></> : null}
+          <CashflowWorkbookEdits key={`workbook-edits-${projectId}`} projectId={projectId} track={track} /></> : null}
 
       {!viewingSavedRun ? <>
         <CashFlowRecalculationBasisSelector value={recalculationBasis} onChange={setRecalculationBasis} disabled={loading || running || buildingFeas} />

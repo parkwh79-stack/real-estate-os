@@ -259,6 +259,10 @@ export function PfReportPreview({ content, markdown, title, status, version, loa
         </div>)}
       </dl> : null}
 
+      {!loading && snapshot?.calculationRunId ? (
+        cashflow ? <CashFlowPeriodChart cashflow={cashflow} /> : <p className={card + " flex items-center gap-2 p-4 text-sm text-slate-600 dark:text-slate-300"}><BarChart3 className="h-4 w-4 shrink-0" aria-hidden="true" /> 저장된 기간별 현금흐름이 없습니다.</p>
+      ) : null}
+
       {!loading && sensitivity ? <ReportDisclosure className={card + " px-4 py-3"} title="할인 민감도와 최소 EXIT 분양률">
         {() => <div className="space-y-3 py-3 text-sm leading-6">
           <SectionValue value={sensitivity} label="할인 민감도와 최소 EXIT 분양률" />
@@ -270,20 +274,13 @@ export function PfReportPreview({ content, markdown, title, status, version, loa
         보고서와 통합 사업수지에 연결된 계산 기록을 확인할 수 없습니다.
       </p> : null}
 
-      {!loading && snapshot?.calculationRunId ? (
-        <div className="space-y-3">
-          {cashflow ? <ReportDisclosure className={card + " px-4 py-3"} title="현금흐름 그래프">
-            {() => <div className="mt-3"><CashFlowPeriodChart cashflow={cashflow} /></div>}
-          </ReportDisclosure> : <p className={card + " flex items-center gap-2 p-4 text-sm text-slate-600 dark:text-slate-300"}><BarChart3 className="h-4 w-4 shrink-0" aria-hidden="true" /> 저장된 기간별 현금흐름이 없습니다.</p>}
-          {cashflow ? <ReportDisclosure className={card + " px-4 py-3"}
-            title={<>현금흐름 표 <span className="ml-1 font-normal text-slate-500">({cashflow.monthly.length}개 기간)</span></>}>
-            {() => <div className="mt-3">
-              <ReportTable title="기간별 현금흐름" columns={["기간", captured ? "영업 수입" : "수입", captured ? "영업 지급" : "지출", captured ? "조달 전 누적 영업현금" : "누적 잔액"]}
-                rows={cashflow.monthly.map((row) => [row.period, ...[row.cashInEok, row.cashOutEok, row.cumulativeEok].map((amount) => formatWon(amount === null ? null : amount * 100_000_000))])} />
-            </div>}
-          </ReportDisclosure> : null}
-        </div>
-      ) : null}
+      {!loading && snapshot?.calculationRunId && cashflow ? <ReportDisclosure className={card + " px-4 py-3"}
+        title={<>현금흐름 표 <span className="ml-1 font-normal text-slate-500">({cashflow.monthly.length}개 기간)</span></>}>
+        {() => <div className="mt-3">
+          <ReportTable title="기간별 현금흐름" columns={["기간", captured ? "영업 수입" : "수입", captured ? "영업 지급" : "지출", captured ? "조달 전 누적 영업현금" : "누적 잔액"]}
+            rows={cashflow.monthly.map((row) => [row.period, ...[row.cashInEok, row.cashOutEok, row.cumulativeEok].map((amount) => formatWon(amount === null ? null : amount * 100_000_000))])} />
+        </div>}
+      </ReportDisclosure> : null}
 
       {!loading && hasSections ? <div className={card + " divide-y divide-slate-100 dark:divide-slate-800"}>
         <h3 className="px-4 py-4 font-bold sm:px-5">보고서 본문</h3>
