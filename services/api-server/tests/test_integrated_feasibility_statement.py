@@ -9,6 +9,7 @@ from agents.cash_flow_mapper import captured_cash_flow_binding, captured_cash_fl
 from use_cases.cash_flow import build_cash_flow_request_use_case
 from use_cases.cash_flow_dependencies import financial_input_hash
 from use_cases.integrated_feasibility_statement import build_integrated_feasibility_statement
+from test_reviewed_monthly_financing import _request as _monthly_finance_request
 from test_sangbong_cash_flow_revenue import _registered_project
 
 
@@ -98,3 +99,20 @@ def test_without_exact_archive_or_with_changed_snapshot_restricts_detail():
     assert "source" not in result
     anchor["inputSnapshot"]["sourcesAndUses"]["cost"]["totalProjectCost"] += 1
     assert build_integrated_feasibility_statement(anchor, archived_workbook=content) is None
+
+
+def test_plan_keeps_budget_financing_cost_when_monthly_financing_recalculates_it():
+    request = _monthly_finance_request()
+    digest = financial_input_hash(request)
+    run = {
+        "calculationRunId": "calc:monthly-financing",
+        "engineKey": "cash_flow_engine",
+        "status": "completed",
+        "financialInputHash": digest,
+        "inputSnapshot": {**request, "financialInputHash": digest},
+        "resultSnapshot": run_cash_flow_engine(request),
+    }
+    record = build_integrated_feasibility_statement(run)
+    assert record["detailStatus"] == "saved_budget"
+    assert [section["total"]["amountWon"] for section in record["sections"]] == [300, 109, 191]
+    assert record["cashFlow"]["totalPaymentsWon"] == 104

@@ -227,11 +227,10 @@ def _archive_sections(content: bytes, capture: dict, snapshot: dict, variant: st
     ]
 
 
-def _snapshot_sections(snapshot: dict, result: dict, capture: dict | None) -> list[dict]:
+def _snapshot_sections(snapshot: dict, capture: dict | None) -> list[dict]:
     parts = snapshot.get("sourcesAndUses") or {}
     revenue, cost = (parts.get(key) or {} for key in ("revenue", "cost"))
     declared = (capture or {}).get("businessDeclaredTotals") or {}
-    summary = result["summary"]
 
     def budget_lines(kind, values, keys):
         return [{"key": kind + "_" + field, "label": label, "amountWon": _won(values.get(field))}
@@ -249,7 +248,8 @@ def _snapshot_sections(snapshot: dict, result: dict, capture: dict | None) -> li
             "total_revenue", "total_cost", "development_profit",
         ))
     else:
-        revenue_amount, cost_amount = (_won(summary.get(key)) for key in ("totalRevenue", "totalProjectCost"))
+        revenue_amount = _won(revenue.get("totalSalesRevenue"))
+        cost_amount = _won(cost.get("totalProjectCost"))
         profit_amount = revenue_amount - cost_amount if revenue_amount is not None and cost_amount is not None else None
 
     def line_group(key, title, lines, amount):
@@ -319,6 +319,6 @@ def build_integrated_feasibility_statement(
         "detailStatus": "archived_verified" if sections else "saved_summary" if capture else "saved_budget",
         **({"source": source} if source else {}),
         "assumptions": _assumptions(snapshot),
-        "sections": sections or _snapshot_sections(snapshot, result, capture),
+        "sections": sections or _snapshot_sections(snapshot, capture),
         "cashFlow": _cash_outline(run, periods),
     }
