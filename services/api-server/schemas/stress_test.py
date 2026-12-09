@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -32,6 +32,7 @@ class StressTestSchedule(BaseModel):
 
 
 class StressTestRequest(BaseModel):
+    baseCashFlowRequest: Optional[Dict[str, Any]] = None
     projectId: Optional[str] = None
     currency: str = "KRW"
     totalRevenue: float = Field(..., description="Total sales revenue at 100% sale rate, no discount")
@@ -52,6 +53,16 @@ class StressTestRequest(BaseModel):
     scenarios: Optional[List[StressScenarioDriver]] = None
 
 
+class StressExitThreshold(BaseModel):
+    status: Literal["calculated", "unavailable"]
+    reason: Optional[str] = None
+    minimumSaleRate: Optional[float] = None
+    pfPrincipalWon: Optional[float] = None
+    financeCostWon: Optional[float] = None
+    repaymentNeedWon: Optional[float] = None
+    discountedFullSalesWon: Optional[float] = None
+
+
 class StressScenarioResult(BaseModel):
     key: str
     name: str
@@ -68,6 +79,7 @@ class StressScenarioResult(BaseModel):
     projectIrr: Optional[float]
     projectIrrStatus: str
     meetsHurdle: bool
+    exitThreshold: Optional[StressExitThreshold] = None
     seniorRecoveryRatio: Optional[float]
     seniorStatus: str
     statusLabel: str
@@ -85,6 +97,7 @@ class StressTestResult(BaseModel):
     analysisType: str = "stress_test_v1"
     scenarioCount: int
     hurdleRate: float
+    baseFinancialInputHash: Optional[str] = None
     scenarios: List[StressScenarioResult]
     worstCaseKey: Optional[str] = None
     firstLossScenarioKey: Optional[str] = None

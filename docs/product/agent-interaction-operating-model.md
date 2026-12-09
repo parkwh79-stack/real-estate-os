@@ -62,7 +62,8 @@ Land-Legal Pod
 Market-Product Pod
   -> marketEvidenceReview
   -> marketabilityAnalysis
-  -> liveMarketComparables when configured
+  -> reviewed project comparables for calculations
+  -> public transaction availability in display-only preview
 
 Feasibility-Cashflow Pod
   -> developerFeasibility

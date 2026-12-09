@@ -16,11 +16,10 @@ cannot be fetched stays missing and is reported honestly.
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
-from integrations.market_data import MolitRtmsConnector, lawd_cd_from_pnu
+from integrations.market_data import lawd_cd_from_pnu, molit_display_connector
 from use_cases.intake_finalize import resolve_address_to_parcel
 from use_cases.market_comparables import (
     fetch_project_market_comparables,
-    inject_market_comparables,
     recent_deal_yms,
 )
 
@@ -77,7 +76,11 @@ def _supplement_land(
             "reason": "사업계획서 파싱과 본문 주소 추출 모두에서 주소를 찾지 못해 PNU를 자동 해석할 수 없습니다.",
         }
 
-    parcel = resolver(address)
+    try:
+        parcel = resolver(address)
+    except Exception:
+        return {"itemId": "pnu_or_land_ledger_missing", "status": "fetch_failed",
+                "source": "VWorld 연속지적도", "reason": "공개 토지자료를 조회하지 못했습니다."}
     if parcel.get("status") != "resolved":
         return {
             "itemId": "pnu_or_land_ledger_missing",
@@ -86,11 +89,14 @@ def _supplement_land(
             "reason": f"주소 '{address}' 해석 실패 ({parcel.get('status')})",
         }
 
+    if land.get("pnu") and str(land["pnu"]) != str(parcel.get("pnu")):
+        return {"itemId": "pnu_or_land_ledger_missing", "status": "needs_user_material",
+                "reason": "주소 조회 PNU와 기존 필지가 다릅니다. 기존 입력을 보존하고 대상 필지 확인을 요청합니다."}
     land["address"] = land.get("address") or address
     land["pnu"] = parcel["pnu"]
-    if parcel.get("center"):
+    if parcel.get("center") and not land.get("center"):
         land["center"] = parcel["center"]
-    if parcel.get("officialLandPricePerSqm"):
+    if parcel.get("officialLandPricePerSqm") and land.get("officialLandPricePerSqm") is None:
         land["officialLandPricePerSqm"] = parcel["officialLandPricePerSqm"]
         land["officialLandPriceBaseYear"] = parcel.get("officialLandPriceBaseYear")
     project_data["land"] = land
@@ -142,7 +148,7 @@ def _supplement_market(
             "itemId": "market_evidence_missing",
             "status": "fetch_failed",
             "source": "국토부 실거래가 공개 API",
-            "reason": str(exc)[:160],
+            "reason": "실거래 자료 조회에 실패했습니다. 연결 설정을 확인하거나 다시 시도해 주세요.",
         }
     if not records:
         return {
@@ -151,13 +157,11 @@ def _supplement_market(
             "source": "국토부 실거래가 공개 API",
             "reason": diag.get("reason") or "해당 시군구·기간의 실거래 데이터가 없습니다.",
         }
-    injected = inject_market_comparables(project_data, records)
     return {
         "itemId": "market_evidence_missing",
-        "status": "supplemented",
+        "status": "preview_available",
         "source": "국토부 실거래가 공개 API",
-        "fetchedAt": _now(),
-        "values": {"transactionComparableCount": injected, "lawdCd": lawd},
+        "reason": "시장성에서 공공 조회 결과를 확인하고 프로젝트의 비교 근거를 선정하세요.",
     }
 
 
@@ -175,7 +179,7 @@ def auto_supplement_pod_inputs(
     from use_cases.address_mining import mine_project_address
 
     resolver = resolver or (lambda address: resolve_address_to_parcel(address))
-    connector_factory = connector_factory or MolitRtmsConnector
+    connector_factory = connector_factory or molit_display_connector
     address_miner = address_miner or mine_project_address
 
     attempts = [

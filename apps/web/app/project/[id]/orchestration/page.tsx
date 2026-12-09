@@ -2,9 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import { useParams } from "next/navigation";
+import Link from "next/link";
+import { useParams, useSearchParams } from "next/navigation";
 import {
   AlertCircle,
+  ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Clock3,
@@ -20,8 +22,22 @@ import {
   UserCheck,
   XCircle,
 } from "lucide-react";
-import { authHeaders, getStoredAuthSession } from "../../../../lib/auth-client";
+import { apiBase, authHeaders, getStoredAuthSession } from "../../../../lib/auth-client";
 import { OrchestrationToolbar } from "../../../../components/orchestration/orchestration-toolbar";
+import { MarketComparableDraftForm } from "../../../../components/market/market-comparable-draft-form";
+import { ProjectWorkspaceLink } from "../../../../components/layout/project-workspace-link";
+import { isWorkflowTrack } from "../../../../lib/workflow-track";
+import { projectWorkspaceHref } from "../../../../lib/project-navigation";
+import { publicationRequestError } from "../report/publication-pdf";
+
+interface FormalCashFlowChoice {
+  calculationRunId: string;
+  createdAt: string | null;
+  eligible: boolean;
+  issue: string | null;
+  inputHash: string | null;
+  resultHash: string | null;
+}
 
 interface RunSummary {
   run_id: string;
@@ -509,10 +525,12 @@ interface LandEvidenceList {
 }
 
 interface OrchestrationRun extends RunSummary {
+  publicationPdfApprovalCurrent?: boolean;
   steps: RunStep[];
   agentProgress?: Record<string, AgentProgress>;
   handoffs?: AgentHandoff[];
   artifacts: {
+    formalCashFlowBasis?: { calculationRunId: string; sourceSnapshotId: string };
     developerFeasibility?: {
       summary: string;
       developerReturns: {
@@ -561,6 +579,7 @@ interface OrchestrationRun extends RunSummary {
       legalReviewStatus: string;
       missingArtifacts: string[];
       missingReportSections: string[];
+      pdfVisualQA?: { status?: string; baseline_reviewed?: boolean; pdf_sha256?: string; export_id?: string };
     };
     reportRecord?: {
       report_id: string;
@@ -820,8 +839,6 @@ interface SnapshotDiffResponse {
   };
 }
 
-const apiBase = "http://127.0.0.1:8000";
-
 function currentSessionUserId(fallback = "web") {
   return getStoredAuthSession()?.user.userId ?? fallback;
 }
@@ -920,9 +937,20 @@ function rateOrUndefined(value: string) {
   return parsed > 1 ? parsed / 100 : parsed;
 }
 
-export default function ProjectOrchestrationPage() {
+export default function OrchestrationPage() {
   const params = useParams<{ id: string }>();
-  const projectId = params.id;
+  const search = useSearchParams();
+  const requestedRunId = search.get("runId");
+  const track = search.get("track");
+  return <ProjectOrchestrationPage key={JSON.stringify([params.id, requestedRunId])} projectId={params.id}
+    requestedRunId={requestedRunId} track={isWorkflowTrack(track) ? track : undefined} />;
+}
+
+function ProjectOrchestrationPage({ projectId, requestedRunId, track }: {
+  projectId: string;
+  requestedRunId: string | null;
+  track?: string;
+}) {
   const [project, setProject] = useState<ProjectResponse>({});
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [selectedRun, setSelectedRun] = useState<OrchestrationRun | null>(null);
@@ -937,6 +965,10 @@ export default function ProjectOrchestrationPage() {
   const [restructuringCures, setRestructuringCures] = useState<RestructuringCureRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
+  const [cashFlowChoices, setCashFlowChoices] = useState<FormalCashFlowChoice[]>([]);
+  const [cashFlowChoiceId, setCashFlowChoiceId] = useState("");
+  const [cashFlowChoicesError, setCashFlowChoicesError] = useState<string | null>(null);
+  const [loadingCashFlowChoices, setLoadingCashFlowChoices] = useState(true);
   const [approving, setApproving] = useState(false);
   const [savingOutcome, setSavingOutcome] = useState(false);
   const [searchingSimilarCases, setSearchingSimilarCases] = useState(false);
@@ -948,7 +980,6 @@ export default function ProjectOrchestrationPage() {
   const [updatingOverrideId, setUpdatingOverrideId] = useState<string | null>(null);
   const [savingLandEvidence, setSavingLandEvidence] = useState(false);
   const [savingRestructuringCure, setSavingRestructuringCure] = useState(false);
-  const [approvedBy, setApprovedBy] = useState("credit_officer");
   const [approvalComment, setApprovalComment] = useState("");
   const [evidenceReviewer, setEvidenceReviewer] = useState("market_analyst");
   const [handoffReviewer, setHandoffReviewer] = useState("credit_officer");
@@ -1065,8 +1096,9 @@ export default function ProjectOrchestrationPage() {
     ]);
   }, [loadAssumptionOverrides, loadLandEvidence, loadMarketEvidence, loadRestructuringCures, loadRunDetail]);
 
-  const loadRuns = useCallback(async (preferredRunId?: string) => {
+  const loadRuns = useCallback(async (preferredRunId = requestedRunId ?? undefined) => {
     setError(null);
+    if (preferredRunId !== undefined) setSelectedRun(null);
     const [projectRes, runsRes] = await Promise.all([
       fetch(`${apiBase}/projects/${projectId}`, { cache: "no-store", headers: authHeaders("web") }),
       fetch(`${apiBase}/projects/${projectId}/orchestrations`, { cache: "no-store", headers: authHeaders("web") }),
@@ -1080,13 +1112,16 @@ export default function ProjectOrchestrationPage() {
     setProject(projectData);
     setRuns(runData);
 
-    const targetRun = preferredRunId
-      ? runData.find((run) => run.run_id === preferredRunId)
-      : [...runData].sort((a, b) => b.started_at.localeCompare(a.started_at))[0];
+    const targetRun = preferredRunId === undefined
+      ? [...runData].sort((a, b) => b.started_at.localeCompare(a.started_at))[0]
+      : runData.find((run) => run.run_id === preferredRunId);
 
     if (targetRun) {
       await selectRun(targetRun.run_id);
     } else {
+      if (preferredRunId !== undefined) {
+        setError("지정된 PF 심사 실행을 열 수 없습니다. 실행 이력에서 검토할 실행을 선택하세요.");
+      }
       setSelectedRun(null);
       setMarketEvidence([]);
       await Promise.all([
@@ -1096,7 +1131,15 @@ export default function ProjectOrchestrationPage() {
       ]);
     }
     await loadSnapshots(targetRun ? `snapshot-${targetRun.run_id}` : undefined);
-  }, [loadAssumptionOverrides, loadLandEvidence, loadRestructuringCures, loadSnapshots, projectId, selectRun]);
+  }, [loadAssumptionOverrides, loadLandEvidence, loadRestructuringCures, loadSnapshots, projectId, requestedRunId, selectRun]);
+
+  function refreshSelectedRun() {
+    if (loading || approving) return;
+    setLoading(true);
+    void loadRuns(selectedRun?.run_id)
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : "PF 심사 실행을 불러오지 못했습니다."))
+      .finally(() => setLoading(false));
+  }
 
   useEffect(() => {
     let active = true;
@@ -1113,7 +1156,46 @@ export default function ProjectOrchestrationPage() {
     };
   }, [loadRuns]);
 
+  const loadCashFlowChoices = useCallback(async (signal?: AbortSignal) => {
+    setLoadingCashFlowChoices(true);
+    setCashFlowChoicesError(null);
+    try {
+      const response = await fetch(
+        apiBase + "/projects/" + encodeURIComponent(projectId) + "/orchestrations/pf-review/cash-flow-bases",
+        { cache: "no-store", signal, headers: authHeaders("web") },
+      );
+      if (!response.ok) throw new Error(await publicationRequestError(response, "기준 계산 목록"));
+      const data = await response.json() as { choices?: FormalCashFlowChoice[] } | null;
+      if (!Array.isArray(data?.choices) || data.choices.some((choice) => (
+        !choice || typeof choice.calculationRunId !== "string" || typeof choice.eligible !== "boolean"
+        || [choice.createdAt, choice.issue, choice.inputHash, choice.resultHash].some(
+          (value) => value !== null && typeof value !== "string"
+        )
+      ))) {
+        throw new Error("기준 계산 목록을 확인하지 못했습니다.");
+      }
+      if (!signal?.aborted) setCashFlowChoices(data.choices);
+    } catch (err) {
+      if (!signal?.aborted) {
+        setCashFlowChoices([]);
+        setCashFlowChoicesError(err instanceof Error ? err.message : "기준 계산 목록을 확인하지 못했습니다.");
+      }
+    } finally {
+      if (!signal?.aborted) setLoadingCashFlowChoices(false);
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadCashFlowChoices(controller.signal);
+    return () => controller.abort();
+  }, [loadCashFlowChoices]);
+
+  const cashFlowChoice = cashFlowChoices.find((choice) => choice.calculationRunId === cashFlowChoiceId);
+  const selectionUnavailable = Boolean(cashFlowChoiceId && (!cashFlowChoice?.eligible || !cashFlowChoice.inputHash || !cashFlowChoice.resultHash));
+
   const startRun = async () => {
+    if (selectionUnavailable) return;
     setStarting(true);
     setError(null);
     setNotice(null);
@@ -1121,9 +1203,19 @@ export default function ProjectOrchestrationPage() {
       const res = await fetch(`${apiBase}/projects/${projectId}/orchestrations/pf-review`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders("web") },
-        body: JSON.stringify({ options: { requested_by: currentSessionUserId("web") } }),
+        body: JSON.stringify({
+          options: { requested_by: currentSessionUserId("web") },
+          ...(cashFlowChoice ? { cashFlowBasis: {
+            calculationRunId: cashFlowChoice.calculationRunId,
+            inputHash: cashFlowChoice.inputHash,
+            resultHash: cashFlowChoice.resultHash,
+          } } : {}),
+        }),
       });
-      if (!res.ok) throw new Error("Unable to start PF review run.");
+      if (!res.ok) {
+        if (res.status === 409 && cashFlowChoice) void loadCashFlowChoices();
+        throw new Error(await publicationRequestError(res, "PF 심사 실행"));
+      }
       const run = (await res.json()) as OrchestrationRun;
       setSelectedRun(run);
       await loadMarketEvidence(run.run_id);
@@ -1145,16 +1237,12 @@ export default function ProjectOrchestrationPage() {
     try {
       const res = await fetch(`${apiBase}/projects/${projectId}/orchestrations/${selectedRun.run_id}/approve`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders(approvedBy.trim() || "credit_officer") },
+        headers: { "Content-Type": "application/json", ...authHeaders("web") },
         body: JSON.stringify({
-          approved_by: approvedBy.trim() || "credit_officer",
           comment: approvalComment.trim(),
         }),
       });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(body.detail ?? "Unable to approve run.");
-      }
+      if (!res.ok) throw new Error(await publicationRequestError(res, "정식 PF 승인"));
       const approvedRun = (await res.json()) as OrchestrationRun;
       setSelectedRun(approvedRun);
       setRuns((prev) => prev.map((run) => (
@@ -1531,9 +1619,17 @@ export default function ProjectOrchestrationPage() {
       && !["approved", "waived", "resolved"].includes(risk.reviewStatus ?? risk.status ?? "open")
     )).length
   ), [selectedRun]);
+  const pdfVisual = selectedRun?.artifacts.qualityCheck?.pdfVisualQA;
+  const needsPdfReview = Boolean(
+    selectedRun?.artifacts.reportRecord && !(
+      pdfVisual?.status === "passed" && pdfVisual.baseline_reviewed
+        && pdfVisual.pdf_sha256 && pdfVisual.export_id
+    ),
+  );
   const canApprove = (
     (selectedRun?.status === "completed" || selectedRun?.status === "completed_with_warnings")
-    && selectedRun?.artifacts.approvalReadinessGate?.pass !== false
+    && selectedRun?.artifacts.approvalReadinessGate?.pass === true
+    && !needsPdfReview
     && unresolvedHandoffCount === 0
     && unresolvedRiskCount === 0
   );
@@ -1554,7 +1650,11 @@ export default function ProjectOrchestrationPage() {
     <div className="space-y-6 pb-8">
       <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
         <div>
-          <p className="text-sm font-semibold text-slate-500">Project #{projectId}</p>
+          <ProjectWorkspaceLink projectId={projectId} path="chief-orchestration"
+            className="inline-flex min-h-9 items-center gap-2 text-sm font-medium text-re-secondary hover:text-re-action">
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            AI 딜룸으로 돌아가기
+          </ProjectWorkspaceLink>
           <h2 className="mt-1 text-3xl font-black tracking-tight text-slate-950 dark:text-white">
             AI Orchestration
           </h2>
@@ -1565,7 +1665,8 @@ export default function ProjectOrchestrationPage() {
         <div className="flex gap-2">
           <button
             type="button"
-            onClick={() => void loadRuns(selectedRun?.run_id)}
+            onClick={refreshSelectedRun}
+            disabled={loading || approving}
             className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
           >
             <RefreshCw className="h-4 w-4" />
@@ -1574,7 +1675,7 @@ export default function ProjectOrchestrationPage() {
           <button
             type="button"
             onClick={() => void startRun()}
-            disabled={starting}
+            disabled={starting || selectionUnavailable || Boolean(cashFlowChoiceId && loadingCashFlowChoices)}
             className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-slate-950 px-4 text-sm font-semibold text-white shadow-sm hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-white dark:text-slate-950"
           >
             {starting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
@@ -1583,10 +1684,47 @@ export default function ProjectOrchestrationPage() {
         </div>
       </div>
 
+      <section className="space-y-2 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900">
+        <label htmlFor="formal-pf-cash-flow" className="block text-sm font-semibold">PF 심사 기준 현금흐름</label>
+        <div className="flex flex-wrap gap-2">
+          <select id="formal-pf-cash-flow" value={cashFlowChoiceId}
+            aria-describedby="formal-pf-cash-flow-status"
+            onChange={(event) => setCashFlowChoiceId(event.target.value)}
+            disabled={starting || loadingCashFlowChoices}
+            className="min-h-10 min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-900">
+            <option value="">현재 저장 입력으로 초안 검토</option>
+            {selectionUnavailable && !cashFlowChoice ? <option value={cashFlowChoiceId} disabled>다시 선택이 필요한 계산</option> : null}
+            {cashFlowChoices.map((choice) => (
+              <option key={choice.calculationRunId} value={choice.calculationRunId} disabled={!choice.eligible}>
+                {choice.createdAt ? new Date(choice.createdAt).toLocaleString("ko-KR") : "저장 시각 미확인"} · {choice.calculationRunId.slice(0, 12)}
+                {choice.issue ? " · " + choice.issue : ""}
+              </option>
+            ))}
+          </select>
+          <button type="button" onClick={() => void loadCashFlowChoices()} disabled={starting || loadingCashFlowChoices}
+            className="min-h-10 rounded-lg border border-slate-200 px-3 text-sm font-medium dark:border-slate-700">
+            계산 목록 새로고침
+          </button>
+        </div>
+        <p id="formal-pf-cash-flow-status" className="text-sm text-slate-600 dark:text-slate-300" aria-live="polite">
+          {loadingCashFlowChoices ? "저장 계산을 확인하고 있습니다."
+            : cashFlowChoicesError ?? (selectionUnavailable ? cashFlowChoice?.issue ?? "기준 계산을 다시 선택하세요."
+              : cashFlowChoices.some((choice) => choice.eligible)
+                ? "승인된 사업수지의 달력 기준 실행을 선택할 수 있습니다."
+                : "선택 가능한 승인 계산이 없습니다. 초안을 검토한 뒤 기준 계산을 저장하면 정식 심사를 실행할 수 있습니다.")}
+        </p>
+        {selectedRun?.artifacts.formalCashFlowBasis ? (
+          <p className="break-all text-sm text-slate-600 dark:text-slate-300">
+            이 심사에 연결된 계산 {selectedRun.artifacts.formalCashFlowBasis.calculationRunId}
+          </p>
+        ) : null}
+      </section>
+
       <OrchestrationToolbar
         projectId={projectId}
-        onRefresh={() => void loadRuns(selectedRun?.run_id)}
+        onRefresh={refreshSelectedRun}
       />
+      <MarketComparableDraftForm projectId={projectId} sourceReviewHref={projectWorkspaceHref(projectId, "documents/review")} />
 
       {error ? (
         <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm font-semibold text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300">
@@ -1666,16 +1804,19 @@ export default function ProjectOrchestrationPage() {
                   </section>
 
                   <ApprovalPanel
+                    projectId={projectId}
+                    reportId={selectedRun.artifacts.reportRecord?.report_id}
+                    track={track}
                     approval={selectedRun.approval}
+                    needsPdfReview={needsPdfReview}
+                    requiresUpdatedPdfApproval={selectedRun.publicationPdfApprovalCurrent === false}
                     approvalReadinessGate={selectedRun.artifacts.approvalReadinessGate}
                     canApprove={canApprove}
                     unresolvedHandoffCount={unresolvedHandoffCount}
                     unresolvedRiskCount={unresolvedRiskCount}
                     status={selectedRun.status}
-                    approvedBy={approvedBy}
                     approvalComment={approvalComment}
                     approving={approving}
-                    onApprovedByChange={setApprovedBy}
                     onApprovalCommentChange={setApprovalComment}
                     onApprove={() => void approveRun()}
                   />
@@ -3857,33 +3998,39 @@ function isUnresolvedRisk(risk: RiskRegisterRisk) {
 }
 
 function ApprovalPanel({
+  projectId,
+  reportId,
+  track,
   approval,
+  needsPdfReview,
+  requiresUpdatedPdfApproval,
   approvalReadinessGate,
   canApprove,
   unresolvedHandoffCount,
   unresolvedRiskCount,
   status,
-  approvedBy,
   approvalComment,
   approving,
-  onApprovedByChange,
   onApprovalCommentChange,
   onApprove,
 }: {
+  projectId: string;
+  reportId?: string;
+  track?: string;
   approval: RunSummary["approval"];
+  needsPdfReview: boolean;
+  requiresUpdatedPdfApproval: boolean;
   approvalReadinessGate?: ApprovalReadinessGate;
   canApprove: boolean;
   unresolvedHandoffCount: number;
   unresolvedRiskCount: number;
   status: string;
-  approvedBy: string;
   approvalComment: string;
   approving: boolean;
-  onApprovedByChange: (value: string) => void;
   onApprovalCommentChange: (value: string) => void;
   onApprove: () => void;
 }) {
-  if (approval) {
+  if (approval && !requiresUpdatedPdfApproval) {
     return (
       <section className="rounded-lg border border-emerald-200 bg-emerald-50 p-5 shadow-sm dark:border-emerald-900 dark:bg-emerald-950/20">
         <div className="flex items-center gap-2">
@@ -3905,6 +4052,18 @@ function ApprovalPanel({
         <UserCheck className="h-5 w-5 text-slate-700 dark:text-slate-200" />
         <h3 className="font-bold text-slate-950 dark:text-white">Run Approval</h3>
       </div>
+      {needsPdfReview && reportId ? (
+        <Link href={{ pathname: projectWorkspaceHref(projectId, "report"), query: { reportId, ...(track ? { track } : {}) } }}
+          className="mt-3 inline-flex items-center gap-1 text-sm font-bold text-blue-700 hover:underline dark:text-blue-300">
+          보고서에서 발행용 PDF 검증
+          <ArrowRight className="h-4 w-4" />
+        </Link>
+      ) : null}
+      {requiresUpdatedPdfApproval ? (
+        <p className="mt-3 text-sm font-semibold text-amber-800 dark:text-amber-300">
+          현재 발행용 PDF를 기준으로 담당자의 PF 승인이 필요합니다.
+        </p>
+      ) : null}
       {!canApprove ? (
         <p className="mt-3 text-sm text-slate-500">
           {approvalReadinessGate?.pass === false
@@ -3916,15 +4075,7 @@ function ApprovalPanel({
             : `Current status is \`${status}\`. Only completed runs can be approved.`}
         </p>
       ) : (
-        <div className="mt-4 grid gap-3 lg:grid-cols-[220px_1fr_auto]">
-          <label className="block">
-            <span className="text-xs font-semibold text-slate-500">Approver</span>
-            <input
-              value={approvedBy}
-              onChange={(event) => onApprovedByChange(event.target.value)}
-              className="mt-1 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm font-semibold text-slate-900 outline-none focus:border-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-            />
-          </label>
+        <div className="mt-4 grid gap-3 lg:grid-cols-[1fr_auto]">
           <label className="block">
             <span className="text-xs font-semibold text-slate-500">Comment</span>
             <input
@@ -3941,8 +4092,11 @@ function ApprovalPanel({
             className="mt-5 inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {approving ? <Loader2 className="h-4 w-4 animate-spin" /> : <UserCheck className="h-4 w-4" />}
-            Approve
+            {requiresUpdatedPdfApproval ? "현재 PDF로 다시 승인" : "Approve"}
           </button>
+          <p className="lg:col-span-2 text-xs font-semibold text-slate-500">
+            승인자는 입력값이 아니라 현재 로그인 세션과 PostgreSQL membership으로 결정됩니다. 작성자와 동일한 사용자는 승인할 수 없습니다.
+          </p>
         </div>
       )}
     </section>

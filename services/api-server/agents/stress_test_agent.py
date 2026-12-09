@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import datetime
+from math import isfinite
 from typing import Any, Dict, List, Optional
 
 from agents.cash_flow_engine import run_cash_flow_engine
+from core.financial_input_validation import FinancialInputError, require_finite_numbers
 from core.calculations import (
+    calculate_exit_sale_rate,
     calculate_irr_annualized,
     calculate_profit_margin,
     simulate_waterfall,
 )
 from schemas.stress_test import (
+    StressExitThreshold,
     StressScenarioDriver,
     StressScenarioResult,
     StressTestRequest,
@@ -39,8 +43,13 @@ class StressTestAgent:
     analysis_type = "stress_test_v1"
 
     def run_stress_test(self, request: StressTestRequest) -> StressTestResult:
+        require_finite_numbers(request.model_dump(), "stressTest")
+        self._validate_parent_amounts(request)
         schedule = request.schedule or StressTestSchedule()
         scenarios = request.scenarios or DEFAULT_STRESS_SCENARIOS
+        from use_cases.cash_flow_dependencies import financial_input_hash
+
+        base_hash = financial_input_hash(request.baseCashFlowRequest) if request.baseCashFlowRequest is not None else None
         sorted_tranches = sorted(request.pfStructure, key=lambda t: t.priority)
         pf_amount = request.pfAmount or sum(t.amount for t in sorted_tranches)
 
@@ -57,6 +66,7 @@ class StressTestAgent:
             analysisType=self.analysis_type,
             scenarioCount=len(results),
             hurdleRate=request.hurdleRate,
+            baseFinancialInputHash=base_hash,
             scenarios=results,
             worstCaseKey=worst.key if results else None,
             firstLossScenarioKey=first_loss.key if first_loss else None,
@@ -65,6 +75,31 @@ class StressTestAgent:
             reportFragment=self._build_report_fragment(results),
             createdAt=datetime.datetime.now().isoformat(),
         )
+
+    @staticmethod
+    def _validate_parent_amounts(request: StressTestRequest) -> None:
+        if request.baseCashFlowRequest is None:
+            return
+        amounts = request.baseCashFlowRequest.get("sourcesAndUses") or {}
+        costs = amounts.get("cost") or {}
+        revenue = amounts.get("revenue") or {}
+        comparisons = [("totalRevenue", request.totalRevenue, revenue.get("totalSalesRevenue"))]
+        comparisons.extend(
+            (field, getattr(request, field), costs.get(source_key))
+            for field, source_key in (
+                ("landCost", "landCost"), ("constructionCost", "directConstructionCost"),
+                ("otherCost", "otherCost"), ("financeCost", "financialCost"),
+            )
+        )
+        for field, actual, parent in comparisons:
+            # The engine treats an absent amount as zero. The displayed stress
+            # metrics must use the same amounts as the bound IRR cash-flow input.
+            try:
+                matches = float(parent or 0) == actual
+            except (TypeError, ValueError):
+                matches = False
+            if not matches:
+                raise FinancialInputError(f"cash_flow_bound_stress_mismatch: {field} differs from its parent cash-flow request")
 
     def _run_scenario(
         self,
@@ -114,11 +149,57 @@ class StressTestAgent:
             projectIrr=round(project_irr, 6) if project_irr is not None else None,
             projectIrrStatus=self._irr_status(project_irr, request.hurdleRate),
             meetsHurdle=project_irr is not None and project_irr >= request.hurdleRate,
+            exitThreshold=self._exit_threshold(request, driver, pf_amount, adjusted_finance),
             seniorRecoveryRatio=round(senior_ratio, 4) if senior_ratio is not None else None,
             seniorStatus=senior_status,
             statusLabel=_SENIOR_STATUS_LABELS.get(senior_status, senior_status),
             cashflowSource=cashflow_source,
             cashflowDiagnostics=cashflow_diagnostics,
+        )
+
+    @staticmethod
+    def _exit_threshold(
+        request: StressTestRequest, driver: StressScenarioDriver, pf_amount: float, finance_cost: float,
+    ) -> StressExitThreshold:
+        """Evaluate aggregate PF coverage on a linked financial basis."""
+        def missing(reason: str) -> StressExitThreshold:
+            return StressExitThreshold(status="unavailable", reason=reason)
+
+        def known(value) -> bool:
+            return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+
+        base = request.baseCashFlowRequest
+        if base is None:
+            return missing("saved_cash_flow_basis_required")
+        if "capturedWorkbookCashFlow" in base or "monthlyFinancing" in base:
+            return missing("funding_policy_unsupported")
+        amounts = base.get("sourcesAndUses") or {}
+        revenues, costs = amounts.get("revenue") or {}, amounts.get("cost") or {}
+        revenue, base_finance = revenues.get("totalSalesRevenue"), costs.get("financialCost")
+        if not known(revenue) or revenue <= 0 or not 0 <= driver.discountRate < 1:
+            return missing("positive_full_sales_required")
+        if not known(base_finance) or base_finance < 0 or finance_cost < 0:
+            return missing("finance_cost_required")
+        tranches = base.get("pfStructure") or []
+        principals = [row.get("amount") for row in tranches if isinstance(row, dict)]
+        funding = (amounts.get("funding") or {}).get("pfLoan")
+        if tranches:
+            if len(principals) != len(tranches) or not all(known(value) and value >= 0 for value in principals):
+                return missing("pf_principal_required")
+            funding = sum(principals)
+        if not known(funding) or funding <= 0 or funding != pf_amount:
+            return missing("pf_principal_required")
+
+        full_sales = revenue * (1 - driver.discountRate)
+        repayment_need = pf_amount + finance_cost
+        if not all(isfinite(value) for value in (full_sales, finance_cost, repayment_need)) or full_sales <= 0:
+            return missing("threshold_amount_unavailable")
+        rate = calculate_exit_sale_rate(pf_amount, finance_cost, full_sales)
+        if not isfinite(rate):
+            return missing("threshold_amount_unavailable")
+        return StressExitThreshold(
+            status="calculated", minimumSaleRate=rate, pfPrincipalWon=pf_amount,
+            financeCostWon=finance_cost, repaymentNeedWon=repayment_need, discountedFullSalesWon=full_sales,
         )
 
     def _adjusted_finance_cost(
@@ -134,7 +215,7 @@ class StressTestAgent:
         # only the rate shock adds incremental interest. When no feasibility
         # finance cost is supplied, estimate the base from the tranche stack.
         base_finance = request.financeCost
-        if base_finance <= 0 and sorted_tranches:
+        if base_finance <= 0 and sorted_tranches and request.baseCashFlowRequest is None:
             base_finance = sum(t.amount * (t.interestRate + t.feeRate) for t in sorted_tranches) * finance_years
         exposure = pf_amount or sum(t.amount for t in sorted_tranches)
         rate_shock = exposure * driver.interestRateDelta * finance_years
@@ -165,6 +246,8 @@ class StressTestAgent:
         )
         if engine_series is not None:
             return engine_series, "cash_flow_engine", engine_diagnostics
+        if request.baseCashFlowRequest is not None:
+            raise ValueError("cash_flow_bound_stress_failed: " + str(engine_diagnostics.get("fallbackReason")))
         fallback_series = self._build_scenario_cashflow(
             schedule=schedule,
             land_cost=request.landCost,
@@ -220,6 +303,10 @@ class StressTestAgent:
                     for t in request.pfStructure
                 ],
             }
+            if request.baseCashFlowRequest is not None:
+                from use_cases.cash_flow_dependencies import scale_cash_flow_request
+                engine_request = scale_cash_flow_request(request.baseCashFlowRequest,
+                    revenue=adjusted_revenue, construction=adjusted_construction, finance=adjusted_finance)
             result = run_cash_flow_engine(engine_request)
             rows = result.get("monthlyCashFlow") or []
             series = [float(row.get("netCashFlowBeforePfDraw") or 0.0) for row in rows]
@@ -238,6 +325,9 @@ class StressTestAgent:
                 "salesCollection": request.salesCollection,
                 "periodMonths": schedule.months,
             }
+        except FinancialInputError:
+            # Invalid input cannot become a successful uniform fallback.
+            raise
         except Exception as exc:
             return None, {
                 "source": "fallback_uniform",

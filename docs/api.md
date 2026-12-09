@@ -6,8 +6,25 @@ This document outlines the core APIs required for the REALYTICS x PLATFORM9 appl
 ## Endpoints
 
 ### `GET /health`
+
+- Backward-compatible process liveness response.
 - **Description**: Check if the API server is running.
 - **Response**: `{ "status": "ok" }`
+
+### `GET /health/live`
+
+- **Response**: Process-only liveness. This endpoint does not claim that
+  PostgreSQL, S3, ClamAV, or external workers are ready.
+- **Deployment use**: Container health check.
+
+### `GET /health/ready`
+
+- **Response**: Secret-safe runtime readiness with API/identity PostgreSQL pool
+  checkouts and explicit data/membership/object authority. S3 and ClamAV are
+  labelled as configuration-only checks; live dependency drills are separate.
+- **Status**: `200` when ready, `503` with stable non-secret failure codes when
+  a required hardened dependency is unavailable.
+- **Deployment use**: External load-balancer readiness check.
 
 ### `GET /projects`
 - **Description**: Retrieve a list of all projects.
@@ -146,6 +163,16 @@ This document outlines the core APIs required for the REALYTICS x PLATFORM9 appl
 - **Response**: `realytics_cash_flow_engine_v1` result with summary, product-based sales collection schedule, operating/repayment reserve account allocation, tranche-aware PF draw schedule, monthly cash-flow rows, Max Minus, risk flags, report fragments, and source metadata. When the canonical FeasibilityStudyV2 contains workbook-derived `raw_import.productMonthlySalesRateScenarios`, each `productMix` row carries `collectionSteps`, `monthlyCollectionAmounts`, `monthlyCollectionRates`, `cumulativeCollectionRates`, and a source locator; those explicit contract/interim/balance amounts are used before asset-type defaults. The persisted `cash_flow_engine` CalculationRun stores the exact resolved request in `inputSnapshot` and the deterministic output in `resultSnapshot`, including the workbook locator. Aggregate asset-type schedules are allocated across existing product types by revenue or unit weight so the schedule is not duplicated.
 - **Canonical path**: `DevelopmentFeasibilityAgent -> FeasibilityStudyV2 -> CashFlowRunRequest -> Cash Flow Engine`.
 
+### `GET /projects/{project_id}/cashflow-export-package`
+- **Description**: Read one report-eligible Cash Flow calculation package. PostgreSQL deployments select the latest completed `cash_flow_engine` inside the verified tenant transaction and include a dependent engine only when its persisted `parentCalculationRunId` matches that anchor.
+- **Fail-closed policy**: Missing or unbound `waterfall`, `tranche_recovery`, `unsold_ltv`, or `discount_stress` runs return `409 cashflow_export_lineage_incomplete`; independently latest runs are never mixed into a workbook package.
+- **Audit**: A successful read emits `cashflow_export_package_read`. It does not claim that a report artifact was created.
+
+### `POST /projects/{project_id}/cashflow-export-completions`
+- **Description**: Record authenticated metadata only after the Web BFF has generated the XLSX bytes. The server reselects the exact anchor and all dependent CalculationRun IDs before accepting the completion.
+- **Request Body**: `{ "anchorCalculationRunId": "...", "calculationRunIds": { "cash_flow_engine": "...", "waterfall": "...", "tranche_recovery": "...", "unsold_ltv": "...", "discount_stress": "..." }, "artifactSha256": "<64 hex>", "fileName": "cashflow.xlsx", "sizeBytes": 1234, "mediaType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }`
+- **Audit**: Emits `cashflow_export_completed`. The hash is authenticated BFF-reported metadata, not server-side object-storage verification.
+
 ### `POST /projects/{project_id}/pf/structure`
 - **Description**: Configure and calculate PF structure.
 - **Request Body**: `{ "tranches": [...], "total_revenue": 0, "total_cost": 0, "net_operating_income": 0, "debt_service": 0 }`
@@ -210,10 +237,32 @@ This document outlines the core APIs required for the REALYTICS x PLATFORM9 appl
 ### `GET /projects/{project_id}/permit-reviews`
 - **Description**: List persisted permit review records, newest first, including parser availability and missing-document reasons.
 
+### `POST /projects/{project_id}/feasibility/model-review`
+
+Requires `project:analyze`. Pass `model` (`dated_financing` or `rental_exit`),
+an `assumptions` object and a review `reason` of 1–1,000 characters.
+`dated_financing` also accepts optional `drawConditionReview` and
+`permitScheduleReview`. Their document references resolve within this project.
+The result includes `calculationRunId`, `financialInputHash`, `analysisOnly: true`
+and `reportEligible: false`. Reopen the stored input and result through
+`GET /projects/{project_id}/calculation-runs/{calculation_run_id}`.
+
+### `GET /projects/{project_id}/reports/calculation-bases`
+
+Requires `project:read`. Returns eligible calculation choices and their hashes.
+The optional `permit_run_id` query includes an exact dated comparison even
+when it is older than the recent list.
+
 ### `POST /projects/{project_id}/reports/generate`
-- **Description**: Generate the PF Review Report.
-- **Request Body**: `{ "template": "phase-11-pf-review", "options": {...} }`
-- **Response**: Structured 20-section PF review report data plus Markdown compatibility output, report ID, and report version.
+
+Requires `report:export`. For a draft based on saved calculations, pass
+`cashFlowBasis` or entries in `calculationBases`. Each entry contains
+`calculationRunId`, `inputHash` and `resultHash`. Use `calculationBases.permit_schedule`
+for a completed dated financing comparison. Optional template selection uses
+`templateId`. The server resolves the snapshots within the project and checks
+their hashes. These requests accept calculation references and template options.
+The response includes the 20-section report, Markdown, report ID and version.
+Selected calculations are retained in an analysis draft with `reportEligible: false`.
 
 ```json
 {
@@ -273,9 +322,9 @@ The `phase-11-pf-review` template returns these `report.sections` keys:
 - **Response**: Report metadata, `report`, `report_markdown`, and `exports`.
 
 ### `POST /projects/{project_id}/reports/{report_id}/exports`
-- **Description**: Create an export artifact from a saved Phase 11 report.
-- **Request Body**: `{ "format": "markdown" }`, `{ "format": "json" }`, `{ "format": "html" }`, `{ "format": "pdf" }`, or `{ "format": "docx" }`.
-- **Response**: Export metadata including `export_id`, `file_name`, `content_type`, `byte_size`, and `sha256`. Export content is stored for download but omitted from metadata responses. Binary PDF/DOCX artifacts are stored internally as base64 so they remain compatible with the JSON/SQLite MVP state store.
+- Creates an artifact from the saved report with `report:export` permission.
+- Pass `{ "format": "markdown" }`, `json`, `html`, `pdf` or `docx`. The `xlsx` format is available on a saved PF draft with a `permit_schedule` comparison.
+- The response contains `export_id`, `file_name`, `content_type`, `byte_size` and `sha256`. The download endpoint serves the saved bytes. Both operations record audit events.
 
 ### `GET /projects/{project_id}/reports/{report_id}/exports`
 - **Description**: List export artifacts for a saved report.
@@ -383,6 +432,14 @@ Typed handoff artifacts currently include:
 - **Description**: Review one typed agent handoff inside an orchestration run.
 - **Request Body**: `{ "review_status": "approved | rejected | needs_revision", "reviewed_by": "credit_officer", "comment": "..." }`
 - **Response**: Updated orchestration run with the handoff review status, review history, and related `agentProgress` review flags.
+
+### `GET /projects/{project_id}/orchestrations/{run_id}/credit-documents`
+
+Returns the Term Sheet and IC Memo drafts stored on the selected PF review execution. Requires `project:read` and project tenant access. `termSheetStages` contains each stored `bridge` or `main_pf` draft whose declared stage matches the key. Missing loan inputs are displayed as missing and sample clauses are marked as references.
+
+### `GET /projects/{project_id}/orchestrations/{run_id}/credit-documents/{document}/export`
+
+Downloads the stored draft as Markdown, PDF, or DOCX with `report:export` and project tenant access. `document` is `term-sheet` or `ic-memo`. Pass `stage=bridge` or `stage=main_pf` to export the corresponding Term Sheet preview on the same run. A missing stage returns 404. The separate PF report publication workflow governs formal publication.
 
 ### `POST /projects/{project_id}/orchestrations/{run_id}/risk-register/{risk_id}/review`
 - **Description**: Review one Risk Register row inside an orchestration run.

@@ -5,10 +5,10 @@ Adds, on top of the deterministic Marketability analysis:
 1. **자료 제공주체 분류** — every market document / comparable is labelled by who
    provided it: 시행사(developer) / 매각 주관사(sales agent) / 공공데이터(public) /
    제휴(partner) / AI 자동보강(auto-supplement). An explicit ``dataProvider`` field
-   wins; otherwise it is inferred from documentType/파일명.
+   wins; otherwise the source remains unattributed.
 2. **시행사 vs 매각 주관사 비교분석** — proposed 분양가/흡수 가정을 제공주체별로 나란히
-   비교하고, 공공 실거래가 중위값을 앵커로 괴리를 계산한다.
-3. **상품유형별 분양성 Score** — 제안가 적정성 + 비교사례 충분성 기반 A~E.
+   비교하고, 검증된 인근 분양 사례와 기존 매매를 별도 기준으로 본다.
+3. **상품유형별 분양성 Score** — 동일한 기준의 검증된 분양 계약 사례가 있을 때 예비 등급 산출.
 4. **흡수율 모델** — 월별 흡수 곡선 + 완판 예상 개월.
 5. **AI 추가필요작업 판단** — 결정론 gap 목록 + LLM(근거검토자) 우선순위 판단(폴백 결정론).
 
@@ -19,12 +19,15 @@ produces 분양가/흡수/score. Missing values are surfaced, never invented.
 from __future__ import annotations
 
 import json
+import math
 import statistics
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from agents.ai_connection import AIConnection, resolve_ai_context, safe_ai_context
+from agents.market_price_benchmark import analyze_price_benchmark
 
 MARKET_PRODUCT_DEPTH_SCHEMA_VERSION = "realytics-market-product-depth-v1"
+_MOLIT_SOURCES = {"molit", "molit_rtms", "국토부 실거래가", "국토교통부 실거래가"}
 
 PROVIDER_LABELS = {
     "developer": "시행사 제공 자료",
@@ -35,8 +38,6 @@ PROVIDER_LABELS = {
     "unspecified": "제공주체 미상",
 }
 
-_DEVELOPER_MARKERS = ("사업계획", "사업제안", "개발계획", "사업수지", "시행사", "infomemo", "information memorandum", " im", "im.", "im_", "ir")
-_SALES_AGENT_MARKERS = ("매각", "분양대행", "분양안내", "분양마케팅", "티저", "teaser", "주관사", "매각제안", "매각안내", "분양촉진")
 
 # Indicative monthly absorption benchmark (units/month share of total) by asset type.
 _ABSORPTION_BENCHMARK = {
@@ -56,7 +57,7 @@ def _num(value: Any) -> Optional[float]:
         n = float(str(value).replace(",", "").strip())
     except (TypeError, ValueError):
         return None
-    return n if n == n else None
+    return n if math.isfinite(n) else None
 
 
 def _norm_provider(raw: Any) -> Optional[str]:
@@ -79,15 +80,7 @@ def _norm_provider(raw: Any) -> Optional[str]:
 
 
 def _infer_document_provider(doc: Dict[str, Any]) -> str:
-    explicit = _norm_provider(doc.get("dataProvider") or doc.get("provider") or doc.get("제공주체") or doc.get("sourceParty"))
-    if explicit:
-        return explicit
-    hay = " ".join(str(doc.get(k) or "") for k in ("documentType", "document_type", "originalFileName", "fileName", "title")).lower()
-    if any(m in hay for m in _SALES_AGENT_MARKERS):
-        return "sales_agent"
-    if any(m in hay for m in _DEVELOPER_MARKERS):
-        return "developer"
-    return "unspecified"
+    return _norm_provider(doc.get("dataProvider") or doc.get("provider") or doc.get("제공주체") or doc.get("sourceParty")) or "unspecified"
 
 
 def _infer_comparable_provider(comp: Dict[str, Any]) -> str:
@@ -96,11 +89,10 @@ def _infer_comparable_provider(comp: Dict[str, Any]) -> str:
         return explicit
     if comp.get("factOrigin") == "auto_supplement" or comp.get("sourceAuthority") == "benchmark_proxy":
         return "auto_supplement"
-    source = str(comp.get("source") or "").lower()
-    source_type = str(comp.get("sourceType") or "").lower()
-    if "molit" in source or "rtms" in source or source_type == "public_api":
+    source = str(comp.get("source") or comp.get("sourceName") or "").lower()
+    if source.strip() in _MOLIT_SOURCES:
         return "public_data"
-    if "valuemap" in source or source_type == "partner_api":
+    if source.strip() == "valuemap":
         return "partner_api"
     return "unspecified"
 
@@ -115,30 +107,36 @@ class MarketProductDepthAgent:
         marketability: Optional[Dict[str, Any]] = None,
         *,
         options: Optional[Dict[str, Any]] = None,
+        reviewed_market_evidence: Iterable[dict] = (),
     ) -> Dict[str, Any]:
-        marketability = marketability or project_data.get("marketabilityAnalysis") or project_data.get("marketability") or {}
+        if marketability is None:
+            marketability = project_data.get("marketabilityAnalysis") or project_data.get("marketability") or {}
         options = options or {}
 
         provenance = self._classify_sources(project_data, marketability)
         public_median = self._public_median(project_data, marketability)
-        comparison = self._compare_providers(project_data, marketability, provenance, public_median)
-        product_scores = self._product_scores(project_data, marketability, public_median)
-        absorption = self._absorption_model(project_data, marketability)
+        price_benchmark = analyze_price_benchmark(project_data, reviewed_market_evidence=reviewed_market_evidence)
+        comparison = self._compare_providers(project_data, public_median, price_benchmark)
+        product_scores = self._product_scores(price_benchmark)
+        absorption = self._absorption_model(
+            project_data, marketability, allow_benchmark=options.get("allowPlanningBenchmark") is True,
+        )
         next_actions = self._recommend_next_actions(
-            project_data, marketability, provenance, comparison, absorption, options,
+            project_data, marketability, provenance, comparison, absorption, price_benchmark, options,
         )
 
         return {
             "schemaVersion": MARKET_PRODUCT_DEPTH_SCHEMA_VERSION,
             "sourceProvenance": provenance,
             "providerComparison": comparison,
+            "priceBenchmark": price_benchmark,
             "productMarketabilityScores": product_scores,
             "absorptionModel": absorption,
             "aiRecommendedNextActions": next_actions,
             "publicTransactionMedianPerPy": public_median,
             "notes": (
                 "제공주체(시행사/매각주관사/공공/AI자동보강)별로 시장자료를 명명·비교합니다. "
-                "제안 분양가는 공공 실거래 중위값을 앵커로 괴리를 산출하며, 수치는 새로 만들지 않습니다."
+                "검증된 분양 계약가·모집공고가·기존 매매는 별도로 비교하며 저장된 공공 실거래 중위값은 참고값으로 표시합니다."
             ),
         }
 
@@ -146,14 +144,21 @@ class MarketProductDepthAgent:
     def _classify_sources(self, project_data: Dict[str, Any], marketability: Dict[str, Any]) -> Dict[str, Any]:
         buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in PROVIDER_LABELS}
         documents = project_data.get("source_documents") or project_data.get("sourceDocuments") or []
+        archives = set()
         for doc in documents:
             if not isinstance(doc, dict):
                 continue
+            archive_id = doc.get("archiveId") or doc.get("originalFileHash")
+            if archive_id:
+                if archive_id in archives:
+                    continue
+                archives.add(archive_id)
             provider = _infer_document_provider(doc)
             buckets[provider].append({
                 "kind": "document",
                 "name": doc.get("originalFileName") or doc.get("fileName") or doc.get("documentType") or "문서",
                 "documentType": doc.get("documentType") or doc.get("document_type"),
+                "archiveId": archive_id,
             })
         comparables = self._comparables(project_data, marketability)
         for comp in comparables:
@@ -161,7 +166,7 @@ class MarketProductDepthAgent:
             buckets[provider].append({
                 "kind": "comparable",
                 "name": comp.get("address") or comp.get("sourceName") or comp.get("source") or "비교사례",
-                "pricePerPy": _num(comp.get("pricePerPy")),
+                "pricePerPy": _num(comp.get("pricePerPy") or comp.get("rawPricePerPy")),
             })
         summary = {
             provider: {
@@ -174,6 +179,8 @@ class MarketProductDepthAgent:
         }
         return {
             "byProvider": summary,
+            "archivedDocumentCount": len(archives),
+            "partnerProvided": len(buckets["partner_api"]),
             "developerProvided": len(buckets["developer"]),
             "salesAgentProvided": len(buckets["sales_agent"]),
             "publicData": len(buckets["public_data"]),
@@ -185,42 +192,43 @@ class MarketProductDepthAgent:
     def _compare_providers(
         self,
         project_data: Dict[str, Any],
-        marketability: Dict[str, Any],
-        provenance: Dict[str, Any],
         public_median: Optional[float],
+        benchmark: Dict[str, Any],
     ) -> Dict[str, Any]:
         proposals = self._provider_proposed_prices(project_data)
-        rows: List[Dict[str, Any]] = []
+        rows = []
+        scoped = {}
         for provider in ("developer", "sales_agent"):
-            price = proposals.get(provider)
-            delta_vs_public = None
-            if price and public_median:
-                delta_vs_public = round((price - public_median) / public_median, 4)
+            subjects = [subject for subject in benchmark["subjects"] if subject["provider"] == provider]
+            price = (subjects[0]["pricePerPy"] if len(subjects) == 1 else None) if subjects else proposals.get(provider)
+            if len(subjects) == 1 and subjects[0]["baseDate"] and subjects[0]["areaSqm"] and subjects[0]["areaBasis"]:
+                scoped[provider] = subjects[0]
             rows.append({
                 "provider": provider,
                 "label": PROVIDER_LABELS[provider],
                 "proposedPricePerPy": price,
-                "status": "submitted" if price else "not_submitted",
-                "deltaVsPublicMedian": delta_vs_public,
-                "assessment": self._price_assessment(delta_vs_public) if delta_vs_public is not None else (
-                    "제안 분양가 미제출" if not price else "공공 실거래 비교 불가(실거래 데이터 부족)"
-                ),
+                "status": "submitted" if price or subjects else "not_submitted",
+                "deltaVsPublicMedian": None,
+                "assessment": "상품별 가격 비교는 동일 기준의 검증 자료에서 확인하세요." if price or subjects else "제안 분양가 미제출",
             })
-        dev = proposals.get("developer")
-        sa = proposals.get("sales_agent")
-        developer_vs_sales = None
-        if dev and sa:
+
+        dev, sales = scoped.get("developer"), scoped.get("sales_agent")
+        same_basis = (
+            dev and sales and dev["productType"] and dev["productType"] == sales["productType"]
+            and dev["areaBasis"] == sales["areaBasis"] and abs(dev["areaSqm"] - sales["areaSqm"]) <= 0.05
+            and dev["baseDate"][:7] == sales["baseDate"][:7] and dev["priceTerms"] == sales["priceTerms"]
+        )
+        if same_basis and sales["pricePerPy"] > 0:
             developer_vs_sales = {
-                "deltaPct": round((dev - sa) / sa, 4),
-                "note": (
-                    f"시행사 제안({round(dev/10000):,}만/평)이 매각주관사 제안({round(sa/10000):,}만/평) 대비 "
-                    f"{'높음' if dev > sa else '낮음'} — 보수적 측(낮은 값) 기준 심사 권장."
-                ),
+                "deltaPct": round((dev["pricePerPy"] - sales["pricePerPy"]) / sales["pricePerPy"], 4),
+                "note": "같은 상품·면적·기준월의 두 제안가 차이입니다.",
             }
-        elif dev and not sa:
-            developer_vs_sales = {"deltaPct": None, "note": "매각 주관사 제안 자료 미제출 — 교차검증 위해 매각/분양대행 자료 확보 권장."}
-        elif sa and not dev:
-            developer_vs_sales = {"deltaPct": None, "note": "시행사 제안 분양가 근거 미확인 — 사업계획서/IM의 분양가 산정근거 확보 권장."}
+        elif any(row["status"] == "submitted" for row in rows):
+            developer_vs_sales = {
+                "deltaPct": None, "note": "두 제안가의 상품·면적·기준월을 맞춰야 차이를 비교할 수 있습니다.",
+            }
+        else:
+            developer_vs_sales = None
         return {
             "publicMedianPerPy": public_median,
             "rows": rows,
@@ -228,71 +236,66 @@ class MarketProductDepthAgent:
         }
 
     def _provider_proposed_prices(self, project_data: Dict[str, Any]) -> Dict[str, Optional[float]]:
-        """Proposed 분양가(평당) per provider, from provider-tagged parsed facts when
-        available, else the aggregated document market facts attributed to 시행사."""
-        out: Dict[str, Optional[float]] = {"developer": None, "sales_agent": None}
-        # provider-tagged parsed facts (future orchestration tagging)
-        for fact in project_data.get("parsed_facts") or []:
-            if not isinstance(fact, dict):
-                continue
-            field = str(fact.get("canonicalField") or fact.get("termId") or "").lower()
-            if "price" in field and ("py" in field or "분양" in field):
-                provider = _norm_provider(fact.get("dataProvider") or fact.get("제공주체"))
-                value = _num(fact.get("normalizedValue") or fact.get("value"))
-                if provider in out and value:
-                    out[provider] = value
-        # aggregated document market facts → attribute to developer (사업계획서 default)
-        if out["developer"] is None:
-            doc_facts = project_data.get("documentParsedMarketFacts") or {}
-            price = _num(doc_facts.get("proposedPricePerPy") or doc_facts.get("proposed_price_per_py"))
-            if price is None:
-                market = project_data.get("market") or {}
-                price = _num(market.get("proposedPricePerPy"))
-            if price:
-                out["developer"] = price
-        return out
+        """Attribute a price to an identified stored provider, with no last-value-wins."""
+        proposals: Dict[str, set[float]] = {"developer": set(), "sales_agent": set()}
+        documents = project_data.get("source_documents") or project_data.get("sourceDocuments") or []
+        by_archive = {
+            str(doc.get("archiveId") or doc.get("originalFileHash")): doc
+            for doc in documents if isinstance(doc, dict) and (doc.get("archiveId") or doc.get("originalFileHash"))
+        }
 
-    @staticmethod
-    def _price_assessment(delta: float) -> str:
-        if delta > 0.15:
-            return "공공 실거래 대비 고평가(>15%) — 분양가 근거·흡수율 재검토 필요"
-        if delta > 0.05:
-            return "공공 실거래 대비 다소 높음(5~15%)"
-        if delta < -0.15:
-            return "공공 실거래 대비 저평가(<-15%) — 사업성/수취가 확인"
-        return "공공 실거래와 유사(±5~15% 이내)"
+        def add(provider: str | None, value: Any) -> None:
+            price = _num(value)
+            if provider in proposals and price is not None and price > 0:
+                proposals[provider].add(price)
+
+        for fact in project_data.get("parsedFacts") or project_data.get("parsed_facts") or []:
+            if not isinstance(fact, dict) or fact.get("validationStatus") not in {"pod_validated", "approved", "verified"}:
+                continue
+            if str(fact.get("canonicalField") or "").lower() != "market.proposedpriceperpy":
+                continue
+            source = fact.get("sourceDocument") or {}
+            locator = fact.get("sourceLocator") or {}
+            if not isinstance(source, dict) or not isinstance(locator, dict):
+                continue
+            document = by_archive.get(str(source.get("archiveId") or locator.get("documentId") or ""))
+            if document and fact.get("locatorStatus") == "located":
+                add(_infer_document_provider(document), fact.get("normalizedValue", fact.get("value")))
+
+        for key in ("document_market_evidence", "documentMarketEvidence", "market_evidence",
+                    "marketEvidence", "documentParsedMarketFacts", "market"):
+            values = project_data.get(key)
+            if not isinstance(values, dict):
+                continue
+            source = values.get("sourceDocument") or {}
+            archive = str(source.get("archiveId") or "") if isinstance(source, dict) else ""
+            if archive and archive not in by_archive:
+                continue
+            provider = _infer_document_provider(by_archive[archive]) if archive else _norm_provider(values.get("dataProvider"))
+            add(provider, values.get("proposedPricePerPy") or values.get("proposed_price_per_py"))
+
+        return {provider: next(iter(values)) if len(values) == 1 else None for provider, values in proposals.items()}
 
     # --- 3. product marketability scores ----------------------------------
-    def _product_scores(
-        self,
-        project_data: Dict[str, Any],
-        marketability: Dict[str, Any],
-        public_median: Optional[float],
-    ) -> List[Dict[str, Any]]:
-        product_mix = project_data.get("product_mix") or project_data.get("productMix") or []
-        comparables = self._comparables(project_data, marketability)
-        comp_count = len(comparables)
-        scores: List[Dict[str, Any]] = []
-        for item in product_mix:
-            if not isinstance(item, dict):
-                continue
-            product_type = item.get("productType") or item.get("asset_type") or item.get("type") or "기타"
-            price = _num(item.get("pricePerPy") or item.get("price_per_py"))
-            price_pts = None
-            if price and public_median:
-                delta = (price - public_median) / public_median
-                price_pts = max(0.0, 1.0 - abs(delta))  # closer to public median → higher
-            data_pts = min(1.0, comp_count / 3.0)
-            components = [p for p in (price_pts, data_pts) if p is not None]
-            score = round(sum(components) / len(components), 2) if components else None
+    def _product_scores(self, benchmark: Dict[str, Any]) -> List[Dict[str, Any]]:
+        scores = []
+        for subject in benchmark["subjects"]:
+            # Existing resale and announced prices are useful references, but
+            # only verified presale contract prices enter the legacy score.
+            comparable = subject["presales"]
+            delta = comparable["deltaPct"]
+            closeness = round(max(0.0, 1.0 - abs(delta)), 2) if delta is not None else None
+            minimum = benchmark["policy"]["minCaseCount"]
+            coverage = min(1.0, comparable["count"] / minimum)
+            score = round((closeness + coverage) / 2, 2) if closeness is not None else None
             scores.append({
-                "productType": product_type,
-                "pricePerPy": price,
-                "priceAdequacy": None if price_pts is None else round(price_pts, 2),
-                "comparableSufficiency": round(data_pts, 2),
+                "productType": subject["productType"] or subject["productName"] or "기타",
+                "pricePerPy": subject["pricePerPy"],
+                "priceAdequacy": closeness,
+                "comparableSufficiency": round(coverage, 2) if comparable["count"] else None,
                 "score": score,
                 "grade": self._grade(score),
-                "basis": "public_transaction_anchor" if price_pts is not None else "comparable_sufficiency_only",
+                "basis": "verified_presale_contract" if score is not None else "insufficient_verified_presale_contracts",
             })
         return scores
 
@@ -311,17 +314,34 @@ class MarketProductDepthAgent:
         return "E"
 
     # --- 4. absorption model ----------------------------------------------
-    def _absorption_model(self, project_data: Dict[str, Any], marketability: Dict[str, Any]) -> Dict[str, Any]:
+    def _absorption_model(
+        self, project_data: Dict[str, Any], marketability: Dict[str, Any], *, allow_benchmark: bool = False,
+    ) -> Dict[str, Any]:
         forecast = marketability.get("absorptionForecast") if isinstance(marketability, dict) else {}
         forecast = forecast if isinstance(forecast, dict) else {}
         total_units = _num(forecast.get("totalUnits")) or _num((project_data.get("architectural_plan") or {}).get("total_units"))
-        product_type = str((marketability or {}).get("productType") or (project_data.get("project") or {}).get("type") or "apartment").lower()
-        rate = _num(forecast.get("monthlyAbsorptionRate"))
-        basis = "forecast"
-        if rate is None:
-            rate = _ABSORPTION_BENCHMARK.get(product_type, 0.05)
+        product_type = str((marketability or {}).get("productType") or (project_data.get("project") or {}).get("type") or "").lower()
+        raw_rate = forecast.get("monthlyAbsorptionRate")
+        rate = _num(raw_rate)
+        basis = "working_assumption"
+        status = "planning_only"
+        if raw_rate is not None and (rate is None or rate < 0 or rate > 1):
+            return {"monthlyAbsorptionRate": None, "rateBasis": "invalid_forecast",
+                    "status": "invalid_input", "totalUnits": total_units,
+                    "estimatedMonthsToSellout": None, "curve": [],
+                    "note": "월 흡수율은 0~1 범위의 유한한 비율이어야 합니다. 입력 근거를 확인하세요."}
+        if raw_rate is None:
+            rate = _ABSORPTION_BENCHMARK.get(product_type) if allow_benchmark and total_units and total_units > 0 else None
+            if rate is None:
+                return {"monthlyAbsorptionRate": None, "rateBasis": "missing_forecast",
+                        "status": "insufficient_data", "totalUnits": total_units,
+                        "estimatedMonthsToSellout": None, "curve": [],
+                        "note": "월별 분양 실적이나 검토된 흡수율 입력이 필요합니다."}
             basis = "planning_benchmark"
-        months_to_sellout = round(1 / rate) if rate else None
+        elif forecast.get("sourceLocator") and forecast.get("rateBasis") in {"observed", "verified_forecast"}:
+            basis = "forecast"
+            status = "assessed"
+        months_to_sellout = math.ceil(1 / rate) if rate and total_units and total_units > 0 else None
         curve: List[Dict[str, Any]] = []
         if total_units and rate:
             cumulative = 0.0
@@ -334,9 +354,12 @@ class MarketProductDepthAgent:
         return {
             "monthlyAbsorptionRate": rate,
             "rateBasis": basis,
+            "status": status,
             "totalUnits": total_units,
             "estimatedMonthsToSellout": months_to_sellout,
             "curve": curve,
+            "horizonMonths": 36,
+            "horizonComplete": bool(curve and curve[-1]["cumulativeRate"] >= 1),
             "note": "월별 흡수율은 예측 근거가 없으면 자산유형 계획 벤치마크를 사용합니다(basis 표기)." if basis == "planning_benchmark" else "",
         }
 
@@ -346,6 +369,7 @@ class MarketProductDepthAgent:
         provenance: Dict[str, Any],
         comparison: Dict[str, Any],
         absorption: Dict[str, Any],
+        benchmark: Dict[str, Any],
     ) -> List[Dict[str, Any]]:
         actions: List[Dict[str, Any]] = []
         if not provenance.get("salesAgentProvided"):
@@ -355,9 +379,11 @@ class MarketProductDepthAgent:
         dev_row = next((r for r in comparison.get("rows", []) if r.get("provider") == "developer"), {})
         if dev_row.get("status") != "submitted":
             actions.append({"priority": "high", "action": "시행사 사업계획서/IM의 분양가 산정근거 확보", "category": "evidence"})
-        elif isinstance(dev_row.get("deltaVsPublicMedian"), (int, float)) and dev_row["deltaVsPublicMedian"] > 0.15:
-            actions.append({"priority": "high", "action": "제안 분양가가 공공 실거래 대비 고평가 — 흡수율·할인분양 시나리오 스트레스 필요", "category": "analysis"})
-        if absorption.get("rateBasis") == "planning_benchmark":
+        elif benchmark["status"] == "proposal_basis_required":
+            actions.append({"priority": "high", "action": "제안가의 상품·기준월·공급 또는 계약면적 기준을 확인하세요.", "category": "evidence"})
+        if benchmark["status"] == "insufficient_data":
+            actions.append({"priority": "high", "action": "같은 상품과 면적 기준의 인근 분양 계약서·모집공고·실거래 출처를 확인하세요.", "category": "evidence"})
+        if absorption.get("status") != "assessed":
             actions.append({"priority": "medium", "action": "흡수율을 실제 분양속도(청약경쟁률·인근 분양단지 실적)로 대체", "category": "data"})
         if not actions:
             actions.append({"priority": "low", "action": "현재 시장근거로 예비판단 가능 — 승인 전 심사자 최종 확인", "category": "review"})
@@ -370,9 +396,10 @@ class MarketProductDepthAgent:
         provenance: Dict[str, Any],
         comparison: Dict[str, Any],
         absorption: Dict[str, Any],
+        benchmark: Dict[str, Any],
         options: Dict[str, Any],
     ) -> Dict[str, Any]:
-        deterministic = self._deterministic_next_actions(provenance, comparison, absorption)
+        deterministic = self._deterministic_next_actions(provenance, comparison, absorption, benchmark)
         mode = str(options.get("podAiReviewMode") or options.get("pod_ai_review_mode") or "").lower()
         if mode in {"deterministic", "deterministic_only"}:
             return {"mode": "deterministic", "actions": deterministic, "aiBrainUsed": {"mode": "deterministic"}}
@@ -416,24 +443,39 @@ class MarketProductDepthAgent:
 
     # --- helpers -----------------------------------------------------------
     def _comparables(self, project_data: Dict[str, Any], marketability: Dict[str, Any]) -> List[Dict[str, Any]]:
+        for key in ("normalizedComparables", "comparables"):
+            rows = marketability.get(key)
+            if isinstance(rows, list) and rows:
+                return [row for row in rows if isinstance(row, dict)]
         out: List[Dict[str, Any]] = []
-        market = project_data.get("market") or {}
-        for key in ("transactionComparables", "comparables", "listing_comparables", "manualComparables"):
-            val = market.get(key)
-            if isinstance(val, list):
-                out.extend(x for x in val if isinstance(x, dict))
-        if isinstance(marketability, dict):
-            for key in ("comparables", "normalizedComparables"):
-                val = marketability.get(key)
-                if isinstance(val, list):
-                    out.extend(x for x in val if isinstance(x, dict))
+        seen = set()
+        for key in ("market", "documentMarketEvidence", "document_market_evidence", "marketEvidence", "market_evidence"):
+            market = project_data.get(key)
+            if not isinstance(market, dict):
+                continue
+            for bucket in ("transactionComparables", "comparables", "listingComparables", "listing_comparables",
+                           "manualComparables", "presaleComparables", "presale_comparables"):
+                rows = market.get(bucket)
+                if not isinstance(rows, list):
+                    continue
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    identity = json.dumps(row, sort_keys=True, ensure_ascii=False, default=str)
+                    if identity not in seen:
+                        seen.add(identity)
+                        out.append(row)
         return out
 
     def _public_median(self, project_data: Dict[str, Any], marketability: Dict[str, Any]) -> Optional[float]:
-        prices = [
-            _num(c.get("pricePerPy"))
-            for c in self._comparables(project_data, marketability)
-            if _infer_comparable_provider(c) == "public_data" and _num(c.get("pricePerPy"))
-        ]
-        prices = [p for p in prices if p]
+        prices = []
+        for row in self._comparables(project_data, marketability):
+            source = str(row.get("source") or row.get("sourceName") or "").casefold()
+            if source.strip() not in _MOLIT_SOURCES:
+                continue
+            if row.get("dealKind") not in (None, "trade") or row.get("comparableCategory") not in (None, "transaction"):
+                continue
+            price = _num(row.get("pricePerPy") or row.get("rawPricePerPy"))
+            if price is not None and price > 0:
+                prices.append(price)
         return round(statistics.median(prices)) if prices else None

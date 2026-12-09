@@ -1,6 +1,6 @@
 # Feasibility Workbook Validation
 
-Updated: 2026-05-13
+Updated: 2026-12-09
 
 ## Purpose
 
@@ -9,6 +9,13 @@ Feasibility Study Agent handles financial model numbers, so every Excel-driven r
 This process was designed after reviewing the sample workbook:
 
 `19.12.11 본리동 주상복합 사업수지 (PF검토용).xlsx`
+
+## 보관본 재검증과 Excel 내보내기
+
+- 대출·담보 현황 Excel은 검토 후보 경로로 전달한다. 담보 열이 있어도 토지조서로 교체하거나 대출약정으로 채택하지 않는다. 보관 원본 재추출은 Parser V2 후보 프로필 1.4.0을 사용한다. 이전 원본·실행·승인 기록을 보존한다.
+- 미지원 워크북의 수식은 최대 50,000셀 범위에서 검사하고, 실제 Excel 오류 타입과 깨진 참조를 시트·셀 단위로 구분한다. 저장된 캐시를 읽으며 원본을 재계산하거나 정식 입력을 생성하지 않는다.
+- 현금흐름 화면은 서버에서 선택한 CalculationRun의 월별 검토·편집용·전체 PF Excel 자격을 조회한다. 전체 PF 계산서는 같은 계보의 후속 계산을 요구한다.
+- 편집용 사업수지 Excel은 보관 원본 재생을 포함한 완료된 선택 실행의 대사 결과를 사용한다. 월별 또는 원본 순서별 수금·사업비·금융 조달을 편집하면 사업수지, 조달 전 부족액과 기말 잔액을 Excel에서 다시 계산한다. 원본 판본, 실제 대출 약정, 서버 PF 이자·상환순위·스트레스의 재계산과 정식 승인 기능은 별도다.
 
 ## Sample Workbook Findings
 

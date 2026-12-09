@@ -91,7 +91,7 @@ def test_stress_payload_counts_discount_stages_and_keeps_flags():
     payload = stress_test_run_payload(dump)
 
     assert payload["engineKey"] == "discount_stress"
-    assert payload["engineVersion"] == "discount_stress_v1"
+    assert payload["engineVersion"] == "discount_stress_v2"
     summary = payload["result"]["summary"]
     assert summary["discountStressStageCount"] == 2  # severe(10%) + tail(20%) 할인 스트레스
     assert summary["scenarioCount"] == 4
@@ -99,6 +99,8 @@ def test_stress_payload_counts_discount_stages_and_keeps_flags():
     assert payload["artifactRef"]["worstCaseKey"] == "tail"
     assert payload["result"]["metrics"]["discount10.exitSaleRate"]["value"] == 0.60
     assert payload["result"]["metrics"]["discount10.exitSaleRate"]["sourceLocator"]["sourceType"] == "discount_stress_scenario"
+    assert payload["result"]["metrics"]["discount10.assumedSaleRate"]["value"] == 0.60
+    assert "discount10.minimumExitSaleRate" not in payload["result"]["metrics"]
 
 
 def test_empty_dump_yields_zero_summaries_not_errors():
@@ -142,4 +144,4 @@ def test_legacy_bonri_profile_exposes_sample_cell_locators():
     assert context["templateId"] == LEGACY_BONRI_PROFILE_ID
     assert context["fieldLocators"]["revenue.total"]["sheet"] == "사업수지"
     assert context["fieldLocators"]["revenue.total"]["cell"] == "D11"
-    assert context["fieldLocators"]["cashflow.monthly_sales_rates"]["range"] == "J8:CH10"
+    assert context["fieldLocators"]["cashflow.monthly_sales_rates"]["range"] == "J8:BQ10"
