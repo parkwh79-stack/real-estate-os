@@ -10,6 +10,7 @@ from parsing_platform.contracts import ParsingContract
 
 
 Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+DOCUMENT_REVIEW_VIEW_MODEL_VERSION = "document-review-workspace-2026-12-09"
 
 
 class DocumentReviewFreshness(ParsingContract):
@@ -134,7 +135,7 @@ class DocumentReviewIssueSummary(ParsingContract):
 
 class DocumentReviewWorkspaceViewModel(ParsingContract):
     schema_version: Literal["realytics-document-review-workspace-v1"]
-    view_model_version: Literal["document-review-workspace-2026-07-27"]
+    view_model_version: Literal[DOCUMENT_REVIEW_VIEW_MODEL_VERSION]
     project_id: str = Field(..., min_length=1)
     as_of_date: str | None = None
     source_documents: list[dict[str, JsonValue]] = Field(default_factory=list)

@@ -2,10 +2,11 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useParams } from "next/navigation";
+import { useParams, useSearchParams } from "next/navigation";
 import { AlertTriangle, ArrowLeft, Calculator, Loader2, PlayCircle, RefreshCw, ShieldCheck, TrendingDown, Wallet } from "lucide-react";
 import { apiBase, authHeaders } from "../../../../lib/auth-client";
-import { fetchCashFlowDependentRuns, fetchLatestCashflow, type CalculationRunRecord, type CashflowResult } from "../../../../lib/project-client";
+import { fetchCashFlowDependentRuns, fetchLatestCashflow, fetchSavedCashflow, type CalculationRunRecord, type CashflowResult } from "../../../../lib/project-client";
+import { projectWorkspaceHref } from "../../../../lib/project-navigation";
 import { trancheAmounts, amountInEok } from "../../../../lib/tranche-display";
 import { CashFlowPeriodBasisPanel, cashFlowPeriodLabel, type SavedRunPeriod } from "../../../../components/feasibility/cash-flow-period-basis";
 import { CashflowExportOptions } from "../../../../components/feasibility/cashflow-export-options";
@@ -60,7 +61,19 @@ function formatPercent(value: number): string {
 
 export default function ProjectCashflowPage() {
   const params = useParams<{ id: string }>();
-  const projectId = params.id;
+  const search = useSearchParams();
+  const requestedRunId = search.get("calculationRunId");
+  return <CashflowWorkspace key={JSON.stringify([params.id, requestedRunId])}
+    projectId={params.id} requestedRunId={requestedRunId} track={search.get("track")} />;
+}
+
+function CashflowWorkspace({ projectId, requestedRunId, track }: {
+  projectId: string;
+  requestedRunId: string | null;
+  track: string | null;
+}) {
+  const viewingSavedRun = requestedRunId !== null;
+  const cashflowPath = projectWorkspaceHref(projectId, "cashflow", track);
   const [loadedCashflow, setLoadedCashflow] = useState<{ projectId: string; result: CashflowResult | null }>();
   const cashflow = loadedCashflow?.projectId === projectId ? loadedCashflow.result : null;
   const [savedPeriodRun, setSavedPeriodRun] = useState<SavedRunPeriod>();
@@ -91,7 +104,12 @@ export default function ProjectCashflowPage() {
     try {
       // Scenario registry is supplementary. A transient scenario/API failure
       // must not hide the primary persisted Cash Flow calculation.
-      const cashflowResult = await fetchLatestCashflow(projectId);
+      if (requestedRunId !== null && !requestedRunId.trim()) {
+        throw new Error("저장 계산 ID를 확인할 수 없습니다.");
+      }
+      const cashflowResult = requestedRunId === null
+        ? await fetchLatestCashflow(projectId)
+        : await fetchSavedCashflow(projectId, requestedRunId);
       if (!current()) return;
       setLoadedCashflow({ projectId, result: cashflowResult });
       setFollowupRegistry({ runs: {}, unavailable: [] });
@@ -112,11 +130,14 @@ export default function ProjectCashflowPage() {
       const followups = await fetchCashFlowDependentRuns(projectId, cashflowResult);
       if (current()) setFollowupRegistry(followups);
     } catch (err) {
-      if (current()) setError(err instanceof Error ? err.message : "계산 결과를 불러오지 못했습니다.");
+      if (current()) {
+        if (requestedRunId !== null) setLoadedCashflow({ projectId, result: null });
+        setError(err instanceof Error ? err.message : "계산 결과를 불러오지 못했습니다.");
+      }
     } finally {
       if (current()) setLoading(false);
     }
-  }, [projectId]);
+  }, [projectId, requestedRunId]);
 
   useEffect(() => {
     activeProject.current = projectId;
@@ -206,21 +227,26 @@ export default function ProjectCashflowPage() {
           <div>
             <p className="text-xs font-black uppercase tracking-wider text-indigo-600">Feasibility-Cashflow Pod</p>
             <h1 className="mt-1 flex items-center gap-2 text-2xl font-black text-slate-950"><Wallet className="h-6 w-6 text-indigo-600" />{sourceSequence ? "원본 순서별 현금흐름 및 Max Minus" : "월별 현금흐름 및 Max Minus"}</h1>
-            <p className="mt-1 max-w-3xl text-sm font-semibold leading-6 text-slate-500">최신 CalculationRun의 {sourceSequence ? "원본 순서별" : "월별"} 현금흐름, PF 인출, 상환·회수 시나리오를 같은 원장에서 확인합니다.</p>
+            <p className="mt-1 max-w-3xl text-sm font-semibold leading-6 text-slate-500">{viewingSavedRun ? "선택한 저장 계산의" : "최신 CalculationRun의"} {sourceSequence ? "원본 순서별" : "월별"} 현금흐름, PF 인출, 상환·회수 시나리오를 같은 원장에서 확인합니다.</p>
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={() => void load()} disabled={loading || running || buildingFeas} className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-sm font-bold text-slate-700 disabled:opacity-40"><RefreshCw className="h-4 w-4" />새로고침</button>
-          <button type="button" onClick={() => void buildFeasibilityInput()} disabled={loading || running || buildingFeas} className="inline-flex h-10 items-center gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-3 text-sm font-black text-indigo-700 disabled:opacity-40"><Calculator className="h-4 w-4" />{buildingFeas ? "사업수지 구성 중…" : "AI 사업수지 구성"}</button>
-          <button type="button" onClick={() => void recalculateCashFlow()} disabled={loading || running || buildingFeas} className="inline-flex h-10 items-center gap-2 rounded-lg bg-slate-950 px-4 text-sm font-black text-white disabled:opacity-40">{running ? <Loader2 className="h-4 w-4 animate-spin" /> : <PlayCircle className="h-4 w-4" />}{running ? "계산 중" : "Cash Flow 재실행"}</button>
+          {viewingSavedRun ? <Link href={cashflowPath} prefetch={false}
+            className="inline-flex h-10 items-center gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-3 text-sm font-black text-indigo-700">최신 현금흐름 열기</Link> : <>
+            <button type="button" onClick={() => void buildFeasibilityInput()} disabled={loading || running || buildingFeas} className="inline-flex h-10 items-center gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-3 text-sm font-black text-indigo-700 disabled:opacity-40"><Calculator className="h-4 w-4" />{buildingFeas ? "사업수지 구성 중…" : "AI 사업수지 구성"}</button>
+            <button type="button" onClick={() => void recalculateCashFlow()} disabled={loading || running || buildingFeas} className="inline-flex h-10 items-center gap-2 rounded-lg bg-slate-950 px-4 text-sm font-black text-white disabled:opacity-40">{running ? <Loader2 className="h-4 w-4 animate-spin" /> : <PlayCircle className="h-4 w-4" />}{running ? "계산 중" : "Cash Flow 재실행"}</button>
+          </>}
         </div>
       </header>
 
       {cashflow?.artifactType === "calculation_run" && cashflow.runId && !loading && !running && !buildingFeas
         ? <CashflowExportOptions projectId={projectId} runId={cashflow.runId} /> : null}
 
-      <CashFlowRecalculationBasisSelector value={recalculationBasis} onChange={setRecalculationBasis} disabled={loading || running || buildingFeas} />
-      <DrawingAreaForm key={projectId} projectId={projectId} disabled={loading || running || buildingFeas} onSave={buildFeasibilityInput} />
+      {!viewingSavedRun ? <>
+        <CashFlowRecalculationBasisSelector value={recalculationBasis} onChange={setRecalculationBasis} disabled={loading || running || buildingFeas} />
+        <DrawingAreaForm key={projectId} projectId={projectId} disabled={loading || running || buildingFeas} onSave={buildFeasibilityInput} />
+      </> : null}
       {areaBasis ? <ProgramAreaBasisPanel basis={areaBasis} projectId={projectId} saved /> : null}
       {previewAreaBasis && (!areaBasis || !feasInfo?.applied || !feasInfo.hasRevenueAndCost)
         ? <ProgramAreaBasisPanel basis={previewAreaBasis} projectId={projectId} saved={false} /> : null}
@@ -234,7 +260,7 @@ export default function ProjectCashflowPage() {
         ? <ProgramRevenueReview basis={previewRevenueBasis} saved={false} busy={buildingFeas}
           onSavePrices={(prices) => void buildFeasibilityInput(undefined, prices)} /> : null}
       {calculationNotice ? <p role="status" className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">{calculationNotice}</p> : null}
-      {error ? <div className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm font-bold text-rose-700">{error}</div> : null}
+      {error ? <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm font-bold text-rose-700">{error}</div> : null}
       {feasInfo ? (
         <div className="rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs font-semibold text-indigo-800">
           {feasInfo.programRevenueIncomplete
@@ -246,7 +272,7 @@ export default function ProjectCashflowPage() {
             : `총수입·총사업비 근거를 찾지 못했습니다. 사업수지 Excel(또는 사업계획서)을 업로드하거나 상품구성·분양가를 입력하세요. (출처: ${FEAS_METHOD_LABEL[feasInfo.method ?? ""] ?? feasInfo.method})`}
         </div>
       ) : null}
-      {loading ? <EmptyState title="CalculationRun을 조회하는 중입니다." body="프로젝트 원장에서 최신 계산 결과와 근거를 읽고 있습니다." loading /> : !cashflow ? <EmptyState title="저장된 Cash Flow 계산 결과가 없습니다." body="파싱된 사업수지가 있으면 ‘AI 사업수지 구성’으로 total_revenue·total_cost를 채운 뒤 Cash Flow를 계산합니다. 없으면 사업수지 Excel/사업계획서를 먼저 업로드하세요." action={<div className="flex gap-2"><button type="button" onClick={() => void buildFeasibilityInput()} disabled={buildingFeas} className="inline-flex h-10 items-center gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-4 text-sm font-black text-indigo-700 disabled:opacity-40"><Calculator className="h-4 w-4" />AI 사업수지 구성</button><button type="button" onClick={() => void recalculateCashFlow()} className="inline-flex h-10 items-center gap-2 rounded-lg bg-slate-950 px-4 text-sm font-black text-white"><PlayCircle className="h-4 w-4" />Cash Flow 계산</button></div>} /> : (
+      {loading ? <EmptyState title="CalculationRun을 조회하는 중입니다." body="프로젝트 원장에서 계산 결과와 근거를 읽고 있습니다." loading /> : !cashflow && viewingSavedRun ? null : !cashflow ? <EmptyState title="저장된 Cash Flow 계산 결과가 없습니다." body="파싱된 사업수지가 있으면 ‘AI 사업수지 구성’으로 total_revenue·total_cost를 채운 뒤 Cash Flow를 계산합니다. 없으면 사업수지 Excel/사업계획서를 먼저 업로드하세요." action={<div className="flex gap-2"><button type="button" onClick={() => void buildFeasibilityInput()} disabled={buildingFeas} className="inline-flex h-10 items-center gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-4 text-sm font-black text-indigo-700 disabled:opacity-40"><Calculator className="h-4 w-4" />AI 사업수지 구성</button><button type="button" onClick={() => void recalculateCashFlow()} className="inline-flex h-10 items-center gap-2 rounded-lg bg-slate-950 px-4 text-sm font-black text-white"><PlayCircle className="h-4 w-4" />Cash Flow 계산</button></div>} /> : (
         <>
           <section className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
             <KpiCard label="Max Minus" value={cashflow.maxMinusEok === null ? "미확인" : formatEok(Math.abs(cashflow.maxMinusEok))} sub={cashflow.maxMinusPeriodIndex === null ? "발생 위치 미확인" : `${cashFlowPeriodLabel(cashflow.periodBasis, cashflow.maxMinusPeriodIndex)} 발생`} icon={<TrendingDown className="h-5 w-5 text-rose-600" />} tone="text-rose-700" />

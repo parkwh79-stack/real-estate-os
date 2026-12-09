@@ -41,6 +41,7 @@ import { TermAnnotationsPanel } from "../../../../components/orchestration/term-
 import { PfReportPreview, type ReportPreviewContent } from "../../../../components/feasibility/pf-report-preview";
 import { ComparisonReportReview, type ComparisonReportSnapshot, type ReportCashFlowSnapshot, type ReportCalculationSnapshots, type ReportFinancingBasis, type ReportTimingBasis } from "../../../../components/feasibility/comparison-report-review";
 import type { ReportInputReconciliation } from "../../../../components/feasibility/report-input-reconciliation";
+import { CashflowExportOptions } from "../../../../components/feasibility/cashflow-export-options";
 import { PublicationPdfPanel, publicationRequestError, usePublicationPdf } from "./publication-pdf";
 
 interface ProjectResponse {
@@ -98,6 +99,18 @@ interface ParagraphEvidenceLinks {
   links?: ParagraphEvidenceLink[];
 }
 
+interface FormalCashFlowBasis {
+  schemaVersion: string;
+  projectId: string;
+  tenantId: string;
+  calculationRunId: string;
+  sourceSnapshotId: string;
+  sourceSnapshotHash: string;
+  inputHash: string;
+  resultHash: string;
+  effectiveInputHash: string;
+}
+
 interface GeneratedReportResponse {
   report_id?: string;
   version?: number;
@@ -112,6 +125,7 @@ interface GeneratedReportResponse {
     paragraph_evidence_source_locator_ready_section_count?: number;
   };
   report?: ReportPreviewContent & {
+    formalCashFlowBasis?: FormalCashFlowBasis;
     cashFlowComparisonSnapshot?: ComparisonReportSnapshot;
     cashFlowCalculationSnapshot?: ReportCashFlowSnapshot;
     calculationSnapshots?: ReportCalculationSnapshots;
@@ -199,6 +213,8 @@ interface OrchestrationRun {
   } | null;
   artifacts?: {
     approvalReadinessGate?: ApprovalReadinessGate;
+    formalCashFlowBasis?: FormalCashFlowBasis;
+    formalCashFlowBasisRequired?: boolean;
   };
 }
 
@@ -668,6 +684,13 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
         </div>
       </section>
 
+      {!loading && !selectingReport && selectedReport && report?.report_id === selectedReport.report_id && report.report ? (
+        <ReportCashflowBasisCard projectId={projectId} track={track}
+          content={report.report} pfRunBound={Boolean(selectedReport.run_id)}
+          orchestrationBasis={boundRunVerified ? boundRun?.artifacts?.formalCashFlowBasis : undefined}
+          formalBasisRequired={boundRunVerified && boundRun?.artifacts?.formalCashFlowBasisRequired === true} />
+      ) : null}
+
       <PfReportPreview
         key={report?.report_id}
         content={report?.report}
@@ -1069,6 +1092,50 @@ async function fetchSavedReport(projectId: string, reportId: string, expectedRun
     throw new Error("선택한 보고서의 저장 버전과 PF 심사 연결을 확인하지 못했습니다.");
   }
   return detail;
+}
+
+function ReportCashflowBasisCard({ projectId, track, content, pfRunBound, orchestrationBasis, formalBasisRequired }: {
+  projectId: string;
+  track?: string;
+  content: NonNullable<GeneratedReportResponse["report"]>;
+  pfRunBound: boolean;
+  orchestrationBasis?: FormalCashFlowBasis;
+  formalBasisRequired: boolean;
+}) {
+  const basis = content.formalCashFlowBasis;
+  const summary = content.sections?.summaryCashFlow as { calculationRunId?: string } | undefined;
+  const manualRunId = content.cashFlowComparisonSnapshot ? undefined : content.cashFlowCalculationSnapshot?.calculationRunId;
+  const hasFormalBasis = Boolean(basis || orchestrationBasis || formalBasisRequired);
+  const formalMatches = pfRunBound && basis && orchestrationBasis
+    && basis.schemaVersion === "realytics-formal-pf-cash-flow-basis-v1"
+    && basis.projectId === projectId
+    && basis.calculationRunId === summary?.calculationRunId
+    && (["schemaVersion", "projectId", "tenantId", "calculationRunId", "sourceSnapshotId",
+      "sourceSnapshotHash", "inputHash", "resultHash", "effectiveInputHash"] as const)
+      .every((field) => typeof basis[field] === "string" && basis[field] && basis[field] === orchestrationBasis[field]);
+  const runId = hasFormalBasis ? formalMatches ? basis?.calculationRunId : undefined : pfRunBound ? undefined : manualRunId;
+  if (!runId && !hasFormalBasis) return null;
+
+  return <section aria-label="보고서의 현금흐름 기준"
+    className="space-y-3 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+    <h2 className="text-base font-bold">보고서의 현금흐름 기준</h2>
+    {runId ? <>
+      <p className="text-sm text-slate-600 dark:text-slate-300">
+        {hasFormalBasis ? "이 보고서에 연결된 저장 계산을 열 수 있습니다." : "이 분석 초안에서 사용한 저장 계산입니다."}
+        {" "}Excel은 해당 실행에서 내려받을 수 있는 검토용 파일만 표시합니다.
+      </p>
+      <div className="flex flex-wrap items-center gap-3">
+        <Link href={{ pathname: projectWorkspaceHref(projectId, "cashflow"), query: { calculationRunId: runId, ...(track ? { track } : {}) } }}
+          prefetch={false} className="text-sm font-bold text-blue-700 hover:underline dark:text-blue-300">
+          보고서 기준 계산 열기
+        </Link>
+        <span className="break-all font-mono text-xs text-slate-500">{runId}</span>
+      </div>
+      <CashflowExportOptions projectId={projectId} runId={runId} />
+    </> : <p role="status" className="text-sm text-amber-800 dark:text-amber-200">
+      이 보고서와 PF 실행에 공통으로 저장된 기준 계산을 확인할 수 없습니다. PF 심사에서 기준 계산을 확인하세요.
+    </p>}
+  </section>;
 }
 
 async function fetchOrchestrationRun(projectId: string, runId: string): Promise<OrchestrationRun> {

@@ -138,6 +138,13 @@ This presentation leaves the sealed report body and the saved result unchanged.
 선택 보고서는 계속 읽을 수 있고 재조회할 수 있다. 보고서에 연결된 실행을 확인한
 경우에 발행용 PDF 검증과 정식 발행 상태를 다룬다.
 
+저장 보고서의 ‘보고서의 현금흐름 기준’에서 해당 계산을 다시 열고 Excel을 확인한다.
+PF 심사 보고서에서는 보고서와 결합된 PF 실행의 계산 ID, 승인 입력 스냅샷 및
+해시가 일치해야 연결을 표시한다. 계산 하나를 담은 수동 분석 초안은 자체
+CalculationRun으로 연결한다. 연결된 저장 계산을 열면 해당 실행의 표와 차트를
+표시하며 조회가 실패해도 다른 실행으로 대체하지 않는다. 검토용 Excel의 범위는
+선택된 실행에 대해 서버가 판정한다. PF 발행 검증과 승인은 기존 서버 절차를 따른다.
+
 ### 3. Automated validation
 
 The candidate tests cover A4 rendering, a changed report number/version, a

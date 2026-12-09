@@ -95,7 +95,7 @@ export function ArchiveExtractionAction({ projectId, originals, onComplete, comp
       attemptKeys.current[document.archiveId] = idempotencyKey;
       update(document.archiveId, { status: "running", message: "원본과 일치하는 값을 확인하고 있습니다." });
       try {
-        const response = await fetch(apiBase + "/projects/" + encodeURIComponent(projectId) + "/parsing-v2/runs", {
+        const response = await fetch(apiBase + "/projects/" + encodeURIComponent(projectId) + "/parsing-v2/runs?view=summary", {
           method: "POST", cache: "no-store",
           headers: { ...authHeaders("web"), "Content-Type": "application/json" },
           body: JSON.stringify({

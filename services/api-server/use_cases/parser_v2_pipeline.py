@@ -26,6 +26,46 @@ DEFAULT_PROMPT_VERSION = "structural-intake-no-llm-v1"
 DEFAULT_MODEL_VERSION = "deterministic-only"
 
 
+def summarize_parsing_run(run: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep review-facing metadata separate from the immutable full artifact."""
+    summary = {key: value for key, value in run.items()
+               if key not in {"orchestrationArtifact", "transitionEvents"}}
+    artifact = run.get("orchestrationArtifact")
+    if isinstance(artifact, Mapping):
+        modules = artifact.get("results")
+        classification = modules.get("document_classification") if isinstance(modules, Mapping) else None
+        output = classification.get("output") if isinstance(classification, Mapping) else None
+        classified = output.get("classification") if isinstance(output, Mapping) else None
+        document_type = classified.get("documentType") if isinstance(classified, Mapping) else None
+        collection = artifact.get("candidateCollection")
+        details = {}
+        if isinstance(document_type, str):
+            details["documentType"] = document_type
+        if isinstance(collection, Mapping) and type(collection.get("candidateCount")) is int:
+            details["candidateCount"] = collection["candidateCount"]
+        if details:
+            summary["artifactSummary"] = details
+    transitions = run.get("transitionEvents")
+    if isinstance(transitions, (tuple, list)):
+        summary["transitionEventCount"] = len(transitions)
+    return summary
+
+
+def summarize_structural_parsing_result(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the status and candidate total needed by an intake client."""
+    summary = {key: value for key, value in result.items() if key not in {"parsingRun", "orchestration", "candidateCollection"}}
+    run = summarize_parsing_run(result["parsingRun"])
+    collection = result.get("candidateCollection")
+    total = collection.get("candidateCount") if isinstance(collection, Mapping) else None
+    if type(total) is not int:
+        total = (run.get("artifactSummary") or {}).get("candidateCount")
+    return {
+        **summary,
+        "parsingRun": run,
+        **({"candidateCollection": {"candidateCount": total}} if type(total) is int else {}),
+    }
+
+
 def run_structural_parsing_use_case(
     *,
     document: ArchivedDocument,

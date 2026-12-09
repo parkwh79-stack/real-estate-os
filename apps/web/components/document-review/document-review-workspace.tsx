@@ -297,7 +297,8 @@ function mergeWorkspaceDocuments(data: DocumentReviewData): WorkspaceDocument[] 
     const runId = packageRunId(runPackage);
     const modules = asRecord(asRecord(run.orchestrationArtifact).results);
     const classification = asRecord(asRecord(asRecord(modules.document_classification).output).classification);
-    const classifiedFinancing = isLatest && classification.documentType === "financing_status_workbook"
+    const classificationType = asRecord(run.artifactSummary).documentType ?? classification.documentType;
+    const classifiedFinancing = isLatest && classificationType === "financing_status_workbook"
       && ["completed", "completed_with_warnings"].includes(identifier(run.executionStatus));
     const runIds = Array.from(new Set([...(existing?.runIds ?? []), ...(runId ? [runId] : [])]));
     byVersion.set(documentVersionId, {

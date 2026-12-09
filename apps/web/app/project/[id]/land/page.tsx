@@ -926,7 +926,7 @@ function ParcelPreviewMap({ projectId, parcelRevision, parcelIndex, pnu, pnus, o
   onClose: () => void;
 }) {
   const [data, setData] = useState<MapIntelligenceData | null>(null);
-  const [message, setMessage] = useState("공식 지적도 경계를 확인하고 있습니다.");
+  const [status, setStatus] = useState({ message: "공식 지적도 경계를 확인하고 있습니다.", showReference: false });
 
   useEffect(() => {
     const controller = new AbortController();
@@ -944,7 +944,7 @@ function ParcelPreviewMap({ projectId, parcelRevision, parcelIndex, pnu, pnus, o
             ? "필지 또는 PNU가 바뀌었습니다. 인허가 미리보기에서 다시 확인하세요."
             : "지도 미리보기를 불러오지 못했습니다.");
         }
-        const payload = await result.json() as MapIntelligenceData & { parcelBoundary?: { status: string } };
+        const payload = await result.json() as MapIntelligenceData & { parcelBoundary?: { status: string; pnu: string } };
         if (controller.signal.aborted) return;
         const features = payload.parcelGeoJson?.features;
         const feature = features?.[0];
@@ -952,12 +952,20 @@ function ParcelPreviewMap({ projectId, parcelRevision, parcelIndex, pnu, pnus, o
           && (feature.geometry?.type === "Polygon" || feature.geometry?.type === "MultiPolygon")) {
           setData(payload);
         } else {
-          setMessage(payload.parcelBoundary?.status === "provider_unavailable"
-            ? "공식 지적도 서비스에 연결하지 못했습니다. PNU와 인허가 근거는 계속 검토할 수 있습니다."
-            : "이 필지의 공식 경계를 확인하지 못했습니다.");
+          setStatus({
+            message: payload.parcelBoundary?.status === "provider_unavailable"
+              ? "앱에서 공식 지적도 서비스에 연결하지 못했습니다."
+              : "이 필지의 공식 경계를 불러오지 못했습니다.",
+            showReference: payload.parcelBoundary?.pnu === pnu && /^[0-9]{19}$/.test(pnu),
+          });
         }
       } catch (error) {
-        if (!controller.signal.aborted) setMessage(error instanceof Error ? error.message : "지도 미리보기를 불러오지 못했습니다.");
+        if (!controller.signal.aborted) {
+          setStatus({
+            message: error instanceof Error ? error.message : "지도 미리보기를 불러오지 못했습니다.",
+            showReference: false,
+          });
+        }
       }
     })();
     return () => controller.abort();
@@ -972,8 +980,20 @@ function ParcelPreviewMap({ projectId, parcelRevision, parcelIndex, pnu, pnus, o
         </div>
         <button type="button" className={actionClass(false)} onClick={onClose}>지도 닫기</button>
       </div>
-      {data ? <PreviewMap data={data} compact focusPnu={pnu} />
-        : <p role="status" className="text-sm text-re-secondary">{message}</p>}
+      {data ? <PreviewMap data={data} compact focusPnu={pnu} /> : (
+        <div className="space-y-2">
+          <p role="status" className="text-sm text-re-secondary">{status.message}</p>
+          {status.showReference ? (
+            <>
+              <a href={`https://www.eum.go.kr/web/mp/mpMapDet.jsp?pnu=${pnu}&sId=selectaddr`}
+                target="_blank" rel="noreferrer" className={actionClass(false)}>
+                토지이음 도면 열람
+              </a>
+              <p className="text-xs text-re-secondary">해당 PNU의 열람용 도면입니다. 거리 산정과 사업 편입은 확인 가능한 경계 자료로 검토하세요.</p>
+            </>
+          ) : null}
+        </div>
+      )}
     </section>
   );
 }

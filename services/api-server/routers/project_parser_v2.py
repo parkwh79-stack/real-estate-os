@@ -628,6 +628,7 @@ def build_project_parser_v2_router(
         project_id: str,
         request: Request,
         input_data: StructuralParsingRunInput,
+        view: Literal["full", "summary"] = "full",
     ):
         _, authz, tenant_id, actor_id = authorize_project(
             request, project_id, "project:analyze"
@@ -753,6 +754,9 @@ def build_project_parser_v2_router(
                 "authorization": authz.get("authorization"),
             },
         )
+        if view == "summary":
+            from use_cases.parser_v2_pipeline import summarize_structural_parsing_result
+            return summarize_structural_parsing_result(result)
         return result
 
     @router.get("/projects/{project_id}/parsing-v2/runs/{run_id}")

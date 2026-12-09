@@ -425,6 +425,10 @@ def _parcel_batch_result(
         pnu = parcel_pnu(parcel)
         resolution = parcel.get("pnuResolution") or {}
         reason = resolution.get("reason") if isinstance(resolution, dict) else None
+        address_identity_only = pnu in address_identity_pnus or (
+            pnu and parcel.get("requestedPnu") == pnu and parcel.get("pnuMatchMethod") == "manual_pnu_exact"
+            and resolution.get("sourceScope") == "address_identity"
+        )
         confirmed = bool(pnu) and (
             pnu in verified_pnus or pnu in land_use_by_pnu or pnu in address_identity_pnus
             or (
@@ -460,8 +464,8 @@ def _parcel_batch_result(
                 locators.append(locator)
         if confirmed:
             pnu_locator = {"sourceType": "api_row", "apiRowId": pnu}
-            if pnu in address_identity_pnus:
-                pnu_locator.update(sourceUrl=resolution["sourceUrl"], sourceName=resolution["source"])
+            if address_identity_only:
+                pnu_locator.update(sourceUrl=resolution.get("sourceUrl"), sourceName=resolution.get("source"))
             if pnu_locator not in locators:
                 locators.append(pnu_locator)
         if planning_locator and planning_locator not in locators:
@@ -478,7 +482,7 @@ def _parcel_batch_result(
             } else {}),
             "address": parcel_lookup_address(parcel, address) or parcel.get("addressFragment"),
             "pnu": pnu if confirmed else None,
-            **({"pnuEvidenceScope": "address_identity"} if pnu in address_identity_pnus else {}),
+            **({"pnuEvidenceScope": "address_identity"} if address_identity_only else {}),
             "status": status,
             "reason": reason or planning_failure,
             "landUseStatus": "confirmed" if planning else "failed" if planning_failure else "not_queried",

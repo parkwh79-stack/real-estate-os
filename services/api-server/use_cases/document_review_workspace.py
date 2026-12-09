@@ -14,11 +14,14 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
-from schemas.document_review_workspace import DocumentReviewWorkspaceViewModel
+from schemas.document_review_workspace import (
+    DOCUMENT_REVIEW_VIEW_MODEL_VERSION,
+    DocumentReviewWorkspaceViewModel,
+)
+from use_cases.parser_v2_pipeline import summarize_parsing_run
 
 
 DOCUMENT_REVIEW_SCHEMA_VERSION = "realytics-document-review-workspace-v1"
-DOCUMENT_REVIEW_VIEW_MODEL_VERSION = "document-review-workspace-2026-07-27"
 
 
 def build_document_review_workspace_read_model(
@@ -33,7 +36,8 @@ def build_document_review_workspace_read_model(
     """Return one deterministic review payload without inventing authority."""
 
     packages = sorted(
-        (copy.deepcopy(dict(item)) for item in run_packages),
+        (copy.deepcopy({**item, "parsingRun": summarize_parsing_run(_mapping(item.get("parsingRun")))})
+         for item in run_packages),
         key=_run_package_sort_key,
     )
     documents = sorted(

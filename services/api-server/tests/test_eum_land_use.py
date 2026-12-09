@@ -83,6 +83,21 @@ def test_eum_rejects_mismatch_and_non_detail_pages(monkeypatch, html):
     assert eum_land_use.fetch_land_use_preview(PNU, ADDRESS, timeout=2) is None
 
 
+def test_eum_parcel_identity_requires_full_detail_and_matching_pnu_and_lot(monkeypatch):
+    requests = _install_response(monkeypatch, _detail_html())
+    match = eum_land_use.fetch_parcel_identity_preview(PNU, timeout=2)
+    assert match == {
+        "pnu": PNU, "address": ADDRESS, "lotNumber": "12-3", "sourceUrl": requests[0][0].full_url,
+    }
+    for html in (
+        _detail_html(pnu="1111010100100120002"),
+        _detail_html(address="서울특별시 종로구 청운동 12-2"),
+        f'<input type="hidden" name="pnu" id="pnu" value="{PNU}">',
+    ):
+        _install_response(monkeypatch, html)
+        assert eum_land_use.fetch_parcel_identity_preview(PNU, timeout=2) is None
+
+
 def test_eum_rejects_invalid_pnu_without_request(monkeypatch):
     requests = _install_response(monkeypatch, _detail_html())
     assert eum_land_use.fetch_land_use_preview(PNU, "서울특별시 종로구 청운동 산12-3", timeout=2) is None

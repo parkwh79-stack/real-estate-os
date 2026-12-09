@@ -459,7 +459,20 @@ def test_normalized_parcel_resolution_and_legal_run_keep_same_tenant_evidence(mo
     features = mapped.json()["parcelGeoJson"]["features"]
     assert len(features) == 1 and features[0]["properties"]["pnu"] == pnu
     assert features[0]["geometry"] == geometry
+    assert mapped.json()["parcelBoundary"] == {"status": "confirmed", "pnu": pnu, "provider": "VWorld"}
     assert map_calls == [pnu]
+
+    for provider_status, expected_status in (("error", "provider_unavailable"), ("missing", "boundary_unconfirmed")):
+        monkeypatch.setattr(projects, "fetch_parcel_geometry_by_pnu", lambda _pnu, **_kwargs: (None, {"status": provider_status}))
+        unavailable = client.post(map_url, json=preview_map_payload)
+        assert unavailable.status_code == 200, unavailable.text
+        assert unavailable.headers["Cache-Control"] == "private, no-store"
+        payload = unavailable.json()
+        assert payload["parcelBoundary"] == {"status": expected_status, "pnu": pnu, "provider": "VWorld"}
+        assert payload["summary"]["boundaryParcelCount"] == 0
+        assert payload["center"] is None
+        assert payload["parcelGeoJson"]["features"][0]["geometry"] is None
+
     assert authority.row == before_map
     assert not deal_rows
 
@@ -529,6 +542,9 @@ def test_normalized_parcel_resolution_and_legal_run_keep_same_tenant_evidence(mo
     manual_pnu = "2717010400101230004"
     unverified_pnu = "2717010400101240000"
     mismatched_address_pnu = "2717010400101250000"
+    eum_pnu = "2717010400101260000"
+    eum_address = "대구광역시 서구 내당동 126"
+    eum_url = f"https://www.eum.go.kr/web/ar/lu/luLandDet.jsp?pnu={eum_pnu}"
     address = "대구광역시 서구 내당동 123-4"
     manual_calls = []
 
@@ -538,12 +554,20 @@ def test_normalized_parcel_resolution_and_legal_run_keep_same_tenant_evidence(mo
             return {"pnu": value, "addr": address, "jibun": "123-4"}, {"status": "resolved"}
         if value == mismatched_address_pnu:
             return {"pnu": value, "addr": address, "jibun": "125"}, {"status": "resolved"}
+        if value == eum_pnu:
+            return None, {"status": "error"}
         return {"pnu": manual_pnu, "addr": address, "jibun": "123-4"}, {"status": "resolved"}
 
+    def lookup_public_identity(value, **_kwargs):
+        assert value == eum_pnu
+        return {"pnu": value, "lotNumber": "126", "address": eum_address, "sourceUrl": eum_url}
+
     monkeypatch.setattr(land_legal_preview, "fetch_parcel_by_pnu", lookup_manual)
+    monkeypatch.setattr(land_legal_preview, "fetch_parcel_identity_preview", lookup_public_identity)
+    monkeypatch.setattr(projects, "is_hardened_environment", lambda: True)
     monkeypatch.setattr(land_legal_preview.LandDataConnectorRouter, "lookup_parcel_address", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(legal_pod.LandDataConnectorRouter, "fetch_records_for_parcels", lambda *_args, **_kwargs: {})
-    manual_payload = {"pnus": [manual_pnu, unverified_pnu, mismatched_address_pnu]}
+    manual_payload = {"pnus": [manual_pnu, unverified_pnu, mismatched_address_pnu, eum_pnu]}
     preview_url = "/projects/p/legal-pod/preview"
     assert client.post(preview_url, json={"pnus": [manual_pnu, manual_pnu]}).status_code == 400
     assert client.post(preview_url, json={**manual_payload, "parcelOffset": 0}).status_code == 400
@@ -557,8 +581,8 @@ def test_normalized_parcel_resolution_and_legal_run_keep_same_tenant_evidence(mo
     assert manual_preview.json()["previewOnly"] is True
     manual_batch = manual_preview.json()["parcelBatch"]
     assert manual_batch["source"] == "manual_pnu"
-    assert manual_batch["totalParcels"] == 3 and manual_batch["nextOffset"] is None
-    good, rejected, bad_address = manual_batch["rows"]
+    assert manual_batch["totalParcels"] == 4 and manual_batch["nextOffset"] is None
+    good, rejected, bad_address, public = manual_batch["rows"]
     assert good["requestedPnu"] == good["pnu"] == manual_pnu
     assert good["status"] == "confirmed"
     assert good["address"] == address and good["parcelLabel"] == "123-4"
@@ -566,6 +590,10 @@ def test_normalized_parcel_resolution_and_legal_run_keep_same_tenant_evidence(mo
     assert rejected["requestedPnu"] == unverified_pnu and rejected["pnu"] is None
     assert rejected["status"] == "failed" and rejected["reason"] == "manual_pnu_mismatch"
     assert bad_address["status"] == "failed" and bad_address["reason"] == "manual_pnu_address_mismatch"
+    assert public["status"] == "confirmed" and public["pnu"] == eum_pnu
+    assert public["address"] == eum_address and public["pnuEvidenceScope"] == "address_identity"
+    assert public["sourceLocators"][0]["sourceUrl"] == eum_url
+    assert public["landUseStatus"] == "not_queried"
     assert manual_batch["jurisdictions"][0]["jurisdictionName"] == "대구광역시"
 
     manual_map = {**manual_payload, "pnu": manual_pnu, "parcelIndex": 1, "parcelRevision": manual_batch["parcelRevision"]}
@@ -574,6 +602,9 @@ def test_normalized_parcel_resolution_and_legal_run_keep_same_tenant_evidence(mo
     map_response = client.post(map_url, json=manual_map)
     assert map_response.status_code == 200, map_response.text
     assert map_response.json()["parcelGeoJson"]["features"][0]["properties"]["pnu"] == manual_pnu
+    public_map = client.post(map_url, json={**manual_map, "pnu": eum_pnu, "parcelIndex": 4})
+    assert public_map.status_code == 200, public_map.text
+    assert public_map.json()["parcelBoundary"]["pnu"] == eum_pnu
     assert authority.row == state_before_manual and deal_rows == deal_state_before_manual
 
     save_manual = {

@@ -5675,7 +5675,7 @@ def _preview_land_legal(
 
 def _manual_pnu_project(project_id: str, pnus: Any) -> Dict[str, Any]:
     try:
-        return manual_pnu_preview_project(project_id, pnus)
+        return manual_pnu_preview_project(project_id, pnus, allow_eum_address=is_hardened_environment())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="서로 다른 19자리 PNU를 1개에서 5개까지 입력하세요.") from exc
 
@@ -5741,7 +5741,7 @@ def preview_project_parcel_map(project_id: str, request: Request, response: Resp
         "geometry": geometry,
     }])
     boundary_status = (
-        "confirmed" if (result.get("parcelGeoJson") or {}).get("features")
+        "confirmed" if result["summary"]["boundaryParcelCount"] == 1
         else "provider_unavailable" if diagnostic.get("status") in {"skipped", "error"}
         else "boundary_unconfirmed"
     )

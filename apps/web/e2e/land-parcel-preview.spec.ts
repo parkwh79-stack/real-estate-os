@@ -78,8 +78,12 @@ test("land preview continues, retries unresolved parcels and saves only the sele
       } });
     }
     if (path.endsWith("/legal-pod/preview-map")) {
-      mapBodies.push(route.request().postDataJSON());
-      return route.fulfill({ json: { parcelGeoJson: { type: "FeatureCollection", features: [] } } });
+      const body = route.request().postDataJSON() as { pnu: string };
+      mapBodies.push(body);
+      return route.fulfill({ json: {
+        parcelGeoJson: { type: "FeatureCollection", features: [] },
+        parcelBoundary: { status: "provider_unavailable", pnu: body.pnu, provider: "VWorld" },
+      } });
     }
     if (path.endsWith("/legal-pod/preview-summary") && route.request().method() === "POST") {
       saveBodies.push(route.request().postDataJSON());
@@ -113,7 +117,10 @@ test("land preview continues, retries unresolved parcels and saves only the sele
   await expect(preview.getByRole("button", { name: "다음 필지 확인" })).toHaveCount(0);
   await preview.getByRole("listitem").filter({ hasText: "합성동 6" }).getByRole("button", { name: "지도 미리보기" }).click();
   const map = preview.getByRole("region", { name: "필지 지도 미리보기" });
-  await expect(map).toContainText("이 필지의 공식 경계를 확인하지 못했습니다.");
+  await expect(map).toContainText("앱에서 공식 지적도 서비스에 연결하지 못했습니다.");
+  await expect(map.getByRole("link", { name: "토지이음 도면 열람" })).toHaveAttribute(
+    "href", `https://www.eum.go.kr/web/mp/mpMapDet.jsp?pnu=${pnu(6)}&sId=selectaddr`,
+  );
   expect(mapBodies.length).toBeGreaterThan(0);
   for (const body of mapBodies) expect(body).toEqual({ parcelIndex: 6, parcelRevision: revision, pnu: pnu(6) });
   expect(saveBodies).toHaveLength(0);

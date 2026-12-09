@@ -600,7 +600,7 @@ def test_document_review_workspace_is_one_versioned_server_read_model():
     assert response.status_code == 200
     body = response.json()
     assert body["schemaVersion"] == "realytics-document-review-workspace-v1"
-    assert body["viewModelVersion"] == "document-review-workspace-2026-07-27"
+    assert body["viewModelVersion"] == "document-review-workspace-2026-12-09"
     assert body["projectId"] == project_id
     assert body["snapshotId"].startswith(f"document-review:{project_id}:")
     assert len(body["snapshotHash"]) == 64

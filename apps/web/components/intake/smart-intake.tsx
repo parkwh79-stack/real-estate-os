@@ -132,7 +132,7 @@ async function readIntakeResponse(response: Response, documentType?: string): Pr
 async function prepareDocumentReview(projectId: string, row: Row): Promise<Pick<Row, "status" | "note">> {
   const archiveId = archivedReviewId(row.c);
   if (!archiveId) throw new Error("문서 검토에 필요한 원본 저장을 확인하지 못했습니다.");
-  const response = await fetch(`${apiBase}/projects/${encodeURIComponent(projectId)}/parsing-v2/runs`, {
+  const response = await fetch(`${apiBase}/projects/${encodeURIComponent(projectId)}/parsing-v2/runs?view=summary`, {
     method: "POST",
     headers: { ...authHeaders("web"), "Content-Type": "application/json" },
     body: JSON.stringify({

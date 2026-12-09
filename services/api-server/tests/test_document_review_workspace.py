@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
+
+from use_cases.parser_v2_pipeline import summarize_structural_parsing_result
 
 from use_cases.document_review_workspace import (
     build_document_review_workspace_read_model,
@@ -93,6 +96,37 @@ def _package() -> dict:
             },
         ],
     }
+
+
+def test_workspace_and_intake_summaries_omit_repeated_large_artifacts() -> None:
+    package = _package()
+    run = package["parsingRun"]
+    details = {
+        "results": {"document_classification": {
+            "output": {"classification": {"documentType": "financing_status_workbook"}, "rawSheet": "x" * 4_300_000}
+        }},
+        "candidateCollection": {"candidateCount": 2, "candidateIds": ["candidate-1", "candidate-2"]},
+    }
+    run.update(orchestrationArtifact=details, orchestrationArtifactHash="e" * 64,
+               transitionEvents=[{"orchestrationArtifact": details}])
+    result = build_document_review_workspace_read_model(
+        project_id="project-1", source_documents=[], run_packages=[package], glossary_candidates=[],
+    )
+    summary = result["packages"][0]["parsingRun"]
+    assert summary == result["runs"][0]
+    assert summary["artifactSummary"] == {"documentType": "financing_status_workbook", "candidateCount": 2}
+    assert summary["orchestrationArtifactHash"] == "e" * 64
+    assert summary["transitionEventCount"] == 1
+    assert len(json.dumps(result)) < 15_000
+    assert result["packages"][0]["candidates"] == package["candidates"]
+    assert result["packages"][0]["approvedInputSnapshots"] == package["approvedInputSnapshots"]
+    assert run["orchestrationArtifact"] is details
+    replay = summarize_structural_parsing_result({
+        "parsingRun": run, "orchestration": details, "candidateOnly": True, "authoritative": False, "replayed": True,
+    })
+    assert replay["candidateCollection"] == {"candidateCount": 2}
+    assert replay["parsingRun"] == summary
+    assert len(json.dumps(replay)) < 1500
 
 
 def test_builds_stable_versioned_read_model_and_explicit_review_queue() -> None:

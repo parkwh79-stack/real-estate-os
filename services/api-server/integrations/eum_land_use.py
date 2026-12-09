@@ -168,7 +168,7 @@ class _DetailPage(HTMLParser):
             self.cells[self.cell].append(data)
 
 
-def _designations(raw: bytes, charset: str | None, pnu: str, identity: tuple) -> list[dict]:
+def _parcel_detail(raw: bytes, charset: str | None, pnu: str, expected_address: tuple | None) -> tuple[str, list[dict]]:
     encoding = _ENCODINGS.get((charset or "").lower())
     if not encoding or not 0 < len(raw) <= _MAX_BYTES:
         raise _InvalidDetail()
@@ -176,24 +176,25 @@ def _designations(raw: bytes, charset: str | None, pnu: str, identity: tuple) ->
     page.feed(raw.decode(encoding))
     page.close()
     area = _text(page.cells.get("present_area", []))
+    address = _text(page.cells.get("present_addr", []))
+    identity = _address_identity(address)
     if (page.identifiers != [pnu] or page.closed != _REQUIRED or len(page.land_classes) != 1
             or not page.land_classes[0] or not _AREA.fullmatch(area) or not any(digit in "123456789" for digit in area)
-            or _address_identity(_text(page.cells["present_addr"])) != identity):
+            or not identity or identity[2:] != _pnu_lot(pnu)
+            or (expected_address is not None and identity != expected_address)):
         raise _InvalidDetail()
     for cell in _ZONE_CELLS:
         remainder = re.sub(r"[\s,·;]", "", _text(page.cells[cell]))
         if remainder not in {"", "-", "해당없음", "해당사항없음"}:
             raise _InvalidDetail()
-    return page.zones
+    return address, page.zones
 
 
-def fetch_land_use_preview(pnu: str, address: str, *, timeout: float) -> dict | None:
-    """Return matched current designation labels and source position without retaining raw HTML."""
-    identity = _address_identity(address)
-    if not identity or not _PNU.fullmatch(str(pnu or "")):
-        return None
-    if identity[2:] != (pnu[10] == "2", int(pnu[11:15]), int(pnu[15:19])):
-        return None
+def _pnu_lot(pnu: str) -> tuple[bool, int, int]:
+    return pnu[10] == "2", int(pnu[11:15]), int(pnu[15:19])
+
+
+def _fetch_parcel_detail(pnu: str, expected_address: tuple | None, *, timeout: float) -> tuple[str, str, list[dict]] | None:
     query = urlencode({"chk": "0", "isNoScr": "script", "mode": "search", "pnu": pnu, "scale": "", "selGbn": "umd"})
     url = f"{_DETAIL}?{query}"
     request = Request(url, headers={"Accept": "text/html", "User-Agent": "REALYTICS/land-use-preview"})
@@ -212,7 +213,7 @@ def fetch_land_use_preview(pnu: str, address: str, *, timeout: float) -> dict | 
                 if not chunk:
                     break
                 raw.extend(chunk)
-            zones = _designations(bytes(raw), response.headers.get_content_charset(), pnu, identity)
+            address, zones = _parcel_detail(bytes(raw), response.headers.get_content_charset(), pnu, expected_address)
     except (URLError, OSError, HTTPException) as error:
         # Never include request parameters, URLs or provider bodies in logs.
         timeout_error = isinstance(error, TimeoutError) or (
@@ -223,6 +224,31 @@ def fetch_land_use_preview(pnu: str, address: str, *, timeout: float) -> dict | 
     except ValueError:
         _LOGGER.warning("EUM land-use preview unavailable code=UNVERIFIED_DETAIL")
         return None
+    return url, address, zones
+
+
+def fetch_parcel_identity_preview(pnu: str, *, timeout: float) -> dict[str, str] | None:
+    """Read the official public parcel identity for an exact PNU without deriving coordinates or land scope."""
+    if not isinstance(pnu, str) or not _PNU.fullmatch(pnu) or _pnu_lot(pnu)[1] == 0:
+        return None
+    detail = _fetch_parcel_detail(pnu, None, timeout=timeout)
+    if not detail:
+        return None
+    url, address, _ = detail
+    mountain, main, sub = _pnu_lot(pnu)
+    lot = f"{'산' if mountain else ''}{main}" + (f"-{sub}" if sub else "")
+    return {"pnu": pnu, "address": address, "lotNumber": lot, "sourceUrl": url}
+
+
+def fetch_land_use_preview(pnu: str, address: str, *, timeout: float) -> dict | None:
+    """Return matched current designation labels and source position without retaining raw HTML."""
+    identity = _address_identity(address)
+    if not identity or not isinstance(pnu, str) or not _PNU.fullmatch(pnu) or identity[2:] != _pnu_lot(pnu):
+        return None
+    detail = _fetch_parcel_detail(pnu, identity, timeout=timeout)
+    if not detail:
+        return None
+    url, _, zones = detail
     if not zones:
         return None
     designated = list(dict.fromkeys(

@@ -1,11 +1,13 @@
 """Compact, deterministic projection of an on-screen land/legal review."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 import re
 from typing import Any
 
+from integrations.eum_land_use import fetch_parcel_identity_preview
 from integrations.land_data_connectors import LandDataConnectorRouter
 from integrations.vworld import build_pnu, fetch_parcel_by_pnu
 from use_cases.parcel_pnu_resolution import (
@@ -65,7 +67,7 @@ class StaleParcelPreview(ValueError):
     """The project parcels changed since the caller began previewing."""
 
 
-def manual_pnu_preview_project(project_id: str, pnus: Any) -> dict[str, Any]:
+def manual_pnu_preview_project(project_id: str, pnus: Any, *, allow_eum_address: bool = False) -> dict[str, Any]:
     """Create a disposable ledger from exact public cadastral matches."""
     if (
         not isinstance(pnus, list) or not 1 <= len(pnus) <= PARCEL_BATCH_SIZE
@@ -73,7 +75,10 @@ def manual_pnu_preview_project(project_id: str, pnus: Any) -> dict[str, Any]:
         or len(set(pnus)) != len(pnus)
     ):
         raise ValueError("Invalid PNU list")
-    rows = [_manual_parcel_row(pnu) for pnu in pnus]
+    with ThreadPoolExecutor(max_workers=PARCEL_BATCH_SIZE) as pool:
+        rows = list(pool.map(
+            lambda pnu: _manual_parcel_row(pnu, allow_eum_address=allow_eum_address), pnus,
+        ))
     addresses = [row["addressFragment"] for row in rows if row.get("addressFragment")]
     jurisdictions = {row["pnu"][:5] for row in rows if row.get("pnu")}
     return {
@@ -83,9 +88,21 @@ def manual_pnu_preview_project(project_id: str, pnus: Any) -> dict[str, Any]:
     }
 
 
-def _manual_parcel_row(pnu: str) -> dict[str, Any]:
+def _manual_parcel_row(pnu: str, *, allow_eum_address: bool) -> dict[str, Any]:
     parcel, diagnostic = fetch_parcel_by_pnu(pnu, timeout=2.0)
     parcel = parcel or {}
+    if allow_eum_address and not parcel and diagnostic.get("status") in {"error", "skipped", "not_found"}:
+        match = fetch_parcel_identity_preview(pnu, timeout=5.0)
+        if match:
+            return {
+                "requestedPnu": pnu, "pnu": match["pnu"], "addressFragment": match["address"],
+                "lotNumber": match["lotNumber"], "pnuMatchMethod": "manual_pnu_exact",
+                "pnuResolution": {
+                    "status": "resolved", "lotVerification": "verified", "resolvedAddress": match["address"],
+                    "sourceScope": "address_identity", "source": "국토교통부 토지이음", "sourceUrl": match["sourceUrl"],
+                },
+                "parcelSourceLocators": [{"sourceType": "api_row", "apiRowId": pnu, "sourceUrl": match["sourceUrl"]}],
+            }
     address = str(parcel.get("addr") or parcel.get("cadastralAddress") or "").strip()
     lot = str(parcel.get("jibun") or "").strip()
     source = f"vworld:{pnu}:LP_PA_CBND_BUBUN"
