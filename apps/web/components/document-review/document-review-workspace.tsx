@@ -27,6 +27,7 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  asRecord,
   errorMessage,
   fetchDocumentReviewData,
   fetchGlossaryTermsForField,
@@ -294,6 +295,10 @@ function mergeWorkspaceDocuments(data: DocumentReviewData): WorkspaceDocument[] 
     const previousRun = existing?.latestRun;
     const isLatest = !previousRun || dateValue(run.requestedAt ?? run.createdAt) >= dateValue(previousRun.requestedAt ?? previousRun.createdAt);
     const runId = packageRunId(runPackage);
+    const modules = asRecord(asRecord(run.orchestrationArtifact).results);
+    const classification = asRecord(asRecord(asRecord(modules.document_classification).output).classification);
+    const classifiedFinancing = isLatest && classification.documentType === "financing_status_workbook"
+      && ["completed", "completed_with_warnings"].includes(identifier(run.executionStatus));
     const runIds = Array.from(new Set([...(existing?.runIds ?? []), ...(runId ? [runId] : [])]));
     byVersion.set(documentVersionId, {
       key: `version:${documentVersionId}`,
@@ -305,7 +310,8 @@ function mergeWorkspaceDocuments(data: DocumentReviewData): WorkspaceDocument[] 
         source?.originalFileName ?? source?.fileName ?? version.originalFileName ?? version.fileName,
         documentVersionId,
       ),
-      documentType: identifier(source?.documentType) || undefined,
+      documentType: classifiedFinancing ? "financing_status_workbook"
+        : !isLatest ? existing?.documentType : identifier(source?.documentType) || undefined,
       mediaType: identifier(source?.contentType ?? source?.mediaType ?? version.mediaType) || undefined,
       sizeBytes: source ? sourceSize(source) : finiteNumber(version.sizeBytes),
       uploadedAt: source ? sourceDate(source) : identifier(version.ingestedAt) || undefined,
@@ -1143,7 +1149,10 @@ function DocumentNavigator({
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-xs font-black">{document.fileName}</span>
                 <span className="mt-1 block text-[11px] text-slate-500">
-                  {document.mediaType === "application/pdf" ? "PDF 문서" : /spreadsheet|excel|sheet/i.test(`${document.mediaType} ${document.fileName}`) ? "엑셀 문서" : document.documentType || "보관 문서"}
+                  {document.documentType === "financing_status_workbook" ? "대출·담보 현황 Excel"
+                    : document.mediaType === "application/pdf" ? "PDF 문서"
+                    : /spreadsheet|excel|sheet/i.test(`${document.mediaType} ${document.fileName}`) ? "엑셀 문서"
+                    : document.documentType || "보관 문서"}
                   {document.versionNumber ? ` · v${document.versionNumber}` : ""}
                 </span>
                 <span className="mt-1 flex flex-wrap gap-1">

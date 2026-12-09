@@ -103,6 +103,10 @@ async function verifyStatutoryCostWorkflow(page: Page, publicOnly: boolean) {
     } else if (url.pathname.endsWith("/calculation-runs/" + savedRunId)) {
       exactReopens += 1;
       body = savedRun;
+    } else if (url.pathname.endsWith("/cashflow-export-eligibility")) {
+      body = { anchorCalculationRunId: url.searchParams.get("anchorCalculationRunId"), scopes: {
+        full: { available: true }, monthly_cashflow: { available: true }, editable_cashflow: { available: true },
+      } };
     } else if (url.pathname.endsWith("/calculation-runs")) {
       body = { records: url.searchParams.get("engine_key") === "cash_flow_engine"
         ? [...(submissions.length > 1 ? [revisedRun] : []), ...(listShowsSavedRun ? [savedRun] : []), anotherRun, baseRun]
@@ -231,7 +235,7 @@ async function verifyStatutoryCostWorkflow(page: Page, publicOnly: boolean) {
   }
 
   await page.goto(`/project/${projectId}/cashflow`);
-  await expect(page.getByRole("link", { name: "수식 Excel 다운로드" })).toHaveAttribute(
+  await expect(page.getByRole("link", { name: "전체 PF 계산서 Excel" })).toHaveAttribute(
     "href", `/api/projects/${projectId}/cashflow/export?anchorCalculationRunId=${publicOnly ? savedRunId : revisedRunId}`,
   );
 }

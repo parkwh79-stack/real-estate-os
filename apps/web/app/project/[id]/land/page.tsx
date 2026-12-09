@@ -70,7 +70,7 @@ type PreviewParcelRow = {
   address?: string;
   pnu?: string | null;
   status: "confirmed" | "ambiguous" | "not_queried" | "failed";
-  parcelScope?: "representative_address";
+  parcelScope?: "representative_address" | "document_address_candidate";
   pnuEvidenceScope?: "address_identity";
   sourceLocators?: Array<{ pageNumber?: number }>;
   landUseStatus: "confirmed" | "not_queried" | "failed";
@@ -83,6 +83,7 @@ type PreviewParcelBatch = {
   parcelRevision: string;
   totalParcels: number;
   nextOffset: number | null;
+  scope?: "no_parcels" | "representative_address" | "document_address_candidates" | "manual_selection" | "registered_ledger";
   rows: PreviewParcelRow[];
   jurisdictions?: Array<{
     jurisdictionCode: string;
@@ -394,7 +395,8 @@ export default function LandAnalysisPage() {
   const legalReview = asRecord(preview?.legalReview);
   const legalAnalysis = asRecord(legalReview.developabilityAnalysis) as PermitHeightAnalysis;
   const development: PermitHeightDevelopment = {
-    representativeOnly: Boolean(previewBatch?.rows.length && previewBatch.rows.every((row) => row.parcelScope === "representative_address")),
+    representativeOnly: previewBatch?.scope === "document_address_candidates"
+      || Boolean(previewBatch?.rows.length && previewBatch.rows.every((row) => row.parcelScope === "representative_address")),
     envelope: legalReview.buildableEnvelope as PermitHeightDevelopment["envelope"],
   };
   const legalIntelligence = asRecord(legalReview.legalIntelligence);
@@ -473,7 +475,7 @@ export default function LandAnalysisPage() {
   const nextAction = {
     retry: "저장된 필지와 PNU 상태를 다시 불러오세요.",
     upload: hasPreviewSource
-      ? "보관 자료에서 대표 필지를 확인합니다. 전체 사업 부지는 토지조서를 추가해 확인하세요."
+      ? "보관 자료에서 지번 후보를 확인합니다. 전체 사업 부지는 토지조서와 승인 도면에서 대사하세요."
       : "토지조서를 추가하거나 PNU로 필지 검토를 시작하세요.",
     pnu: `PNU를 확인할 필지가 ${formatCount(missingPnuCount, "필지")} 있습니다.`,
     preview: "필지별 증빙을 확인하고 용도와 인허가 조건을 미리 검토하세요.",
@@ -932,7 +934,7 @@ function ParcelPreviewMap({ projectId, parcelRevision, parcelIndex, pnu, pnus, o
             ? "필지 또는 PNU가 바뀌었습니다. 인허가 미리보기에서 다시 확인하세요."
             : "지도 미리보기를 불러오지 못했습니다.");
         }
-        const payload = await result.json() as MapIntelligenceData;
+        const payload = await result.json() as MapIntelligenceData & { parcelBoundary?: { status: string } };
         if (controller.signal.aborted) return;
         const features = payload.parcelGeoJson?.features;
         const feature = features?.[0];
@@ -940,7 +942,9 @@ function ParcelPreviewMap({ projectId, parcelRevision, parcelIndex, pnu, pnus, o
           && (feature.geometry?.type === "Polygon" || feature.geometry?.type === "MultiPolygon")) {
           setData(payload);
         } else {
-          setMessage("이 필지의 공식 경계를 확인하지 못했습니다.");
+          setMessage(payload.parcelBoundary?.status === "provider_unavailable"
+            ? "공식 지적도 서비스에 연결하지 못했습니다. PNU와 인허가 근거는 계속 검토할 수 있습니다."
+            : "이 필지의 공식 경계를 확인하지 못했습니다.");
         }
       } catch (error) {
         if (!controller.signal.aborted) setMessage(error instanceof Error ? error.message : "지도 미리보기를 불러오지 못했습니다.");
@@ -987,17 +991,27 @@ function ParcelPreviewResults({ projectId, session, batch, mapUrl, storedPnus, m
   const landUseFailed = rows.filter((row) => row.landUseStatus === "failed").length;
   const retryIndexes = batch.rows.map((row) => session.rows[row.parcelIndex] ?? row)
     .filter((row) => row.status !== "confirmed" || row.landUseStatus !== "confirmed").map((row) => row.parcelIndex);
+  const scopeLabel = {
+    no_parcels: "지번 후보 미확보",
+    representative_address: "대표 주소 검토",
+    document_address_candidates: "보관 문서의 지번 후보 검토",
+    manual_selection: "직접 선택한 PNU 검토",
+    registered_ledger: "등록 토지조서 검토",
+  }[batch.scope ?? "registered_ledger"];
 
   return (
     <div className="mb-4 space-y-3 rounded-re-panel border border-re-border bg-re-subtle p-3 sm:p-4">
       <div>
-        <h3 className="text-sm font-bold text-re-text">필지별 조회 진행</h3>
+        <h3 className="text-sm font-bold text-re-text">필지별 조회 진행 · {scopeLabel}</h3>
         <p role="status" className="mt-1 text-xs leading-5 text-re-secondary">
-          전체 {formatCount(batch.totalParcels, "필지")} 중 {formatCount(rows.length, "필지")} 상태 확인
+          검토 범위 {formatCount(batch.totalParcels, "필지")} 중 {formatCount(rows.length, "필지")} 상태 확인
           {" · "}PNU 확인 {formatCount(confirmed, "필지")} · 후보 확인 {formatCount(ambiguous, "필지")}
           {" · "}미조회 {formatCount(Math.max(0, batch.totalParcels - confirmed - ambiguous - failed), "필지")}
           {" · "}실패 {formatCount(failed, "필지")} · 토지이용 근거 {formatCount(zoned, "필지")}
           {landUseFailed ? ` · 토지이용 조회 실패 ${formatCount(landUseFailed, "필지")}` : null}
+        </p>
+        <p className="mt-1 text-xs text-re-secondary">
+          편입 범위는 토지조서와 승인 도면으로 대사하세요. PNU와 용도지역은 필지별로 확인합니다.
         </p>
       </div>
       {session.batches.length > 1 ? (
@@ -1032,6 +1046,7 @@ function ParcelPreviewResults({ projectId, session, batch, mapUrl, storedPnus, m
                 <div className="min-w-0 space-y-1 text-xs leading-5 text-re-secondary">
                   <p className="break-words text-sm font-bold text-re-text">
                     {row.parcelScope === "representative_address" ? "대표 필지 · " : ""}
+                    {row.parcelScope === "document_address_candidate" ? "문서 후보 · " : ""}
                     {displayText(row.address ?? row.parcelLabel, `필지 ${row.parcelIndex}`)}
                   </p>
                   {sourcePage ? <p>보관 자료 {sourcePage}쪽에서 주소 확인</p> : null}

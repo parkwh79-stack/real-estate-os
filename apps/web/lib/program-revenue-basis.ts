@@ -4,6 +4,7 @@ export type ProgramRevenueBasis = {
   collectionBasis?: "estimated_product_schedule" | "aggregate_monthly_assumption";
   rows: {
     productId: string;
+    allowPriceOverride?: boolean;
     type: string;
     units: number | null;
     contractAreaPy: number | null;

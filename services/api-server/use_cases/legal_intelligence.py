@@ -899,41 +899,46 @@ def resolve_project_legal_context(
     })
     resolution = {"lawContext": law_context, "legalIntelligence": legal_intelligence}
     if include_statutory_costs:
-        from use_cases.statutory_cost_review import statutory_cost_query_plan
-
-        # These public statute titles contain no project data. Their discovery
-        # does not change the legal/permit approval claims or their coverage.
-        cost_references = []
-        lookup_statuses = {}
-        for item in statutory_cost_query_plan():
-            try:
-                lookup = runtime.search(
-                    query=item["query"],
-                    resource_kinds=(LegalResourceKind.STATUTE, LegalResourceKind.PROVISION),
-                    as_of=basis_date,
-                    limit=4,
-                    data_classification=DataClassification.PUBLIC,
-                )
-            except (RuntimeError, OSError):
-                lookup_statuses[item["query"]] = "unavailable"
-                continue
-            exact_title_refs = [
-                _legacy_reference(hit)
-                for hit in (*lookup.authoritative_hits, *lookup.candidate_hits)
-                if hit.title == item["query"]
-            ]
-            cost_references.extend(exact_title_refs)
-            providers_responded = any(
-                trace.status in {ProviderStatus.SUCCESS, ProviderStatus.PARTIAL, ProviderStatus.NO_MATCH}
-                for trace in lookup.provider_trace
-            )
-            lookup_statuses[item["query"]] = (
-                "reference_found" if exact_title_refs else "no_match" if providers_responded else "unavailable"
-            )
-        resolution["statutoryCostLawReferences"] = cost_references
-        resolution["statutoryCostAsOfDate"] = basis_date.isoformat()
-        resolution["statutoryCostLookupStatus"] = lookup_statuses
+        resolution.update(lookup_statutory_cost_laws(basis_date, service=runtime))
     return resolution
+
+
+def lookup_statutory_cost_laws(basis_date: date, *, service=None, cost_key: str | None = None) -> dict[str, Any]:
+    from use_cases.statutory_cost_review import statutory_cost_query_plan
+
+    # Statute titles do not carry project data and these citations cannot
+    # establish applicability or satisfy permit approval requirements.
+    cost_references = []
+    lookup_statuses = {}
+    runtime = service or build_legal_intelligence_service(retain_provider_operations=False)
+    for item in statutory_cost_query_plan(cost_key):
+        title = item["query"]
+        try:
+            lookup = runtime.search(
+                query=title,
+                resource_kinds=(LegalResourceKind.STATUTE, LegalResourceKind.PROVISION),
+                as_of=basis_date,
+                limit=4,
+                data_classification=DataClassification.PUBLIC,
+            )
+        except (RuntimeError, OSError):
+            lookup_statuses[title] = "unavailable"
+            continue
+        exact_title_refs = [
+            _legacy_reference(hit)
+            for hit in (*lookup.authoritative_hits, *lookup.candidate_hits)
+            if hit.title == title
+        ]
+        cost_references.extend(exact_title_refs)
+        providers_responded = any(
+            trace.status in {ProviderStatus.SUCCESS, ProviderStatus.PARTIAL, ProviderStatus.NO_MATCH}
+            for trace in lookup.provider_trace
+        )
+        lookup_statuses[title] = (
+            "reference_found" if exact_title_refs else "no_match" if providers_responded else "unavailable"
+        )
+    return {"statutoryCostLawReferences": cost_references, "statutoryCostAsOfDate": basis_date.isoformat(),
+            "statutoryCostLookupStatus": lookup_statuses}
 
 
 def _housing_sale_price_public_reference(title: str, hit: SearchHit) -> dict[str, Any]:

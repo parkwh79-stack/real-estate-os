@@ -473,7 +473,9 @@ def _parcel_batch_result(
                 f"대표 주소 {parcel['lotNumber']}" if parcel.get("parcelScope") == "representative_address" and parcel.get("lotNumber")
                 else parcel.get("normalizedLotNumber") or parcel.get("lotNumber") or parcel.get("addressFragment") or parcel.get("requestedPnu")
             ),
-            **({"parcelScope": "representative_address"} if parcel.get("parcelScope") == "representative_address" else {}),
+            **({"parcelScope": parcel["parcelScope"]} if parcel.get("parcelScope") in {
+                "representative_address", "document_address_candidate",
+            } else {}),
             "address": parcel_lookup_address(parcel, address) or parcel.get("addressFragment"),
             "pnu": pnu if confirmed else None,
             **({"pnuEvidenceScope": "address_identity"} if pnu in address_identity_pnus else {}),
@@ -513,6 +515,7 @@ def _parcel_batch_result(
         "parcelRevision": batch.revision,
         "totalParcels": batch.total,
         "nextOffset": batch.next_offset,
+        "scope": batch.scope,
         "rows": rows,
         "jurisdictions": list(groups.values()),
     }
@@ -668,7 +671,10 @@ def run_legal_pod_use_case(
         if not isinstance(review_data.get(field), dict):
             review_data[field] = {}
     review_parcels = _parcel_source_rows(review_data)
-    representative_only = any(row.get("parcelScope") == "representative_address" for row in review_parcels)
+    limited_land_scope = manual_pnu_preview or any(
+        row.get("parcelScope") in {"representative_address", "document_address_candidate"}
+        for row in review_parcels
+    )
     for parcel in review_parcels:
         pnu = parcel_pnu(parcel)
         if pnu:
@@ -697,7 +703,7 @@ def run_legal_pod_use_case(
     cadastral = [item for item in review_land_records if item.get("evidenceType") in {"cadastral_characteristics", "cadastral"}]
     current_land_use = [
         record for record in land_enrichment.get("landUsePlanningRecords") or []
-        if record.get("pnu") in parcel_pnus
+        if record.get("pnu") in parcel_pnus and (not parcel_batch or _land_record_has_verified_source_pnu(record))
     ]
     persisted_land_use = [item for item in review_land_records if item.get("evidenceType") == "land_use_planning"]
     land_use_records = [*current_land_use, *persisted_land_use]
@@ -728,7 +734,7 @@ def run_legal_pod_use_case(
             "apiRowId": pnu,
         }
         parcel["landUsePlanning"] = parcel_land_use
-    if not representative_only and not review_data["regulation"].get("zoning"):
+    if not limited_land_scope and not review_data["regulation"].get("zoning"):
         zones = []
         for record in [*land_use_records, *cadastral]:
             for zone in record.get("landUseZones") or ([record.get("zoning")] if record.get("zoning") else []):
@@ -752,13 +758,13 @@ def run_legal_pod_use_case(
             review_data["land"]["sourceLocator"] = {"sourceType": "excel_cell", "artifactKey": "landLedger.summary.totalAreaSqm"}
     if acquisition_status:
         review_data["land"]["acquisitionAreaRatio"] = acquisition_status.get("acquisitionAreaRatio")
-    if not representative_only and not review_data["land"].get("area_sqm") and cadastral and len(parcel_pnus) >= len(review_parcels):
+    if not limited_land_scope and not review_data["land"].get("area_sqm") and cadastral and len(parcel_pnus) >= len(review_parcels):
         area_by_pnu = {item.get("pnu"): _number(item.get("areaSqm")) for item in reversed(cadastral)}
         if parcel_pnus and all((area_by_pnu.get(pnu) or 0) > 0 for pnu in parcel_pnus):
             review_data["land"]["area_sqm"] = sum(area_by_pnu[pnu] for pnu in parcel_pnus)
     # A representative address can give parcel-level zoning, never the
     # full acquisition area or the project's weighted development capacity.
-    buildable_envelope = None if representative_only else build_preliminary_buildable_envelope(
+    buildable_envelope = None if limited_land_scope else build_preliminary_buildable_envelope(
         review_data,
         declared_land_area_sqm=review_data["land"].get("area_sqm"),
     )

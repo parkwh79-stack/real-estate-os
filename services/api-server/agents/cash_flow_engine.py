@@ -401,7 +401,137 @@ def _run_captured_workbook_cash_flow(request: Dict[str, Any]) -> Dict[str, Any]:
         "sourceControls": capture.get("sourceControls", []),
     }
     result["periodBasis"] = captured_period_basis(request, rows, monthly_financing=False)
+    sale_selection = request.get("approvedSalePriceSelection") or {}
+    if sale_selection.get("capturedWorkbookOverlay") is not None:
+        _apply_captured_sale_overlay(result, capture["originalFileHash"], sale_selection)
+    statutory_overlay = (request.get("statutoryCostSelection") or {}).get("capturedWorkbookOverlay")
+    if statutory_overlay is not None:
+        _apply_captured_statutory_overlay(result, capture["originalFileHash"], statutory_overlay)
     return result
+
+
+def _adjust_captured_rollforward(result: dict, net_changes: list[int]) -> None:
+    cumulative_change = 0
+    rows = result["monthlyCashFlow"]
+    for row, change in zip(rows, net_changes, strict=True):
+        row["beginningCash"] += cumulative_change
+        cumulative_change += change
+        row["endingCash"] += cumulative_change
+        row["netCashFlow"] += change
+        row["netCashFlowBeforePfDraw"] += change
+        row["netCashFlowBeforeAllFinancing"] += change
+        row["cumulativeCashFlowBeforePfDraw"] += cumulative_change
+        row["cumulativeCashFlowBeforeAllFinancing"] += cumulative_change
+    peak = calculate_cashflow_max_minus_details([row["netCashFlowBeforeAllFinancing"] for row in rows])
+    result["summary"].update(
+        endingCash=rows[-1]["endingCash"], maxMinus=peak["max_minus"], maxMinusMonth=peak["max_minus_month"],
+        peakUnfinancedOperatingRequirement=abs(peak["max_minus"]),
+    )
+
+
+def _apply_captured_sale_overlay(result: dict, source_hash: str, selection: dict) -> None:
+    from core.captured_workbook_sales import private_housing_receipt_rows, reviewed_housing_receipts
+
+    months = result["monthlyCashFlow"]
+    overlay = selection["capturedWorkbookOverlay"]
+    try:
+        if overlay.get("sourceFileHash") != source_hash:
+            raise ValueError("분양가 검토 원본과 보관 계산의 원본이 일치하지 않습니다.")
+        originals = private_housing_receipt_rows(months)
+        reviewed = reviewed_housing_receipts(selection["products"], len(months))
+        baseline = sum(amount for _, amount in originals)
+        total = sum(sum(month.values()) for month in reviewed)
+        if (baseline != overlay.get("baselineHousingReceiptsKrw") or total != overlay.get("reviewedHousingReceiptsKrw")
+                or total - baseline != selection.get("changeKrw")
+                or result["summary"]["totalRevenue"] + total - baseline != selection.get("approvedScenarioTotalRevenueKrw")):
+            raise ValueError("확인한 주택형별 수금이 원본 합계와 변경 후 금액에 일치하지 않습니다.")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise FinancialInputError(
+            "보관 공동주택 수금의 대사 또는 원본을 확인하세요.",
+            code="captured_workbook_sale_overlay_invalid",
+        ) from exc
+
+    changes = []
+    for month, (key, old_amount), replacements in zip(months, originals, reviewed, strict=True):
+        cash_in = month["cashIn"]
+        if key is not None:
+            del cash_in["salesCollection"][key]
+        cash_in["salesCollection"].update(replacements)
+        change = sum(replacements.values()) - old_amount
+        cash_in["totalCashIn"] += change
+        changes.append(change)
+    summary = result["summary"]
+    summary.update(
+        sourceOperatingReceiptsBeforeSaleReviewKrw=summary["totalRevenue"],
+        totalRevenue=summary["totalRevenue"] + total - baseline,
+        status="source_plan_sale_price_overlay_review_required",
+        revenueBasis="captured_operating_receipts_with_selected_housing_collection_changes",
+    )
+    _adjust_captured_rollforward(result, changes)
+    result["scheduleProvenance"]["salesCollection"] = {
+        **result["scheduleProvenance"]["salesCollection"],
+        "salePriceMode": "recorded_reviewed_housing_collections",
+        "financingTreatment": "original_workbook_flows_unchanged",
+        "housingReceiptChangeKrw": total - baseline,
+    }
+    result["riskFlags"].append({
+        "code": "CAPTURED_SALE_PRICE_OVERLAY",
+        "severity": "warning",
+        "message": "확인한 주택형별 수금을 적용했습니다. 대출 인출·이자·상환은 원본 계획 기준입니다.",
+    })
+
+
+def _apply_captured_statutory_overlay(result: dict, source_hash: str, overlay: dict) -> None:
+    months = result["monthlyCashFlow"]
+
+    def verify(condition: bool) -> None:
+        if not condition:
+            raise FinancialInputError("법정 비용 변경안이 원본 지출·기간과 일치하지 않습니다.",
+                                      code="captured_workbook_statutory_overlay_invalid")
+
+    verify(isinstance(overlay, dict) and overlay.get("sourceFileHash") == source_hash)
+    changes = [0] * len(months)
+    for removal in overlay["removals"]:
+        month, key, amount = removal["monthIndex"], removal["transactionKey"], removal["amountKrw"]
+        verify(type(month) is int and 0 <= month < len(months) and type(amount) is int and amount > 0)
+        breakdown = months[month]["cashOut"]["sourceBreakdown"]
+        verify(breakdown.get(key) == amount)
+        del breakdown[key]
+        changes[month] -= amount
+    for insertion in overlay["insertions"]:
+        month, amount = insertion["monthIndex"], insertion["otherCost"]
+        verify(type(month) is int and 0 <= month < len(months) and type(amount) is int and amount > 0)
+        breakdown = months[month]["cashOut"]["sourceBreakdown"]
+        for label, value in insertion["sourceBreakdown"].items():
+            key = "statutory_notice:" + label
+            breakdown[key] = breakdown.get(key, 0) + value
+        changes[month] += amount
+
+    net_change = sum(changes)
+    verify(overlay.get("netChangeKrw") == net_change)
+    for row, change in zip(months, changes, strict=True):
+        row["cashOut"]["otherCost"] += change
+        row["cashOut"]["totalCashOut"] += change
+    summary = result["summary"]
+    summary.update(
+        sourceOperatingCostBeforeNoticeKrw=summary["totalProjectCost"],
+        sourceEndingCashBeforeNoticeKrw=summary["endingCash"],
+        totalProjectCost=summary["totalProjectCost"] + net_change,
+        status="source_plan_statutory_overlay_review_required",
+        costBasis="captured_operating_payments_with_selected_statutory_notice_changes",
+    )
+    _adjust_captured_rollforward(result, [-change for change in changes])
+    result["scheduleProvenance"]["costSchedule"] = {
+        **result["scheduleProvenance"]["costSchedule"],
+        "statutoryCostMode": "calendar_notice_overlay",
+        "financingTreatment": "original_workbook_flows_unchanged",
+        "statutoryCostNetChangeKrw": net_change,
+    }
+    result["riskFlags"].append({
+        "code": "CAPTURED_STATUTORY_COST_OVERLAY",
+        "severity": "warning",
+        "message": "고지 일정을 반영한 분석입니다. 원본 금융 거래를 그대로 적용했으며 인출·이자·상환은 재산정하지 않았습니다.",
+    })
 
 
 def _project_month_count(request: Dict[str, Any]) -> int:

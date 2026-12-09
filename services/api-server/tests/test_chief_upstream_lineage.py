@@ -7,7 +7,7 @@ from agent_platform import domain_agent_runtime, domain_pod_runtime
 from agent_platform.runtime.repository import InMemoryAgentRunRepository
 from schemas.orchestration import AgentPodPlan
 from use_cases import chief_deal_orchestration as chief
-from use_cases.chief_pod_records import stable_digest
+from use_cases.chief_pod_records import pod_input_snapshot, stable_digest
 from use_cases.chief_upstream_lineage import (
     CHIEF_UPSTREAM_BINDING_VERSION,
     PodUpstreamArtifactError,
@@ -141,11 +141,18 @@ def test_pf_consumes_bound_sources_without_publishing_over_old_projection(monkey
         "project": {"id": project_id, "name": "Lineage verification"},
         "land": {"pnu": "1111010100100010000", "officialLandPricePerSqm": 1000},
         "source_documents": [{"documentType": "business_plan", "archiveId": "test"}],
-        "feasibility_input": {"total_revenue": 1000, "total_cost": 800},
+        "feasibility_input": {"total_revenue": 1000, "total_cost": 900},
         "pf_structure": [{"tranche": "Senior", "amount": 500, "priority": 1}],
         "cashFlowRunResult": deepcopy(stale),
         "chief_orchestration_state": {"podRuns": runs},
     }
+
+    upstream = artifacts["artifact:feasibility_cashflow"]
+    snapshot = pod_input_snapshot("feasibility_cashflow", project)
+    snapshot.update(upstream["inputSnapshot"])
+    upstream["inputSnapshot"] = snapshot
+    upstream["inputHash"] = stable_digest(snapshot)
+    runs["feasibility_cashflow"]["inputHash"] = upstream["inputHash"]
 
     def save_artifact(record):
         artifacts[record["artifactKey"]] = deepcopy(record)
@@ -169,7 +176,27 @@ def test_pf_consumes_bound_sources_without_publishing_over_old_projection(monkey
         "artifact:land_legal", "artifact:market_product", "artifact:feasibility_cashflow", "calc:cf",
     }
 
+    project["feasibility_input"]["total_cost"] = 800
     before = deepcopy(project)
+    with pytest.raises(PodUpstreamArtifactError) as caught:
+        chief.run_chief_deal_pod_use_case(
+            project_id, "pf_credit", project, {},
+            upstream_artifact_loader=artifacts.get, upstream_calculation_loader=calculations.get,
+        )
+    assert caught.value.dependency_pod_key == "feasibility_cashflow"
+    assert caught.value.reason == "upstream_business_inputs_changed"
+    assert project == before
+
+    project["feasibility_input"]["total_cost"] = 900
+    before = deepcopy(project)
+    with pytest.raises(PodUpstreamArtifactError) as caught:
+        chief.run_chief_deal_pod_use_case(
+            project_id, "pf_credit", project, {"total_cost": 800},
+            upstream_artifact_loader=artifacts.get, upstream_calculation_loader=calculations.get,
+        )
+    assert caught.value.reason == "upstream_business_inputs_changed"
+    assert project == before
+
     calculations["calc:cf"]["sourceLocator"]["artifactKey"] = "artifact:stale"
     with pytest.raises(PodUpstreamArtifactError):
         chief.run_chief_deal_pod_use_case(

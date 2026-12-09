@@ -108,45 +108,16 @@ data.go.kr. The connector surfaces this as a `forbidden` diagnostic with an
 actionable Korean message — it is a portal subscription matter, not a code bug.
 Verified live 2026-06-24: 서초구(11650) 아파트 매매 returns real transactions.
 
-## Live comparables in the PF review run
+## 운영의 공공 실거래와 심사 기준
 
-`use_cases/market_comparables.py` feeds the credit decision with real
-transactions. During a PF run, `_maybe_inject_live_market_comparables` (in the
-orchestration, just before the Marketability step) derives the project's
-LAWD_CD (parcel PNU) + asset type, fetches recent 실거래가, and injects them into
-`market.transactionComparables` — the slot `MarketabilityAgent` reads. The
-agent then prices 분양가 적정성 / Exit 분양률 against actual closed transactions,
-which flows into Credit Review and the Phase 11 report.
+지도·시장성·Chief 사전검토의 국토교통부 데이터는 조회 전용으로 표시한다.
+공공 조회 결과는 프로젝트의 비교사례, 계산 입력, PF 산출물에 자동으로 주입하지 않는다.
+기존에 저장한 프로젝트 비교 검토는 출처와 함께 유지한다.
 
-- **Gated by `REALYTICS_LIVE_MARKET_COMPARABLES`** — **enabled in the deployment
-  `.env` as of 2026-07-10** (`=true`) so the classic PF-run auto-injects on every
-  run. Tests/CI stay offline because `tests/conftest.py` force-deletes the flag
-  during the suite (the enabled path is tested via an explicit `environ` dict).
-  Also requires `DATA_GO_KR_API_KEY` (configured). Note: the Chief pod flow
-  (`chief_pod_auto_supplement._supplement_market`) and `auto_evidence_supplement`
-  inject live comparables **unconditionally** (not behind this flag).
-- Non-fabricating & fail-safe: no flag / no key / no LAWD_CD / no data → nothing
-  injected; any fetch error is recorded in `run.errors` and never breaks the run.
-- The run records a `liveMarketComparables` artifact (injected count + diagnostic).
-- Verified live 2026-07-10 (flag enabled): classic PF-review on project 529
-  (서초구 11650, apartment) injected 40 live 실거래가 (months 202607/06/05) →
-  `liveMarketComparables` artifact `count=40`, run completed, no errors.
-
-### Surfaced in the lender output (provenance)
-
-The Marketability analysis now carries `comparableProvenance`
-(count / publicApiCount / partnerApiCount / manualCount / hasLiveTransaction /
-sourceLabel), and the IC Memo's `marketabilityAssessment.pricing` block +
-markdown §핵심지표 cite it: e.g. "분양가 적정성: 제안 평당 7,000만 vs 비교 중위
-6,200만 (+12.9%) → 고평가 (국토부 실거래가 40건)". So a credit officer sees the
-pricing judgement *and* that it was made against actual closed transactions.
-
-## Next
-
-- Wire `transactionComparables` / `listing_comparables` into the PF-run project
-  hydration so the Marketability Agent prices against live comparables automatically.
-- Geocode RTMS records (VWorld geocoder) to plot transaction markers on the map.
-- Finalize the Valuemap partner payload mapping once the API spec is provided.
+사업수지 구성에서 상품별 계약면적 기준 입력이 있으면 그 값을 사용한다.
+여러 상품군이 섞인 사업은 프로젝트 단위 단가를 공통 적용하지 않는다.
+주택·상가 등 각 상품군의 유효 근거를 선택하거나 해당 상품의 검토 단가를 명시한다.
+공공 거래의 중위값은 화면 참고에 쓰며 사업수지의 계약면적 단가로 직접 변환하지 않는다.
 
 ## 운영 시장성 연결 정리 (2026-11-05)
 

@@ -3,11 +3,12 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useParams } from "next/navigation";
-import { AlertTriangle, ArrowLeft, Calculator, Download, Loader2, PlayCircle, RefreshCw, ShieldCheck, TrendingDown, Wallet } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Calculator, Loader2, PlayCircle, RefreshCw, ShieldCheck, TrendingDown, Wallet } from "lucide-react";
 import { apiBase, authHeaders } from "../../../../lib/auth-client";
 import { fetchCashFlowDependentRuns, fetchLatestCashflow, type CalculationRunRecord, type CashflowResult } from "../../../../lib/project-client";
 import { trancheAmounts, amountInEok } from "../../../../lib/tranche-display";
 import { CashFlowPeriodBasisPanel, cashFlowPeriodLabel, type SavedRunPeriod } from "../../../../components/feasibility/cash-flow-period-basis";
+import { CashflowExportOptions } from "../../../../components/feasibility/cashflow-export-options";
 import { CashFlowPeriodChart } from "../../../../components/feasibility/cash-flow-period-chart";
 import { PfFollowupStatus } from "../../../../components/feasibility/pf-followup-status";
 import { readPfFollowupExecution } from "../../../../lib/pf-followup-status";
@@ -153,14 +154,15 @@ export default function ProjectCashflowPage() {
     }
   }, [load, projectId, recalculationBasis]);
 
-  const buildFeasibilityInput = useCallback(async (drawing?: AreaDrawing) => {
+  const buildFeasibilityInput = useCallback(async (drawing?: AreaDrawing, prices?: Record<string, number>) => {
     setBuildingFeas(true);
     setError(null);
     try {
       const res = await fetch(`${apiBase}/projects/${projectId}/feasibility/build-input`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders("web") },
-        body: JSON.stringify({ apply: true, ...(drawing ? { drawing } : {}) }),
+        body: JSON.stringify({ apply: true, ...(drawing ? { drawing } : {}),
+          ...(prices ? { options: { product_prices_per_py: prices } } : {}) }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(String(body.detail ?? "사업수지 구성에 실패했습니다."));
@@ -186,9 +188,6 @@ export default function ProjectCashflowPage() {
   const rows = useMemo(() => cashflow?.monthly ?? [], [cashflow]);
   const summary = cashflow?.summary ?? {};
   const runId = cashflow?.runId ?? "-";
-  const exportHref = cashflow?.artifactType === "calculation_run" && cashflow.runId && !loading && !running && !buildingFeas
-    ? `/api/projects/${encodeURIComponent(projectId)}/cashflow/export?anchorCalculationRunId=${encodeURIComponent(cashflow.runId)}`
-    : undefined;
   const monthlyReview = cashflow?.monthlyFinancing != null || cashflow?.inputSnapshot?.monthlyFinancing != null;
   const sourceSequence = cashflow?.periodBasis?.kind === "source_sequence";
   const inputScheduleEvidence = cashflow?.inputSnapshot
@@ -214,10 +213,11 @@ export default function ProjectCashflowPage() {
           <button type="button" onClick={() => void load()} disabled={loading || running || buildingFeas} className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-sm font-bold text-slate-700 disabled:opacity-40"><RefreshCw className="h-4 w-4" />새로고침</button>
           <button type="button" onClick={() => void buildFeasibilityInput()} disabled={loading || running || buildingFeas} className="inline-flex h-10 items-center gap-2 rounded-lg border border-indigo-300 bg-indigo-50 px-3 text-sm font-black text-indigo-700 disabled:opacity-40"><Calculator className="h-4 w-4" />{buildingFeas ? "사업수지 구성 중…" : "AI 사업수지 구성"}</button>
           <button type="button" onClick={() => void recalculateCashFlow()} disabled={loading || running || buildingFeas} className="inline-flex h-10 items-center gap-2 rounded-lg bg-slate-950 px-4 text-sm font-black text-white disabled:opacity-40">{running ? <Loader2 className="h-4 w-4 animate-spin" /> : <PlayCircle className="h-4 w-4" />}{running ? "계산 중" : "Cash Flow 재실행"}</button>
-          {exportHref && !sourceSequence && <a href={exportHref + "&scope=monthly_cashflow"} download className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-sm font-bold text-slate-700"><Download className="h-4 w-4" />월별 검토 Excel</a>}
-          <a href={exportHref} download aria-disabled={!exportHref} className="inline-flex h-10 items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-3 text-sm font-black text-indigo-700 aria-disabled:opacity-50"><Download className="h-4 w-4" />수식 Excel 다운로드</a>
         </div>
       </header>
+
+      {cashflow?.artifactType === "calculation_run" && cashflow.runId && !loading && !running && !buildingFeas
+        ? <CashflowExportOptions projectId={projectId} runId={cashflow.runId} /> : null}
 
       <CashFlowRecalculationBasisSelector value={recalculationBasis} onChange={setRecalculationBasis} disabled={loading || running || buildingFeas} />
       <DrawingAreaForm key={projectId} projectId={projectId} disabled={loading || running || buildingFeas} onSave={buildFeasibilityInput} />
@@ -231,7 +231,8 @@ export default function ProjectCashflowPage() {
         <ProgramRevenueReview basis={revenueBasis} saved />
       </details> : <ProgramRevenueReview basis={revenueBasis} saved /> : null}
       {previewRevenueBasis && (!revenueBasis || !feasInfo?.applied || !feasInfo.hasRevenueAndCost)
-        ? <ProgramRevenueReview basis={previewRevenueBasis} saved={false} /> : null}
+        ? <ProgramRevenueReview basis={previewRevenueBasis} saved={false} busy={buildingFeas}
+          onSavePrices={(prices) => void buildFeasibilityInput(undefined, prices)} /> : null}
       {calculationNotice ? <p role="status" className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">{calculationNotice}</p> : null}
       {error ? <div className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm font-bold text-rose-700">{error}</div> : null}
       {feasInfo ? (

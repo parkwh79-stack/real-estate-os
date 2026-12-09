@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from schemas.orchestration import AgentPodPlan
-from use_cases.chief_pod_records import stable_digest
+from use_cases.chief_pod_records import pod_input_snapshot, stable_digest
 from use_cases.pod_execution_coordinator import READY_STATUSES
 
 
@@ -69,6 +69,8 @@ def resolve_chief_upstream(
     pod_runs: dict[str, dict[str, Any]],
     artifact_loader: SavedRecordLoader,
     calculation_loader: SavedRecordLoader,
+    *,
+    current_project: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return current ancestry and its exact outputs, in dependency order."""
     by_key = {pod.pod_key: pod for pod in pods}
@@ -117,6 +119,19 @@ def resolve_chief_upstream(
             or recorded_parents != {parent: ancestry[parent] for parent in expected_ancestors}
         ):
             raise PodUpstreamArtifactError(target.pod_key, key, "artifact_ancestry_changed")
+
+        if current_project is not None and key in {"cost_schedule", "feasibility_cashflow"}:
+            # An intact artifact can still be stale after editing project inputs
+            # outside Chief. Compare the saved effective input independently of
+            # previous result projections and the current PF request overrides.
+            current = pod_input_snapshot(key, current_project)
+            basis_fields = (
+                "developmentFeasibilityInput", "costs", "activeAssumptionOverrides",
+                "workingInputReviews", "feasibilityStudyV2Draft",
+                "workbookCandidateRegistration",
+            )
+            if any(snapshot.get(field) != current.get(field) for field in basis_fields):
+                raise PodUpstreamArtifactError(target.pod_key, key, "upstream_business_inputs_changed")
 
         runtime_id = (artifact.get("domainAgentRuntime") or {}).get("agentRunId")
         calculation_ids = run.get("calculationRunIds") or []

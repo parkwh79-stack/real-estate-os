@@ -280,3 +280,159 @@ def test_malformed_or_mutated_capture_never_produces_a_cost_reconciliation():
     assert captured_statutory_cost_reconciliation(request, {**source_review, "rowDefinitions": [{}]}) is None
     request["capturedWorkbookCashFlow"]["rows"][0]["cash_out"]["row_151_공사비 계"] += 1
     assert captured_statutory_cost_reconciliation(request, source_review) is None
+
+
+def test_captured_statutory_split_notice_moves_costs_without_rebuilding_source_financing():
+    from agents.sangbong_workbook_cash_flow import SHEET_NAME
+    from use_cases.cash_flow_dependencies import financial_input_hash
+    from use_cases.statutory_cost_selection import (
+        StatutoryCostBasisConflict, StatutoryCostSelection, replaceable_statutory_costs, review_statutory_cost_cash_flow,
+    )
+
+    study = _captured_study()
+    first, second = study["monthly_cash_flow"]
+    first["cash_out"] = {"row_187_학교용지부담금": 13, "row_151_공사비": 67}
+    second["cash_out"] = {"row_187_학교용지부담금": 4}
+    second["cash_in"]["net_sale"] += 4
+    for row, column in zip((first, second), ("J", "K"), strict=True):
+        row["source_locator"].update(sheetName=SHEET_NAME, sourceDateCell=f"{column}8", sourceDocument="원본.xlsx")
+    study["raw_import"]["sourceFinancialInputHash"] = captured_study_financial_binding(study)
+    project = _registered_project(study)
+    request = build_cash_flow_request_use_case(project)
+    before = run_cash_flow_engine(request)
+    digest = financial_input_hash(request)
+    baseline = {"calculationRunId": "base", "engineKey": "cash_flow_engine", "status": "completed",
+                "financialInputHash": digest, "inputSnapshot": {**request, "financialInputHash": digest}}
+    rows = replaceable_statutory_costs(request, 1)["school_site_charge"]
+    assert [(row["previousMonthIndex"], row["sourceLocator"]["location"]) for row in rows] == [
+        (0, f"{SHEET_NAME}!J187"), (1, f"{SHEET_NAME}!K187"),
+    ]
+    archive_id = "b" * 64
+    payload = {
+        "baseCalculationRunId": "base", "expectedFinancialInputHash": digest,
+        "items": [{
+            "key": "school_site_charge", "amountKrw": 24, "amountKind": "notified", "inclusion": "replace_existing",
+            "archiveId": archive_id, "location": "고지 총액 1쪽", "reason": "원본 비용을 확인된 고지액으로 변경",
+            "replaceExistingSchedule": [{
+                "sourceRowIndex": row["sourceRowIndex"], "expectedAmountKrw": row["previousAmountKrw"],
+                "expectedMonthIndex": row["previousMonthIndex"],
+            } for row in rows],
+            "noticeSchedule": {"issuedOn": "2025-01-02", "installments": [
+                {"amountKrw": 9, "dueOn": "2025-01-25", "location": "1쪽 1회"},
+                {"amountKrw": 15, "dueOn": "2025-02-10", "location": "1쪽 2회"},
+            ]},
+        }],
+    }
+    sources = {archive_id: {"archiveId": archive_id, "fileName": "고지서.pdf"}}
+    partial = deepcopy(payload)
+    partial["items"][0]["replaceExistingSchedule"].pop()
+    with pytest.raises(StatutoryCostBasisConflict, match="행 전체"):
+        review_statutory_cost_cash_flow(project, baseline, StatutoryCostSelection.model_validate(partial), sources)
+    pristine = deepcopy(baseline)
+    changed = review_statutory_cost_cash_flow(project, baseline, StatutoryCostSelection.model_validate(payload), sources)
+    assert baseline == pristine
+    assert changed["capturedWorkbookCashFlow"] == request["capturedWorkbookCashFlow"]
+    after = run_cash_flow_engine(changed)
+    assert after["analysisOnly"] and after["reportEligible"] is False
+    assert after["summary"]["totalProjectCost"] == before["summary"]["totalProjectCost"] + 7
+    assert after["summary"]["endingCash"] == before["summary"]["endingCash"] - 7
+    assert [row["cashOut"]["totalCashOut"] for row in after["monthlyCashFlow"]] == [76, 15]
+    assert [row["endingCash"] for row in after["monthlyCashFlow"]] == [19, 18]
+    assert [row["loanRepayment"] for row in after["monthlyCashFlow"]] == [
+        row["loanRepayment"] for row in before["monthlyCashFlow"]
+    ]
+    item = changed["statutoryCostSelection"]["items"][0]
+    assert item["replacement"]["deltaKrw"] == 7
+    assert [row["sourceLocator"]["location"] for row in item["noticeSchedule"]["installments"]] == ["1쪽 1회", "1쪽 2회"]
+
+
+def test_editable_cashflow_reconciles_captured_financing_and_rejects_mixed_basis():
+    from use_cases.cashflow_editable_export import editable_cashflow_inputs
+
+    request = build_cash_flow_request_use_case(_registered_project())
+    result = run_cash_flow_engine(request)
+    run = {"inputSnapshot": request, "resultSnapshot": result}
+    editable = editable_cashflow_inputs(run)
+    assert editable["capturedWorkbook"] is True
+    assert editable["openingWon"] == 0
+    assert editable["periods"][0]["loanDrawWon"] == 60
+    assert editable["periods"][0]["otherFundingInWon"] == 30
+    assert editable["periods"][0]["financeCostWon"] is None
+    assert editable["periods"][0]["preFundingWon"] == -75
+    assert editable["periods"][1]["principalWon"] == 60
+    assert editable["periods"][1]["otherFundingOutWon"] == 20
+    assert editable["periods"][1]["closingWon"] == 25
+
+    result["monthlyCashFlow"][1]["endingCash"] += 1
+    with pytest.raises(ValueError, match="editable_cashflow_reconciliation_failed"):
+        editable_cashflow_inputs(run)
+
+
+
+def test_archival_approved_sale_review_preserves_non_housing_cash_and_composes_statutory_notice():
+    from use_cases.approved_sale_price_adoption import (
+        ApprovedSalePriceAdoption, approved_sale_price_basis, review_approved_sale_price_cash_flow,
+        verify_approved_sale_price_reconciliation,
+    )
+    from use_cases.cash_flow_dependencies import financial_input_hash
+
+    study = _captured_study()
+    study["product_mix"] = [
+        {"key": f"source_product_{index}", "product_name": f"주택 {index}", "asset_type": "apartment",
+         "unit_count": 2, "contract_area_sqm": 100 + index, "revenue": 10}
+        for index in range(25, 30)
+    ]
+    study["monthly_cash_flow"][1]["cash_in"] = {"row_123_공동주택": 50, "row_124_옵션": 10, "row_130_상가": 30}
+    study["monthly_cash_flow"][0]["cash_out"] = {"row_187_학교용지부담금": 20, "build": 60}
+    study["raw_import"]["sourceFinancialInputHash"] = captured_study_financial_binding(study)
+    project = _registered_project(study)
+    baseline = build_cash_flow_request_use_case(project)
+    result = run_cash_flow_engine(baseline)
+    academic_notice = {
+        "sourceFileHash": "a" * 64, "netChangeKrw": 5,
+        "removals": [{"monthIndex": 0, "transactionKey": "row_187_학교용지부담금", "amountKrw": 20}],
+        "insertions": [{"monthIndex": 1, "otherCost": 25, "sourceBreakdown": {"학교용지부담금": 25}}],
+    }
+    baseline["statutoryCostSelection"] = {"capturedWorkbookOverlay": academic_notice}
+    result_with_notice = run_cash_flow_engine(baseline)
+    digest = financial_input_hash(baseline)
+    record = {"engineKey": "cash_flow_engine", "status": "completed", "calculationRunId": "source-with-notice",
+              "inputSnapshot": {**baseline, "financialInputHash": digest}, "resultSnapshot": result_with_notice,
+              "financialInputHash": digest}
+    basis, reason = approved_sale_price_basis(record)
+    assert reason is None and basis["basisKind"] == "captured_workbook"
+    assert basis["baselineHousingReceiptsKrw"] == 50
+    price_archive, plan_archive = "b" * 64, "c" * 64
+    docs = {entry: {"archiveId": entry, "fileName": name}
+            for entry, name in ((price_archive, "공급승인 원본.pdf"), (plan_archive, "수금계획.xlsx"))}
+    products = [
+        {"productId": item["productId"], "housingType": f"공급 {i}형", "unitCount": item["unitCount"],
+         "contractAreaPy": item["contractAreaPy"], "approvedUnitPriceKrw": 7,
+         "priceEvidence": {"archiveId": price_archive, "location": f"p.{i + 1}"},
+         "collectionEvidence": {"archiveId": plan_archive, "location": f"A{i + 1}"},
+         "collections": [{"monthIndex": 0, "contractKrw": 4, "interimKrw": 0, "balanceKrw": 0},
+                         {"monthIndex": 1, "contractKrw": 0, "interimKrw": 5, "balanceKrw": 5}]}
+        for i, item in enumerate(basis["products"])
+    ]
+    payload = {"baseCalculationRunId": "source-with-notice", "expectedFinancialInputHash": digest,
+               "confirmedApprovedEvidence": True, "products": products}
+    selection = ApprovedSalePriceAdoption.model_validate(payload)
+    reviewed = review_approved_sale_price_cash_flow(project, record, selection, docs)
+    stored = run_cash_flow_engine(reviewed)
+    verify_approved_sale_price_reconciliation(reviewed, stored, record)
+    assert baseline["capturedWorkbookCashFlow"] == reviewed["capturedWorkbookCashFlow"]
+    assert baseline["statutoryCostSelection"] == reviewed["statutoryCostSelection"]
+    assert stored["analysisOnly"] is True and stored["reportEligible"] is False
+    assert stored["summary"]["totalRevenue"] == 115
+    assert stored["summary"]["totalProjectCost"] == 85
+    assert stored["summary"]["endingCash"] == 40
+    assert stored["summary"]["totalPfDraw"] == result["summary"]["totalPfDraw"]
+    cash = stored["monthlyCashFlow"][1]["cashIn"]["salesCollection"]
+    assert "row_123_공동주택" not in cash and cash["row_124_옵션"] == 10 and cash["row_130_상가"] == 30
+    assert cash["reviewed_housing:source_product_25:interim"] == 5
+    assert len(stored["monthlyCashFlow"]) == len(result["monthlyCashFlow"])
+
+    wrong = deepcopy(payload)
+    wrong["products"][0]["priceEvidence"]["archiveId"] = "a" * 64
+    with pytest.raises(ValueError, match="주택형별 승인·수금 원본"):
+        review_approved_sale_price_cash_flow(project, record, ApprovedSalePriceAdoption.model_validate(wrong), docs)

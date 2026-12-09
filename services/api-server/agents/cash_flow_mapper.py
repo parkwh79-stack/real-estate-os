@@ -256,14 +256,17 @@ def _monthly_cost_schedule(study: FeasibilityStudyV2) -> Dict[str, Any]:
 
 _STATUTORY_COST_NAMES = {
     "school_site_charge": ("학교용지부담금", "학교용지분담금"),
-    "building_artwork": ("건축물미술작품", "미술작품설치", "예술장식품비"),
+    "building_artwork": ("건축물미술작품", "미술작품설치", "예술장식품비", "건축물미술작품설치·출연"),
+    "wide_area_transport_charge": ("광역교통시설부담금",),
+    "overcrowding_charge": ("과밀부담금",),
+    "public_contribution_cash": ("공공기여현금납부", "공공시설등설치비용현금납부"),
 }
 
 
-def statutory_cost_key_from_label(value: str) -> str | None:
+def statutory_cost_key_from_label(value: str, *, exact: bool = False) -> str | None:
     compact_label = "".join(value.split())
     return next((key for key, aliases in _STATUTORY_COST_NAMES.items()
-                 if any(alias in compact_label for alias in aliases)), None)
+                 if (compact_label in aliases if exact else any(alias in compact_label for alias in aliases))), None)
 
 
 def _cost_bucket(value: Any) -> str:
@@ -286,7 +289,7 @@ def _cost_bucket(value: Any) -> str:
         return "landCost"
     if any(token in text for token in ("construction", "contractor", "공사", "도급", "기성")):
         return "constructionCost"
-    if any(token in text for token in ("finance", "interest", "fee", "금융", "이자", "수수료")):
+    if any(token in text for token in ("finance", "financial", "interest", "fee", "금융", "이자", "수수료")):
         return "financialCost"
     return "otherCost"
 

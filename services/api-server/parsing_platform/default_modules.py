@@ -205,7 +205,7 @@ def intake_core_profile(*, project_id: str | None = None) -> ProjectParsingProfi
     return ProjectParsingProfile.from_value(
         {
             "profileId": "realytics.intake_core",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "documentTaxonomyVersion": DOCUMENT_TAXONOMY_VERSION,
             "documentTypes": list(CLASSIFIER_DOCUMENT_TYPES),
             "projectId": project_id,

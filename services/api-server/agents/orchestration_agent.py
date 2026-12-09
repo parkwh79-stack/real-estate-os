@@ -18,13 +18,6 @@ from schemas.credit_policy import resolve_credit_policy
 from agents.evidence_graph_agent import EvidenceGraphAgent
 from agents.market_evidence_agent import MarketEvidenceAgent
 from agents.marketability_agent import MarketabilityAgent
-from integrations.market_data import MolitRtmsConnector
-from use_cases.market_comparables import (
-    fetch_project_market_comparables,
-    inject_market_comparables,
-    live_market_comparables_enabled,
-    recent_deal_yms,
-)
 from use_cases.glossary import capture_unmapped_term_surface_candidates_use_case
 from use_cases.approval_readiness_gate import build_deal_state_approval_readiness
 from agents.report_agent import ReportAgent
@@ -49,6 +42,7 @@ from db.repositories.request_project_repository import current_project_scope
 from schemas.orchestration import AgentHandoffEnvelope, AgentProgress, PF_REVIEW_STEPS, PF_REVIEW_WORKFLOW
 from agent_platform.domain_agent_runtime import run_domain_agent_callable_with_contract
 from use_cases.assumption_proposals import build_consensus_assumption_proposals
+from use_cases.formal_pf_cash_flow import FORMAL_PF_CASH_FLOW_BASIS_KEY, verify_selected_cash_flow_recalculation
 
 
 class OrchestrationAgent:
@@ -59,6 +53,7 @@ class OrchestrationAgent:
         options: Dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         project_data = deepcopy(project_data)
+        selected_cash_flow_basis = project_data.pop(FORMAL_PF_CASH_FLOW_BASIS_KEY, None)
         options, tenant_id = self._runtime_context(project_data, options or {})
         ai_connection = resolve_ai_context(
             options.get("ai_context"),
@@ -84,7 +79,7 @@ class OrchestrationAgent:
             "steps": [],
             "agentProgress": self._initial_agent_progress(now),
             "handoffs": [],
-            "artifacts": {},
+            "artifacts": {"formalCashFlowBasisRequired": True},
             "errors": [],
             "approval": None,
             "agentRuntimeExecutions": [],
@@ -109,9 +104,7 @@ class OrchestrationAgent:
                 preview=True,
                 include_statutory_costs=True,
             )
-            market_reference_input = deepcopy(project_data)
-            self._maybe_inject_live_market_comparables(run, project_data, market_reference_input)
-            raw_market = market_reference_input.get("market") or {}
+            raw_market = project_data.get("market") or {}
             frozen_market = {
                 key: deepcopy(raw_market[key]) for key in
                 ("transactionComparables", "closedTransactionComparables", "leaseComparables")
@@ -126,6 +119,7 @@ class OrchestrationAgent:
                     evaluation_index=len(consensus_evaluations),
                     frozen_market=frozen_market,
                     frozen_legal_resolution=frozen_legal_resolution,
+                    selected_cash_flow_basis=selected_cash_flow_basis if not consensus_evaluations else None,
                 )
                 supplied_artifacts.clear()
                 supplied_artifacts.update(deepcopy(cycle["artifacts"]))
@@ -151,6 +145,12 @@ class OrchestrationAgent:
             # The original-input evaluation remains authoritative for this run.
             # Proposed patched outputs are exposed only as an unapproved review.
             original_artifacts = baseline_cycle["artifacts"]
+            if selected_cash_flow_basis is not None:
+                verify_selected_cash_flow_recalculation(
+                    selected_cash_flow_basis, original_artifacts.get("cashFlowRunRequest"),
+                    original_artifacts.get("cashFlowRunResult"),
+                )
+                run["artifacts"]["formalCashFlowBasis"] = deepcopy(selected_cash_flow_basis)
             run["artifacts"].update(deepcopy(original_artifacts))
             land_review = original_artifacts["landAgentReview"]
             developer_feasibility = original_artifacts["developerFeasibility"]
@@ -494,7 +494,7 @@ class OrchestrationAgent:
 
             self._complete_step(run, "developability_score", deepcopy(baseline_cycle["stepOutputs"]["developability_score"]), artifact_key="developabilityScore")
 
-            report_source = deepcopy(project_data)
+            report_source = deepcopy({**project_data, **baseline_cycle["financialProjection"]})
             for field in ("scenariosEvaluation", "cashFlowRunResult", "cashFlowBasisReview", "returnMetrics", "stressTest", "creditEnhancement", "developabilityScore"):
                 report_source.pop(field, None)
                 if isinstance(run["artifacts"].get(field), dict):
@@ -504,6 +504,18 @@ class OrchestrationAgent:
                 from agents.report_export_agent import ReportExportAgent
                 report_agent = ReportAgent()
                 report = report_agent.generate_structured_report(report_source)
+                report["qualityChecks"]["formalCashFlowBasisVerified"] = selected_cash_flow_basis is not None
+                if selected_cash_flow_basis is None:
+                    report["sections"]["summaryCashFlow"]["assumption"] += (
+                        " 정식 발행 전 승인된 달력 기준 계산을 선택해 PF 심사를 다시 실행하세요."
+                    )
+                else:
+                    report["formalCashFlowBasis"] = deepcopy(selected_cash_flow_basis)
+                    section = report["sections"]["summaryCashFlow"]
+                    section["calculationRunId"] = selected_cash_flow_basis["calculationRunId"]
+                    section["assumption"] = "선택한 승인 기준 계산을 동일한 입력으로 재실행하고 저장 결과의 일치를 확인했습니다."
+                    if (report.get("qualityChecks") or {}).get("inputBasisConsistent") is False:
+                        section["assumption"] += " PF 검토 입력과의 차이는 정식 승인 전에 대사해야 합니다."
                 return {
                     "report": report,
                     "report_markdown": ReportExportAgent().export({"report": report}, "markdown")["content"],
@@ -518,6 +530,7 @@ class OrchestrationAgent:
                 domain="report_studio",
                 input_snapshot={
                     "reportSource": report_source,
+                    "formalCashFlowBasis": selected_cash_flow_basis,
                     "creditReviewDecision": credit_review,
                     "riskRegister": risk_register,
                     "artifactKeys": sorted(run["artifacts"]),
@@ -598,7 +611,7 @@ class OrchestrationAgent:
 
             # Credit documents synthesise every prior artifact (incl. the approval
             # readiness gate), so they are generated last.
-            self._run_credit_document_step(run, project_data)
+            self._run_credit_document_step(run, {**project_data, **baseline_cycle["financialProjection"]})
 
             self._finalize_pf_execution(run, quality)
         except Exception as exc:
@@ -787,7 +800,6 @@ class OrchestrationAgent:
              "marketEvidenceReview", market_evidence)
         mk_input = self._deep_merge(data, market_evidence.get("marketPayloadPatch", {}))
         mk_input["marketEvidenceReview"] = market_evidence
-        self._maybe_inject_live_market_comparables(run, data, mk_input)
         marketability = self._run_domain_agent(
             run,
             project_data=data,
@@ -1073,38 +1085,9 @@ class OrchestrationAgent:
             output = {"status": "error", "reason": "developability_score_failed"}
         self._complete_step(run, "developability_score", output, artifact_key="developabilityScore")
 
-    def _maybe_inject_live_market_comparables(
-        self,
-        run: Dict[str, Any],
-        project_data: Dict[str, Any],
-        marketability_input: Dict[str, Any],
+    def _run_return_metrics_step(
+        self, run: Dict[str, Any], project_data: Dict[str, Any], *, cash_flow_result: dict | None = None,
     ) -> None:
-        """Gated: pull recent 국토부 실거래가 for the project's 법정동/asset type and
-        add them as Marketability `transactionComparables` so pricing/Exit판단 use
-        real closed transactions. No-op unless REALYTICS_LIVE_MARKET_COMPARABLES is
-        on AND a data.go.kr key is configured. Never breaks the run / fabricates."""
-        if not live_market_comparables_enabled():
-            return
-        connector = MolitRtmsConnector()
-        if not connector.configured():
-            return
-        try:
-            records, diagnostic = fetch_project_market_comparables(
-                project_data, connector=connector, deal_yms=recent_deal_yms(3)
-            )
-            injected = inject_market_comparables(marketability_input, records)
-            run.setdefault("artifacts", {})["liveMarketComparables"] = {
-                "schemaVersion": "realytics-live-market-comparables-v1",
-                "source": "molit_rtms",
-                "injected": injected,
-                "diagnostic": diagnostic,
-            }
-        except Exception as exc:  # external data must never break the credit run
-            run.setdefault("errors", []).append(
-                {"message": "Live market comparables fetch failed.", "type": exc.__class__.__name__}
-            )
-
-    def _run_return_metrics_step(self, run: Dict[str, Any], project_data: Dict[str, Any]) -> None:
         try:
             feasibility = dict(project_data.get("feasibility_input", {}) or {})
             pf_amount = sum(
@@ -1112,8 +1095,29 @@ class OrchestrationAgent:
                 for t in (project_data.get("pf_structure") or [])
                 if isinstance(t, dict)
             )
-            inputs = self._derive_return_inputs(feasibility, pf_amount)
+            if cash_flow_result is None:
+                inputs = self._derive_return_inputs(feasibility, pf_amount)
+            else:
+                rows = cash_flow_result["monthlyCashFlow"]
+                # Project IRR excludes financing flows. An approved budget
+                # calculation does not establish actual equity distributions.
+                inputs = {
+                    "project_cashflows": [
+                        sum(row["cashIn"]["salesCollection"].values()) - row["cashOut"]["totalCashOut"]
+                        + row["cashOut"]["financialCost"]
+                        for row in rows
+                    ],
+                    "equity_cashflows": [],
+                    "net_operating_income": feasibility.get("operating_profit"),
+                    "interest_expense": feasibility["finance_cost"],
+                    "periods_per_year": 12,
+                }
             return_metrics = calculate_return_metrics(inputs)
+            if cash_flow_result is not None:
+                return_metrics["sourceBasis"] = "selected_calendar_cash_flow"
+                return_metrics["metrics"]["equityMultiple"] = {"value": None, "status": "not_assessable"}
+                if inputs["net_operating_income"] is None:
+                    return_metrics["metrics"]["icr"] = {"value": None, "status": "not_assessable"}
             project_data["returnMetrics"] = return_metrics
             run["artifacts"]["returnMetrics"] = return_metrics
             metrics = return_metrics.get("metrics", {})
@@ -1188,9 +1192,13 @@ class OrchestrationAgent:
         for month in range(start, end + 1):
             series[month - 1] += per
 
-    def _run_stress_test_step(self, run: Dict[str, Any], project_data: Dict[str, Any]) -> None:
+    def _run_stress_test_step(
+        self, run: Dict[str, Any], project_data: Dict[str, Any], *, bound_input: dict | None = None,
+    ) -> None:
         try:
-            stress = StressTestAgent().run_stress_test(self._build_stress_request(project_data)).model_dump()
+            request = (StressTestRequest.model_validate(bound_input) if bound_input is not None
+                       else self._build_stress_request(project_data))
+            stress = StressTestAgent().run_stress_test(request).model_dump()
             project_data["stressTest"] = stress
             run["artifacts"]["stressTest"] = stress
             base = next((s for s in stress.get("scenarios", []) if s.get("key") == "base"), None)
@@ -1631,8 +1639,15 @@ class OrchestrationAgent:
         pdf_structure_pass = bool(structure_results) and structure_results.get("status") in {"passed", "warnings"}
         pdf_visual_pass = bool(visual_results) and visual_results.get("status") == "passed" and visual_results.get("baseline_reviewed") is True
 
+        basis_required = run["artifacts"].get("formalCashFlowBasisRequired") is True
+        formal_basis = run["artifacts"].get("formalCashFlowBasis")
+        basis_verified = bool(
+            formal_basis and report.get("formalCashFlowBasis") == formal_basis
+            and report_quality.get("formalCashFlowBasisVerified") is True
+        )
         is_passed = (
             report_quality["isComplete"]
+            and (not basis_required or basis_verified)
             and report_quality.get("inputBasisConsistent") is not False
             and report_quality.get("cashFlowReportEligible") is not False
             and not missing_artifacts
@@ -1644,6 +1659,7 @@ class OrchestrationAgent:
             "pass": is_passed,
             "gateType": "report_completeness",
             "reportComplete": report_quality["isComplete"],
+            **({"formalCashFlowBasisVerified": basis_verified} if basis_required else {}),
             "missingReportSections": report_quality["missingSections"],
             "missingArtifacts": missing_artifacts,
             "pdfStructureQA": structure_results or {"status": "skipped", "reason": "No PDF rendered"},
@@ -1746,6 +1762,14 @@ class OrchestrationAgent:
                 severity="blocking",
             ),
         ]
+
+        if artifacts.get("formalCashFlowBasisRequired") is True:
+            gates.insert(0, self._approval_readiness_check(
+                "FORMAL_CASH_FLOW_BASIS_BOUND",
+                bool(artifacts.get("formalCashFlowBasis")) and quality.get("formalCashFlowBasisVerified") is True,
+                "승인된 달력 기준 현금흐름 계산을 선택해 PF 심사를 다시 실행하세요.",
+                severity="blocking",
+            ))
 
         unresolved_handoffs = self._unresolved_handoff_reviews(run)
         gates.append(self._approval_readiness_check(

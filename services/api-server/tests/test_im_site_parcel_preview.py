@@ -8,7 +8,7 @@ from integrations import vworld
 from integrations.land_data_connectors import LandDataConnectorRouter
 from use_cases import intake_finalize, legal_pod
 from use_cases.address_mining import mine_addresses_from_text
-from use_cases.land_legal_preview import parcel_preview_batch, with_mined_representative_address
+from use_cases.land_legal_preview import parcel_preview_batch, with_mined_parcel_candidates, with_mined_representative_address
 from use_cases.parcel_pnu_resolution import canonical_project_parcel_rows, resolve_parcel_rows
 
 
@@ -293,6 +293,26 @@ def test_mislabeled_im_pdf_requires_project_location_corroboration(monkeypatch, 
     assert address == (memo_location if expected else None)
     if memo_location != CADASTRAL_ADDRESS:
         assert mine_addresses_from_text(memo_location)[0]["address"] == memo_location
+
+
+def test_parcel_preview_groups_document_candidates_with_all_source_pages(monkeypatch):
+    from use_cases import address_mining
+
+    references = [
+        {"address": "서울특별시 중랑구 상봉동 107-6", "provenance": {"source": "document_text", "sourceDocumentId": "one", "pageNumber": 2}},
+        {"address": "서울특별시 중랑구 상봉동 107-7", "provenance": {"source": "document_text", "sourceDocumentId": "two", "pageNumber": 3}},
+        {"address": "서울특별시 중랑구 상봉동 107-6", "provenance": {"source": "document_text", "sourceDocumentId": "two", "pageNumber": 4}},
+    ]
+    monkeypatch.setattr(address_mining, "mine_project_address_candidates", lambda *_args, **_kwargs: references)
+    source = {"project": {"id": "p", "name": "상봉동"}}
+    projected = with_mined_parcel_candidates("p", source)
+    assert "landLedger" not in source
+    rows = canonical_project_parcel_rows(projected)
+    assert [row["lotNumber"] for row in rows] == ["107-6", "107-7"]
+    assert all(row["parcelScope"] == "document_address_candidate" for row in rows)
+    assert [locator["pageNumber"] for locator in rows[0]["parcelSourceLocators"]] == [2, 4]
+    batch = parcel_preview_batch("p", projected, {})
+    assert batch.scope == "document_address_candidates" and batch.indexes == (1, 2)
 
 
 def test_intake_lookup_rejects_neighbors_and_never_uses_dong_centroid(monkeypatch):

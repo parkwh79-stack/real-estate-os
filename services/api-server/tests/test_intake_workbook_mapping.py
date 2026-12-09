@@ -38,12 +38,14 @@ def test_debt_title_requires_actual_debt_headers_and_never_claims_land_or_signed
     name = "1. [상봉]브릿지론 현황(담보제공현황 포함)_250113.xlsx"
     result = classify_document(name, sheet_names=["sheet"],
         sample_text="구분 대출금 대주 만기 금리 연대보증인 담보", detected_format="xlsx")
-    assert result["documentType"] == "unknown"
+    assert result["documentType"] == "financing_status_workbook"
     assert result["processingMode"] == "document_review"
-    assert result["processingTypes"] == []
-    assert result["needsReview"] is True
+    assert result["processingTypes"] == ["financing_status_workbook"]
+    assert result["needsReview"] is False
     assert "금융구조·대출" in result["topics"]
-    assert "processingMode" not in classify_document(name, sample_text="담보", detected_format="xlsx")
+    title_only = classify_document(name, sample_text="담보", detected_format="xlsx")
+    assert title_only["processingMode"] == "document_review"
+    assert title_only["needsReview"] is True
     ledger = classify_document("토지조서.xlsx", sample_text="소유자 지번 면적 담보", detected_format="xlsx")
     assert ledger["documentType"] == "land_ledger"
     assert "processingMode" not in ledger
@@ -57,7 +59,9 @@ def test_unknown_workbook_layout_is_mapping_required_not_bonri_or_formula_pass(t
     assert result["profile"] == "unsupported-workbook-layout"
     assert result["templateSupport"]["status"] == "unsupported_layout"
     assert result["schemaReadiness"]["directV2ImportReady"] is False
-    assert result["formulaIntegrity"] == {"status": "not_evaluated"}
+    assert result["formulaIntegrity"]["hasBlockingFormulaErrors"] is True
+    assert result["formulaIntegrity"]["formulaRefCount"] == 1
+    assert result["formulaIntegrity"]["formulaRefSamples"][0]["sheetName"] == "2. 캐쉬_분양률100%"
     assert result["calculationEvidence"]["recalculated"] is False
     assert result["diagnostics"][0]["code"] == "unsupported_workbook_layout"
     assert [row["sheetName"] for row in result["sheets"]] == ["0. 개요입력", "1. 사업수지", "2. 캐쉬_분양률100%"]
@@ -114,7 +118,7 @@ def test_unsupported_upload_keeps_archive_diagnostics_without_financial_import(m
     assert result["sourceReview"]["projectId"] == "p1"
     assert result["sourceReview"]["candidateOnly"] is True
     assert result["sourceReview"]["authoritative"] is False
-    assert result["sourceReview"]["profileVersion"] == "1.3.0"
+    assert result["sourceReview"]["profileVersion"] == "1.4.0"
 
 
 def test_archive_security_failure_cannot_become_candidate_review(monkeypatch):

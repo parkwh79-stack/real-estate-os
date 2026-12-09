@@ -107,7 +107,7 @@ def build_feasibility_input_draft(
     drawing: dict | None = None,
 ) -> Dict[str, Any]:
     existing = project_data.get("feasibility_input") or {}
-    v2 = _approved_feasibility_study(project_data)
+    v2 = approved_feasibility_study(project_data)
     v2_metrics = (v2.get("metrics") or {}) if isinstance(v2, dict) else {}
 
     fields: Dict[str, Any] = {}
@@ -243,7 +243,7 @@ def build_feasibility_input_draft(
     }
 
 
-def _approved_feasibility_study(project_data: Dict[str, Any]) -> Dict[str, Any]:
+def approved_feasibility_study(project_data: Dict[str, Any]) -> Dict[str, Any]:
     """Return only an explicitly approved workbook study.
 
     ``feasibilityStudyV2`` is retained as a legacy mirror after approval, but a

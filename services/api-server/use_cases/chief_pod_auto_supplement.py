@@ -16,11 +16,10 @@ cannot be fetched stays missing and is reported honestly.
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
-from integrations.market_data import MolitRtmsConnector, lawd_cd_from_pnu
+from integrations.market_data import lawd_cd_from_pnu, molit_display_connector
 from use_cases.intake_finalize import resolve_address_to_parcel
 from use_cases.market_comparables import (
     fetch_project_market_comparables,
-    inject_market_comparables,
     recent_deal_yms,
 )
 
@@ -158,13 +157,11 @@ def _supplement_market(
             "source": "국토부 실거래가 공개 API",
             "reason": diag.get("reason") or "해당 시군구·기간의 실거래 데이터가 없습니다.",
         }
-    injected = inject_market_comparables(project_data, records)
     return {
         "itemId": "market_evidence_missing",
-        "status": "supplemented",
+        "status": "preview_available",
         "source": "국토부 실거래가 공개 API",
-        "fetchedAt": _now(),
-        "values": {"transactionComparableCount": injected, "lawdCd": lawd},
+        "reason": "시장성에서 공공 조회 결과를 확인하고 프로젝트의 비교 근거를 선정하세요.",
     }
 
 
@@ -182,7 +179,7 @@ def auto_supplement_pod_inputs(
     from use_cases.address_mining import mine_project_address
 
     resolver = resolver or (lambda address: resolve_address_to_parcel(address))
-    connector_factory = connector_factory or MolitRtmsConnector
+    connector_factory = connector_factory or molit_display_connector
     address_miner = address_miner or mine_project_address
 
     attempts = [

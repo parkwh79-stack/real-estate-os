@@ -91,7 +91,7 @@ test("land preview continues, retries unresolved parcels and saves only the sele
   await page.goto(`/project/${projectId}/land?track=development`, { waitUntil: "domcontentloaded" });
   await page.getByRole("button", { name: "토지·인허가 미리보기", exact: true }).click();
   const preview = page.getByRole("heading", { name: "필지별 조회 진행" }).locator("..").locator("..");
-  await expect(preview.getByRole("status")).toContainText("전체 6필지 중 5필지 상태 확인");
+  await expect(preview.getByRole("status")).toContainText("검토 범위 6필지 중 5필지 상태 확인");
   await expect(preview.getByRole("status")).toContainText("후보 확인 1필지");
   const recruitment = page.locator("details").filter({ has: page.locator("summary", { hasText: "착공·입주자모집 근거" }) });
   await recruitment.locator("summary").click();
@@ -109,7 +109,7 @@ test("land preview continues, retries unresolved parcels and saves only the sele
 
   await expect(preview.getByRole("button", { name: "필지 조회 중지" })).toBeVisible();
   releaseSecondBatch();
-  await expect(preview.getByRole("status")).toContainText("전체 6필지 중 6필지 상태 확인");
+  await expect(preview.getByRole("status")).toContainText("검토 범위 6필지 중 6필지 상태 확인");
   await expect(preview.getByRole("button", { name: "다음 필지 확인" })).toHaveCount(0);
   await preview.getByRole("listitem").filter({ hasText: "합성동 6" }).getByRole("button", { name: "지도 미리보기" }).click();
   const map = preview.getByRole("region", { name: "필지 지도 미리보기" });

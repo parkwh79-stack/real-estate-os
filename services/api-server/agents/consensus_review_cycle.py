@@ -31,6 +31,7 @@ from use_cases.approved_workbook_authority import has_authoritative_workbook_sna
 from use_cases.cash_flow import build_cash_flow_request_use_case
 from use_cases.covenant_eod import _resolve_asset_type
 from use_cases.development_feasibility import development_feasibility_input_basis
+from use_cases.formal_pf_cash_flow import selected_cash_flow_finance_inputs
 from use_cases.product_planning import compare_product_planning_use_case
 from use_cases.statutory_cost_review import build_statutory_cost_review
 
@@ -329,6 +330,7 @@ def recompute_consensus_cycle(
     evaluation_index: int,
     frozen_market: dict | None = None,
     frozen_legal_resolution: dict | None = None,
+    selected_cash_flow_basis: dict | None = None,
 ) -> dict[str, Any]:
     """Run every implemented review boundary anew against one working snapshot.
 
@@ -422,9 +424,6 @@ def recompute_consensus_cycle(
     developer = call("DevelopmentFeasibilityAgent", "developerFeasibility", "feasibility_cashflow",
                      development_basis, lambda: DevelopmentFeasibilityAgent().analyze(deepcopy(development_basis)),
                      authority=True)
-    feasibility = call("FeasibilityEngine", "feasibility", "feasibility_cashflow",
-                       {"feasibility_input": source.get("feasibility_input")},
-                       lambda: orchestrator._calculate_feasibility(deepcopy(source)), authority=True)
     cash_flow = developer.get("cashFlowRunResult")
     cash_flow_request = developer.get("cashFlowRunRequestDraft")
     canonical = source.get("canonicalFeasibilityStudyV2")
@@ -454,6 +453,15 @@ def recompute_consensus_cycle(
         source, developer, cash_flow, cash_flow_request, canonical=canonical_cash_flow,
     )
     handoff("DevelopmentFeasibilityAgent", "CashFlowEngine", "developerFeasibility")
+
+    financial_projection, bound_stress = (
+        selected_cash_flow_finance_inputs(source, cash_flow_request, cash_flow, selected_cash_flow_basis)
+        if selected_cash_flow_basis is not None else ({}, None)
+    )
+    financial_source = {**source, **financial_projection}
+    feasibility = call("FeasibilityEngine", "feasibility", "feasibility_cashflow",
+                       {"feasibility_input": financial_source.get("feasibility_input")},
+                       lambda: orchestrator._calculate_feasibility(deepcopy(financial_source)), authority=True)
 
     # The existing cost/schedule boundary uses this same developer engine. Its
     # cost projection comes from this round's physical calculation; it is not a
@@ -520,9 +528,10 @@ def recompute_consensus_cycle(
     handoff("MarketEvidenceAgent", "DevelopmentFeasibilityAgent", "marketEvidenceReview")
 
     pf = call("PFStructuringAgent", "pfStructure", "pf_credit",
-              {"feasibility_input": source.get("feasibility_input"), "pf_structure": source.get("pf_structure")},
-              lambda: orchestrator._calculate_pf_structure(deepcopy(source)), authority=True)
-    request, scenario_readiness = _scenario_request(source, str(cycle_run["run_id"]))
+              {"feasibility_input": financial_source.get("feasibility_input"),
+               "pf_structure": financial_source.get("pf_structure")},
+              lambda: orchestrator._calculate_pf_structure(deepcopy(financial_source)), authority=True)
+    request, scenario_readiness = _scenario_request(financial_source, str(cycle_run["run_id"]))
     scenario_result = None
     if request is not None:
         scenario_result = call("ScenarioEngineAgent", "scenariosEvaluation", "pf_credit", request.model_dump(mode="json"),
@@ -545,10 +554,12 @@ def recompute_consensus_cycle(
 
     # Auxiliary engines retain their established formulas. They write only to
     # this scratch run/source; they cannot add steps to the parent's 27-step run.
-    scratch = deepcopy(source)
+    scratch = deepcopy(financial_source)
 
     def auxiliary(agent_id: str, key: str, method: Callable[[], None], pod: str) -> None:
         inputs = {"project": deepcopy(scratch), "pfStructure": deepcopy(pf)}
+        if selected_cash_flow_basis is not None and key in {"returnMetrics", "stressTest"}:
+            inputs["formalCashFlowBasis"] = deepcopy(selected_cash_flow_basis)
         if key == "developabilityScore":
             inputs["marketabilityAnalysis"] = deepcopy(artifacts["marketabilityAnalysis"])
         elif key == "dealOptimization":
@@ -566,8 +577,12 @@ def recompute_consensus_cycle(
 
         call(agent_id, key, pod, inputs, execute, authority=True)
 
-    auxiliary("ReturnMetricsEngine", "returnMetrics", lambda: orchestrator._run_return_metrics_step(cycle_run, scratch), "feasibility_cashflow")
-    auxiliary("StressTestAgent", "stressTest", lambda: orchestrator._run_stress_test_step(cycle_run, scratch), "pf_credit")
+    auxiliary("ReturnMetricsEngine", "returnMetrics", lambda: orchestrator._run_return_metrics_step(
+        cycle_run, scratch, cash_flow_result=cash_flow if selected_cash_flow_basis is not None else None,
+    ), "feasibility_cashflow")
+    auxiliary("StressTestAgent", "stressTest", lambda: orchestrator._run_stress_test_step(
+        cycle_run, scratch, bound_input=bound_stress,
+    ), "pf_credit")
     auxiliary("CreditEnhancementAgent", "creditEnhancement", lambda: orchestrator._run_credit_enhancement_step(cycle_run, scratch, pf), "pf_credit")
     if isinstance(source.get("monthly_operating_cashflow"), list) and source["monthly_operating_cashflow"]:
         auxiliary("CashSweepAgent", "cashSweep", lambda: orchestrator._run_cash_sweep_step(cycle_run, scratch), "pf_credit")
@@ -600,21 +615,21 @@ def recompute_consensus_cycle(
            {"project": source, "dataQualityReview": quality, "sourceArtifactHashes": {
                key: stable_digest(artifacts[key]) for key in ("landAgentReview", "developerFeasibility", "feasibility", "pfStructure", "marketEvidenceReview", "marketabilityAnalysis")}},
            reconciliation)
-    call("RiskAssessmentEngine", "riskAssessment", "pf_credit", source,
-         lambda: orchestrator._assess_risk(deepcopy(source)))
+    call("RiskAssessmentEngine", "riskAssessment", "pf_credit", financial_source,
+         lambda: orchestrator._assess_risk(deepcopy(financial_source)))
     risk_inputs = deepcopy(artifacts)
-    call("RiskRegisterAgent", "riskRegister", "pf_credit", {"project": source, "artifacts": risk_inputs},
-         lambda: RiskRegisterAgent().build(deepcopy(source), deepcopy(risk_inputs)))
+    call("RiskRegisterAgent", "riskRegister", "pf_credit", {"project": financial_source, "artifacts": risk_inputs},
+         lambda: RiskRegisterAgent().build(deepcopy(financial_source), deepcopy(risk_inputs)))
     handoff("RiskRegisterAgent", "CreditReviewAgent", "riskRegister")
     credit_inputs = deepcopy(artifacts)
-    call("CreditReviewAgent", "creditReviewDecision", "pf_credit", {"project": source, "artifacts": credit_inputs},
-         lambda: CreditReviewAgent().decide(deepcopy(source), deepcopy(credit_inputs)))
+    call("CreditReviewAgent", "creditReviewDecision", "pf_credit", {"project": financial_source, "artifacts": credit_inputs},
+         lambda: CreditReviewAgent().decide(deepcopy(financial_source), deepcopy(credit_inputs)))
     covenant_asset_type = _resolve_asset_type(source)
     covenant_policy = safe_options.get("covenantPolicy")
     covenant_policy = deepcopy(covenant_policy) if isinstance(covenant_policy, dict) else None
     covenant_inputs = {
         "analysis": developer, "asset_type": covenant_asset_type,
-        "pf_structure": source.get("pf_structure") or [], "policy": covenant_policy,
+        "pf_structure": financial_source.get("pf_structure") or [], "policy": covenant_policy,
         "project_name": (source.get("project") or {}).get("name"),
     }
 
@@ -687,6 +702,7 @@ def recompute_consensus_cycle(
     } for pod, keys in pod_artifacts.items()}
     return {
         "artifacts": artifacts, "reconciliation": reconciliation,
+        "financialProjection": financial_projection,
         "executions": executions, "handoffs": handoffs, "podCoverage": coverage,
         "agentRuntimeExecutions": cycle_run["agentRuntimeExecutions"],
         "stepOutputs": {step["key"]: deepcopy(step["output"]) for step in cycle_run["steps"]},

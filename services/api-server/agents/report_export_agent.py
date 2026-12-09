@@ -557,6 +557,12 @@ class ReportExportAgent:
             pdf = pdf.replace(source, target, 1)
         return pdf
 
+    def _docx_display_note(self, report: dict) -> str:
+        if report.get("schemaVersion") == "realytics-developer-business-plan-v1":
+            from use_cases.developer_business_plan import PLAN_NOTICE
+            return PLAN_NOTICE
+        return self.DISPLAY_NOTE
+
     def _render_docx(self, report_record: Dict[str, Any]) -> bytes:
         report = report_record.get("report") or {}
         sections = self._report_sections(report)
@@ -564,7 +570,7 @@ class ReportExportAgent:
             paragraphs = [(str(report_record.get("title") or report.get("title") or "PF 검토 보고서"), "Title"),
                           (f"보고서 번호: {report_record.get('report_id', '')}", "Normal"),
                           (f"버전: {report_record.get('version', '')}", "Normal"),
-                          (self.DISPLAY_NOTE, "Normal"), ("목차", "Heading1")]
+                          (self._docx_display_note(report), "Normal"), ("목차", "Heading1")]
             paragraphs.extend((f"{meta.get('index', '')}. {meta.get('title', '')}", "Normal") for meta, _ in sections)
             blocks = [self._docx_paragraph(line, style) for line, style in paragraphs]
             blocks.append('<w:p><w:r><w:br w:type="page"/></w:r></w:p>')

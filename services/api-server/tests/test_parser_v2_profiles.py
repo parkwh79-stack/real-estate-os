@@ -54,7 +54,7 @@ def test_project_profile_is_versioned_immutable_and_resolves_execution_plan():
     assert len(first["executionPlan"]["stages"]) == 3
     assert len(list_project_parsing_profiles("project-1", "tenant-1", list_fn=memory.list)) == 1
     loaded = get_project_parsing_profile(
-        "project-1", "tenant-1", "realytics.intake_core", "1.0.0", list_fn=memory.list
+        "project-1", "tenant-1", "realytics.intake_core", "1.1.0", list_fn=memory.list
     )
     assert loaded.project_id == "project-1"
 

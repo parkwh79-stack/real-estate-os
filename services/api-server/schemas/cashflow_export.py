@@ -15,7 +15,7 @@ CASHFLOW_EXPORT_ENGINE_KEYS = (
     "unsold_ltv",
     "discount_stress",
 )
-CashflowExportScope = Literal["full", "monthly_cashflow"]
+CashflowExportScope = Literal["full", "monthly_cashflow", "editable_cashflow"]
 XLSX_MEDIA_TYPE = (
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 )
@@ -80,8 +80,8 @@ class CashflowExportCompletionRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_calculation_run_set(self):
-        if self.export_scope == "monthly_cashflow" and self.export_purpose != "draft":
-            raise ValueError("monthly_cashflow is available only for draft exports")
+        if self.export_scope != "full" and self.export_purpose != "draft":
+            raise ValueError("Cash flow review scopes are available only for draft exports")
         engines = CASHFLOW_EXPORT_ENGINE_KEYS if self.export_scope == "full" else CASHFLOW_EXPORT_ENGINE_KEYS[:1]
         expected = set(engines)
         actual = set(self.calculation_run_ids)

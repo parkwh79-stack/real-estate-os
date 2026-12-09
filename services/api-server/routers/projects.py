@@ -52,7 +52,7 @@ from use_cases.land_legal_preview import (
     compact_review_hash,
     manual_pnu_preview_project,
     parcel_preview_batch,
-    with_mined_representative_address,
+    with_mined_parcel_candidates,
 )
 from datetime import date, datetime, timezone
 import base64
@@ -96,6 +96,7 @@ from use_cases.pf_structure import build_pf_structure_input, execute_pf_structur
 from schemas.credit_enhancement import CreditEnhancementRequest
 from agents.credit_enhancement_agent import CreditEnhancementAgent
 from schemas.cash_sweep import CashSweepRequest
+from use_cases.cashflow_editable_export import editable_cashflow_inputs
 from schemas.cashflow_export import (
     CASHFLOW_EXPORT_ENGINE_KEYS,
     CashflowExportCompletionRequest,
@@ -219,7 +220,9 @@ from use_cases.covenant_eod import evaluate_covenant_eod_use_case
 from use_cases.product_planning import compare_product_planning_use_case
 from use_cases.market_product_depth import analyze_market_product_depth_use_case
 from use_cases.reanalyze_on_evidence import reanalyze_after_evidence_use_case
-from use_cases.feasibility_input_builder import build_feasibility_input_draft, canonical_product_mix_to_runtime
+from use_cases.feasibility_input_builder import (
+    approved_feasibility_study, build_feasibility_input_draft, canonical_product_mix_to_runtime,
+)
 from use_cases.evidence_review import list_market_evidence_use_case, review_market_evidence_use_case
 from use_cases.excel_workbook_learning import learn_excel_workbook_mapping_use_case
 from agents.land_ledger_agent import LAND_LEDGER_AGENT_VERSION, LandLedgerParseError
@@ -854,6 +857,7 @@ _SERVER_MANAGED_PROJECT_AUTHORITY_FIELDS = frozenset(
         "legal_review",
         "permitReview",
         "permit_review",
+        "developerBusinessPlan",
     }
 )
 
@@ -2254,6 +2258,116 @@ def update_project(project_id: str, project_data: Dict[str, Any], request: Reque
         raise HTTPException(status_code=404, detail="Project not found")
     return project
 
+@router.get("/{project_id}/developer-business-plan")
+def get_developer_business_plan(project_id: str, request: Request, response: Response):
+    from use_cases.developer_business_plan import FINANCIAL_FIELDS, PLAN_NOTICE, SECTIONS, developer_plan_calculation
+
+    authorize_request(request, "project:read")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    tenant = tenant_id_from_request(request)
+    if storage_backend() in {"postgres", "postgresql"} and not tenant:
+        raise HTTPException(401, "작업공간 로그인이 필요합니다.")
+    try:
+        runs = list_calculation_run_records(project_id, tenant_id=tenant, engine_key="cash_flow_engine", limit=20)
+    except CalculationRunRepositoryError as exc:
+        raise HTTPException(503, "사업수지 계산 기록을 조회하지 못했습니다.") from exc
+    draft = project.get("developerBusinessPlan")
+    response.headers["Cache-Control"] = "private, no-store"
+    return {
+        "draft": draft,
+        "defaultTitle": f"{_project_display_name(project_id, project)} 사업계획서"[:160],
+        "sections": SECTIONS,
+        "financialFields": FINANCIAL_FIELDS,
+        "notice": PLAN_NOTICE,
+        "calculationChoices": [choice for run in runs if (choice := developer_plan_calculation(run)) is not None],
+        "archiveChoices": _project_review_archive_options(project_id, project),
+    }
+
+
+@router.post("/{project_id}/public-policy/scenarios/preview")
+def preview_public_policy_scenarios(project_id: str, request: Request, response: Response, payload: dict):
+    from use_cases.public_policy_scenarios import PolicyComparisonRequest, compare_public_policy_scenarios
+
+    authorize_request(request, "project:read")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    try:
+        review = PolicyComparisonRequest.model_validate(payload)
+    except ValueError as exc:
+        raise HTTPException(422, "정책 대안의 금액, 납부 위치와 보관 자료를 확인하세요.") from exc
+    run = _scoped_calculation_run(project_id, request, review.calculationBasis.calculationRunId)
+    if not run:
+        raise HTTPException(404, "이 프로젝트의 계산을 찾을 수 없습니다.")
+    sources = _project_archive_sources(project_id, project, {row.archiveId for row in review.scenarios})
+    try:
+        result = compare_public_policy_scenarios(review, run, sources)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    response.headers["Cache-Control"] = "private, no-store"
+    return result
+
+
+@router.put("/{project_id}/developer-business-plan")
+def save_developer_business_plan(project_id: str, request: Request, response: Response, payload: dict):
+    from use_cases.developer_business_plan import DeveloperPlanEdit, build_developer_plan, developer_plan_calculation
+
+    authorize_request(request, "project:write")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    current = project.get("developerBusinessPlan") or {}
+    try:
+        edit = DeveloperPlanEdit.model_validate(payload)
+    except ValueError as exc:
+        raise HTTPException(422, "사업계획서 제목, 항목과 선택한 계산을 확인하세요.") from exc
+    if edit.expectedRevisionHash != current.get("revisionHash"):
+        raise HTTPException(409, "다른 곳에서 사업계획서를 변경했습니다. 최신 내용을 다시 여세요.")
+    calculation = None
+    if edit.calculationBasis:
+        run = _scoped_calculation_run(project_id, request, edit.calculationBasis.calculationRunId)
+        if not run or not (calculation := developer_plan_calculation(run)):
+            raise HTTPException(409, "이 프로젝트에서 연결할 수 있는 계산을 확인하지 못했습니다.")
+    try:
+        draft = build_developer_plan(edit, calculation, int(current.get("revision", 0)) + 1)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    repository = project_repository(request)
+    try:
+        patch = {"developerBusinessPlan": draft}
+        if storage_backend() in {"postgres", "postgresql"}:
+            updated = repository.update(project_id, patch,
+                                        expected_state_version=(project.get("_meta") or {}).get("stateVersion"))
+        else:
+            updated = repository.update(project_id, patch)
+    except ProjectVersionConflict as exc:
+        raise HTTPException(409, "저장 중에 프로젝트가 변경되었습니다. 최신 내용을 다시 여세요.") from exc
+    if not updated:
+        raise HTTPException(404, "프로젝트를 찾을 수 없습니다.")
+    response.headers["Cache-Control"] = "private, no-store"
+    return updated["developerBusinessPlan"]
+
+
+@router.get("/{project_id}/developer-business-plan/docx")
+def download_developer_business_plan(project_id: str, request: Request,
+                                     revision_hash: str = Query(pattern=r"^[0-9a-f]{64}$")):
+    from use_cases.developer_business_plan import developer_plan_export_record
+
+    authorize_request(request, "project:read")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    draft = project.get("developerBusinessPlan")
+    if not draft:
+        raise HTTPException(404, "내려받기 전에 사업계획서를 저장하세요.")
+    if draft["revisionHash"] != revision_hash:
+        raise HTTPException(409, "사업계획서가 변경되었습니다. 최신 내용을 다시 여세요.")
+    export = ReportExportAgent().export(developer_plan_export_record(project_id, draft), "docx")
+    return Response(
+        content=base64.b64decode(export["content"]), media_type=export["content_type"],
+        headers={"Content-Disposition": f'attachment; filename="developer-business-plan-v{draft["revision"]}.docx"',
+                 "Cache-Control": "private, no-store"},
+    )
+
+
 @router.delete("/{project_id}")
 def delete_project(project_id: str, request: Request):
     authorize_request(request, "project:write")
@@ -2966,6 +3080,8 @@ def validate_archived_feasibility_workbook(project_id: str, request: Request, re
     if result["feasibilityStudyV2Draft"] is None or validation.get("status") not in {"passed", "needs_review"}:
         raise HTTPException(status_code=422, detail={
             "error": "archived_workbook_not_review_ready", "validationStatus": validation.get("status"),
+            "formulaIntegrity": validation.get("formulaIntegrity"),
+            "diagnostics": validation.get("diagnostics", []),
         })
     # The validator only owns these metadata fields. Archive bytes, storage
     # binding and other documents are retained as originally registered.
@@ -3663,7 +3779,9 @@ def get_project_calculation_run(
 def get_project_statutory_cost_review(project_id: str, request: Request, response: Response,
                                       base_run_id: str | None = Query(default=None, min_length=1, max_length=200)):
     from use_cases.statutory_cost_review import build_statutory_cost_review
-    from use_cases.statutory_cost_selection import replaceable_school_site_charge, statutory_cost_calendar_base_month
+    from use_cases.statutory_cost_selection import (
+        replaceable_school_site_charge, replaceable_statutory_costs, statutory_cost_calendar_base_month,
+    )
 
     authorize_request(request, "project:read")
     project = authoritative_project(project_id, request)
@@ -3686,13 +3804,31 @@ def get_project_statutory_cost_review(project_id: str, request: Request, respons
             "financialInputHash": run["financialInputHash"],
             "createdAt": run.get("createdAt"),
             "totalProjectCost": run["inputSnapshot"]["sourcesAndUses"]["cost"].get("totalProjectCost"),
+            "sourceBasis": (run.get("resultSnapshot") or {}).get("sourceBasis"),
             "lastMonthIndex": len((run.get("resultSnapshot") or {}).get("monthlyCashFlow") or []) - 1,
             "calendarBaseMonth": statutory_cost_calendar_base_month(run["inputSnapshot"]),
             "replaceableSchoolSiteCharge": replaceable_school_site_charge(
                 run["inputSnapshot"], len((run.get("resultSnapshot") or {}).get("monthlyCashFlow") or []) - 1,
             ),
+            "replaceableCosts": replaceable_statutory_costs(
+                run["inputSnapshot"], len((run.get("resultSnapshot") or {}).get("monthlyCashFlow") or []) - 1,
+            ),
         } for run in runs if reviewable_statutory_basis(run)],
     }
+
+
+@router.get("/{project_id}/statutory-cost-review/law-basis")
+def get_project_statutory_cost_law_basis(project_id: str, request: Request, response: Response,
+                                         cost_key: str, as_of: date):
+    from use_cases.statutory_cost_review import STATUTORY_COST_CATALOG, statutory_cost_law_preview
+
+    authorize_request(request, "project:read")
+    project = authoritative_project(project_id, request)
+    enforce_project_tenant_scope(request, project)
+    if cost_key not in STATUTORY_COST_CATALOG:
+        raise HTTPException(status_code=422, detail="검토할 법정 비용을 선택하세요.")
+    response.headers["Cache-Control"] = "private, no-store"
+    return statutory_cost_law_preview(cost_key, as_of)
 
 
 def _project_review_archive_options(project_id: str, project: dict) -> list[dict]:
@@ -4144,8 +4280,9 @@ def _cashflow_export_runs(
     if scope == "full":
         selection = _cashflow_export_selection(project_id, request, anchor_calculation_run_id=anchor_id)
         return _require_complete_cashflow_export_lineage(selection)
+    scope_key = "monthly" if scope == "monthly_cashflow" else "editable"
     if purpose != "draft" or not anchor_id:
-        raise HTTPException(status_code=422, detail={"error": "cashflow_monthly_draft_requires_explicit_run"})
+        raise HTTPException(status_code=422, detail={"error": f"cashflow_{scope_key}_draft_requires_explicit_run"})
 
     from core.cash_flow_periods import is_source_sequence
     from use_cases.cash_flow_comparison import run_issues
@@ -4158,6 +4295,7 @@ def _cashflow_export_runs(
         inputs, result = anchor["inputSnapshot"], anchor["resultSnapshot"]
         if not (anchor.get("financialInputHash") or inputs.get("financialInputHash")):
             issues.append("financial_input_hash_missing")
+    if not issues and scope == "monthly_cashflow":
         if (is_source_sequence(inputs) or is_source_sequence(result)
                 or result.get("sourceBasis") == "captured_workbook_cash_flow"):
             issues.append("monthly_period_unconfirmed")
@@ -4176,10 +4314,15 @@ def _cashflow_export_runs(
                     break
             if "monthly_cash_flow_values_missing" in issues:
                 break
+    if not issues and scope == "editable_cashflow":
+        try:
+            editable_cashflow_inputs(anchor)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+            issues.append(str(exc) if isinstance(exc, ValueError) else "editable_cashflow_values_missing")
     if issues:
         raise HTTPException(
             status_code=409,
-            detail={"error": "cashflow_monthly_draft_unavailable", "issues": issues},
+            detail={"error": f"cashflow_{scope_key}_draft_unavailable", "issues": issues},
         )
     return anchor, {"cash_flow_engine": anchor}
 
@@ -4200,6 +4343,29 @@ def _cashflow_export_policy(project_id: str, request: Request, runs: Dict[str, A
     if not policy["downloadEligible"]:
         raise HTTPException(status_code=409, detail={"error": "cashflow_approved_export_not_ready", **policy})
     return policy
+
+
+@router.get("/{project_id}/cashflow-export-eligibility")
+def get_project_cashflow_export_eligibility(
+    project_id: str,
+    request: Request,
+    response: Response,
+    anchor_calculation_run_id: str = Query(..., alias="anchorCalculationRunId", min_length=1, max_length=200, pattern=r"\S"),
+):
+    project = authoritative_project(project_id, request)
+    authorize_request(request, "report:export")
+    enforce_project_tenant_scope(request, project)
+    scopes = {}
+    for scope in ("full", "monthly_cashflow", "editable_cashflow"):
+        try:
+            _cashflow_export_runs(project_id, request, scope=scope, purpose="draft", anchor_id=anchor_calculation_run_id)
+            scopes[scope] = {"available": True}
+        except HTTPException as exc:
+            if exc.status_code not in (404, 409) or not isinstance(exc.detail, dict):
+                raise
+            scopes[scope] = {"available": False, **exc.detail}
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"anchorCalculationRunId": anchor_calculation_run_id, "scopes": scopes}
 
 
 @router.get("/{project_id}/cashflow-export-package")
@@ -4248,6 +4414,7 @@ def get_project_cashflow_export_package(
         "missingEngineKeys": [],
         "ineligibleEngineKeys": [],
         "runs": runs_by_engine,
+        **({"editableInputs": editable_cashflow_inputs(anchor)} if scope == "editable_cashflow" else {}),
     }
 
 
@@ -4714,7 +4881,7 @@ def build_project_feasibility_input(project_id: str, request: Request, input_dat
         # workbook (feasibilityStudyV2) so the feasibility engine + Pod AI review see the
         # GFA/product mix (otherwise architecturalProgram.grossFloorAreaSqm stays 0 and
         # the pod flags "건축 프로그램 누락" even though the workbook has it).
-        v2 = project.get("feasibilityStudyV2") or project.get("canonicalFeasibilityStudyV2") or {}
+        v2 = approved_feasibility_study(project)
         if isinstance(v2, dict):
             program = v2.get("program") or {}
             gfa_node = program.get("gross_floor_area_sqm") if isinstance(program, dict) else None
@@ -4791,6 +4958,18 @@ def _save_project_cash_flow(project_id: str, request: Request, request_data: Dic
     digest = financial_input_hash(request_data)
     run = _persist_calculation_run(project_id, engine_key="cash_flow_engine", result=result,
                                   input_data={**request_data, "financialInputHash": digest}, effective_input_captured=True)
+    captured_statutory = (request_data.get("statutoryCostSelection") or {}).get("capturedWorkbookOverlay")
+    captured_sale = (request_data.get("approvedSalePriceSelection") or {}).get("capturedWorkbookOverlay")
+    if captured_statutory or captured_sale:
+        record_sensitive_project_event(
+            request, event_type="captured_cash_flow_review_calculated", project_id=project_id,
+            metadata={"calculationRunId": run["calculationRunId"], "financialInputHash": digest},
+        )
+        return {**result, "calculationRunId": run["calculationRunId"], "financialInputHash": digest,
+                "dependentExecutionStatus": "partial",
+                "dependentFailures": [{"engines": ["waterfall", "tranche_recovery", "unsold_ltv", "discount_stress"],
+                    "status": "not_supported", "reason": "source_workbook_financing_unchanged"}],
+                "calculationRunIds": {"cash_flow_engine": run["calculationRunId"]}}
     if request_data.get("monthlyFinancing") is not None:
         # Existing dependent engines use a different one-shot interest/claim
         # convention. Do not attach them to a monthly-debt scenario as if equal.
@@ -5478,7 +5657,7 @@ def _preview_land_legal(
             raise HTTPException(status_code=400, detail="직접 입력한 PNU 목록 전체를 다시 확인하세요.")
         project = _manual_pnu_project(project_id, batch_inputs["pnus"])
     else:
-        project = with_mined_representative_address(project_id, project)
+        project = with_mined_parcel_candidates(project_id, project)
     try:
         batch = parcel_preview_batch(project_id, project, batch_inputs)
     except StaleParcelPreview as exc:
@@ -5526,7 +5705,7 @@ def preview_project_parcel_map(project_id: str, request: Request, response: Resp
     if manual:
         project = _manual_pnu_project(project_id, input_data["pnus"])
     else:
-        project = with_mined_representative_address(project_id, project)
+        project = with_mined_parcel_candidates(project_id, project)
     try:
         batch = parcel_preview_batch(project_id, project, {
             "parcelRevision": input_data.get("parcelRevision"),
@@ -5554,13 +5733,21 @@ def preview_project_parcel_map(project_id: str, request: Request, response: Resp
     if not pnu or pnu != input_data.get("pnu"):
         raise HTTPException(status_code=409, detail="확인한 PNU가 현재 필지와 일치하지 않습니다.")
 
-    geometry, _ = fetch_parcel_geometry_by_pnu(pnu, timeout=4.0)
+    geometry, diagnostic = fetch_parcel_geometry_by_pnu(pnu, timeout=4.0)
     response.headers["Cache-Control"] = "private, no-store"
-    return build_project_map_intelligence({}, parcels=[{
+    result = build_project_map_intelligence({}, parcels=[{
         "pnu": pnu,
         "addressFragment": row.get("addressFragment") or row.get("normalizedLotNumber") or row.get("lotNumber"),
         "geometry": geometry,
     }])
+    boundary_status = (
+        "confirmed" if (result.get("parcelGeoJson") or {}).get("features")
+        else "provider_unavailable" if diagnostic.get("status") in {"skipped", "error"}
+        else "boundary_unconfirmed"
+    )
+    return {**result, "parcelBoundary": {
+        "status": boundary_status, "pnu": pnu, "provider": "VWorld",
+    }}
 
 
 @router.post("/{project_id}/legal-pod/preview-summary")
@@ -6566,14 +6753,47 @@ def _formal_pf_project_source(
     authoritative_source: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Freeze the normalized, server-owned project basis for a persisted PF run."""
-    if storage_backend() in {"postgres", "postgresql"}:
+    from pydantic import ValidationError
+    from use_cases.formal_pf_cash_flow import FORMAL_PF_CASH_FLOW_BASIS_KEY, freeze_formal_cash_flow_basis
+
+    selection = input_data.get("cashFlowBasis")
+    normalized_storage = storage_backend() in {"postgres", "postgresql"}
+    if normalized_storage or selection is not None:
         if input_data.get("project_data") not in (None, {}):
             raise HTTPException(status_code=422, detail={
                 "error": "formal_pf_requires_saved_project",
                 "message": "정식 PF 심사는 서버에 저장된 프로젝트 입력으로 실행합니다. 검토 화면에서 입력을 저장한 뒤 다시 실행하세요.",
             })
         input_data = {}
-    return _hydrated_project_source(project_id, input_data, authoritative_source)
+    source = _hydrated_project_source(project_id, input_data, authoritative_source)
+    if FORMAL_PF_CASH_FLOW_BASIS_KEY in source:
+        source = {key: value for key, value in source.items() if key != FORMAL_PF_CASH_FLOW_BASIS_KEY}
+    if selection is None:
+        return source
+    try:
+        basis = ReportCashFlowBasis.model_validate(selection).model_dump()
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="선택한 기준 계산 ID와 입력·결과 검증값을 확인하세요.") from exc
+    scope = current_project_scope()
+    tenant_id = (scope.tenant_id if scope is not None else _project_tenant_id(project_id)) if normalized_storage else None
+    try:
+        if normalized_storage and not tenant_id:
+            raise HTTPException(status_code=401, detail={"error": "tenant_required"})
+        rows = list_calculation_run_records(
+            project_id, tenant_id=tenant_id, calculation_run_id=basis["calculationRunId"], limit=1,
+        )
+        if not rows:
+            raise LookupError("선택한 현금흐름 계산을 찾을 수 없습니다.")
+        frozen = freeze_formal_cash_flow_basis(
+            source, rows[0], basis, project_id=project_id, tenant_id=tenant_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CalculationRunRepositoryError as exc:
+        raise HTTPException(status_code=503, detail={"error": "calculation_run_authority_unavailable"}) from exc
+    return {**source, FORMAL_PF_CASH_FLOW_BASIS_KEY: frozen}
 
 
 def _formal_pf_route_options(
@@ -7864,7 +8084,9 @@ def run_chief_deal_pod(project_id: str, request: Request, input_data: Dict[str, 
         if isinstance(e, PodUpstreamArtifactError):
             raise HTTPException(status_code=409, detail={
                 "error": "pod_upstream_artifact_unverified",
-                "message": "선행 검토에 연결된 계산을 확인하지 못했습니다. 해당 검토를 다시 실행해 주세요.",
+                "message": ("사업수지 입력이 선행 검토 이후 변경되었습니다. 표시된 선행 검토를 다시 실행한 뒤 PF 검토를 실행하세요."
+                            if e.reason == "upstream_business_inputs_changed"
+                            else "선행 검토에 연결된 계산을 확인하지 못했습니다. 해당 검토를 다시 실행해 주세요."),
                 "podKey": pod_key,
                 "dependencies": [{"podKey": e.dependency_pod_key, "status": "needs_recalculation"}],
                 "upstreamReason": e.reason,
@@ -8614,6 +8836,24 @@ def run_orchestration_workflow(
     return run
 
 
+@router.get("/{project_id}/orchestrations/pf-review/cash-flow-bases")
+def list_formal_pf_cash_flow_bases(project_id: str, request: Request, response: Response):
+    from use_cases.formal_pf_cash_flow import approved_cash_flow_basis, cash_flow_choice
+
+    project = authoritative_project(project_id, request)
+    authorize_request(request, "project:read")
+    enforce_project_tenant_scope(request, project)
+    try:
+        rows = list_calculation_run_records(
+            project_id, tenant_id=tenant_id_from_request(request), engine_key="cash_flow_engine", limit=50,
+        )
+    except CalculationRunRepositoryError as exc:
+        raise HTTPException(status_code=503, detail={"error": "calculation_run_authority_unavailable"}) from exc
+    approved = approved_cash_flow_basis(project)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"choices": [cash_flow_choice(row, approved) for row in rows]}
+
+
 @router.post("/{project_id}/orchestrations/pf-review")
 def start_pf_review_orchestration(
     project_id: str,
@@ -9067,6 +9307,21 @@ def approve_project_orchestration(
         check_report_run_lineage(saved, run)
         if saved.get("status") == "published":
             raise ReportPublicationConflict("이미 발행된 보고서는 승인 기록을 다시 작성할 수 없습니다.")
+        selected_basis = (run.get("artifacts") or {}).get("formalCashFlowBasis")
+        if selected_basis:
+            from use_cases.formal_pf_cash_flow import freeze_formal_cash_flow_basis
+
+            record = _scoped_calculation_run(project_id, request, selected_basis["calculationRunId"])
+            if record is None:
+                raise ReportPublicationConflict("연결한 현금흐름 계산을 찾을 수 없습니다. 새 기준으로 PF 심사를 다시 실행하세요.")
+            selection = {key: selected_basis[key] for key in ("calculationRunId", "inputHash", "resultHash")}
+            current_basis = freeze_formal_cash_flow_basis(
+                project, record, selection, project_id=project_id, tenant_id=(
+                    tenant_id_from_request(request) if storage_backend() in {"postgres", "postgresql"} else None
+                ),
+            )
+            if current_basis != selected_basis:
+                raise ReportPublicationConflict("사업수지의 승인 기준이 변경됐습니다. PF 심사를 다시 실행하세요.")
         proof = publication_pdf_proof(report_repo, _report_pdf_references(), _publication_pdf_tenant(request), saved)
         if not is_explicit_human_principal(authorization):
             raise HTTPException(status_code=403, detail={"error": "human_reviewer_required"})

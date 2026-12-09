@@ -43,7 +43,7 @@ export type SavedMarketAssumption = MarketPreview & {
   changeKrw: number;
   collections: CollectionMonth[];
 };
-type BasisRun = { calculationRunId: string; financialInputHash: string; baseMonth: string; lastMonthIndex: number; products: ApprovedProduct[] };
+type BasisRun = { calculationRunId: string; basisKind?: "captured_workbook"; financialInputHash: string; baseMonth: string; lastMonthIndex: number; products: ApprovedProduct[] };
 
 const FIELD = "w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900";
 const BUTTON = "rounded-lg bg-blue-700 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-50";
@@ -121,7 +121,9 @@ export function MarketSaleAssumptionReview({ projectId, cashflow, onSaved }: {
     const controller = new AbortController();
     void fetch(endpoint + "/approved-sale-price-adoption", { headers: authHeaders("web"), signal: controller.signal, cache: "no-store" })
       .then((response) => readResponse(response, "기준 계산을 불러오지 못했습니다."))
-      .then((body) => { if (!controller.signal.aborted) setBasisRuns(body.basisRuns); })
+      .then((body: { basisRuns: BasisRun[] }) => {
+        if (!controller.signal.aborted) setBasisRuns(body.basisRuns.filter((basis) => basis.basisKind !== "captured_workbook"));
+      })
       .catch(() => { if (!controller.signal.aborted) setBasisLoadFailed(true); });
     return () => controller.abort();
   }, [endpoint, opened]);

@@ -36,6 +36,10 @@ test("보관 도면으로 구성한 면적을 같은 저장 현금흐름에서 �
     } else if (url.pathname.endsWith("/cash-flow/run")) {
       calculated = true;
       body = { calculationRunId: runId };
+    } else if (url.pathname.endsWith("/cashflow-export-eligibility")) {
+      body = { anchorCalculationRunId: url.searchParams.get("anchorCalculationRunId"), scopes: {
+        full: { available: true }, monthly_cashflow: { available: true }, editable_cashflow: { available: true },
+      } };
     } else if (url.pathname.endsWith("/calculation-runs")) {
       body = { records: calculated && url.searchParams.get("engine_key") === "cash_flow_engine" ? [{
         calculationRunId: runId, engineKey: "cash_flow_engine", inputSnapshot: { programAreaBasis: areaBasis, programRevenueBasis: revenueBasis },
@@ -63,5 +67,5 @@ test("보관 도면으로 구성한 면적을 같은 저장 현금흐름에서 �
   const product = page.getByRole("row", { name: /84㎡ 일반분양/ });
   await expect(product).toContainText("3,000,000,000");
   await expect(product.getByRole("cell", { name: "31", exact: true })).toBeVisible();
-  await expect(page.getByRole("link", { name: "수식 Excel 다운로드" })).toHaveAttribute("href", "/api/projects/" + projectId + "/cashflow/export?anchorCalculationRunId=" + runId);
+  await expect(page.getByRole("link", { name: "전체 PF 계산서 Excel" })).toHaveAttribute("href", "/api/projects/" + projectId + "/cashflow/export?anchorCalculationRunId=" + runId);
 });

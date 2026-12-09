@@ -363,6 +363,11 @@ def test_formal_consensus_keeps_candidate_cycles_out_of_authoritative_report(mon
     assert run["status"] != "failed", run["errors"]
     assert source == original
     assert len(run["steps"]) == len(PF_REVIEW_STEPS) == 27
+    assert run["artifacts"]["formalCashFlowBasisRequired"] is True
+    assert run["artifacts"]["phase11Report"]["report"]["qualityChecks"]["formalCashFlowBasisVerified"] is False
+    assert "FORMAL_CASH_FLOW_BASIS_BOUND" in {
+        item["code"] for item in run["artifacts"]["approvalReadinessGate"]["blockers"]
+    }
     consensus = run["artifacts"]["consensusResolution"]
     candidate = consensus["candidateReview"]
     assert candidate["analysisOnly"] is True

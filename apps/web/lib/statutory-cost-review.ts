@@ -9,13 +9,20 @@ export type StatutoryAmountKind = keyof typeof STATUTORY_AMOUNT_KIND;
 export type StatutoryCostInclusion = keyof typeof STATUTORY_COST_INCLUSION;
 
 export type StatutoryNoticeDates = { issuedOn: string; dueOn: string };
+export type StatutoryNoticeSchedule = {
+  issuedOn: string;
+  calendarBaseMonth: string;
+  installments: Array<{ amountKrw: number; dueOn: string; paymentMonthIndex: number; sourceLocator: CostSource }>;
+};
 type NoticeTiming = {
   noticeDates?: StatutoryNoticeDates;
+  noticeSchedule?: StatutoryNoticeSchedule;
   noticeCashFlowTiming?: { calendarBaseMonth: string; paymentMonthIndex: number };
 };
 
 type CostSource = { archiveId: string; fileName: string; location: string };
 export type ReplaceableSchoolSiteCharge = { previousAmountKrw: number; previousMonthIndex: number; sourceLocator?: CostSource };
+export type ReplaceableCostRow = ReplaceableSchoolSiteCharge & { sourceRowIndex: number };
 type CostAdoption = NoticeTiming & {
   amountKind: StatutoryAmountKind | null;
   amountKrw: number | null;
@@ -33,7 +40,13 @@ export type SavedStatutoryCostItem = CostAdoption & {
   key: string;
   label: string;
   reason: string;
-  replacement?: ReplaceableSchoolSiteCharge & { deltaKrw: number };
+  replacement?: {
+    previousAmountKrw: number;
+    previousMonthIndex?: number;
+    previousRows?: ReplaceableCostRow[];
+    sourceLocator?: CostSource;
+    deltaKrw: number;
+  };
   legalBasis?: SchoolSiteLawBasis;
   amountRecords?: Partial<Record<StatutoryAmountKind, AmountRecord>>;
   previousAdoption?: CostAdoption;
@@ -47,4 +60,5 @@ export type SavedStatutoryCostSelection = {
   additionalCostKrw: number;
   replacementDifferenceKrw?: number;
   netChangeKrw?: number;
+  capturedWorkbookOverlay?: { sourceFileHash: string; netChangeKrw: number };
 };

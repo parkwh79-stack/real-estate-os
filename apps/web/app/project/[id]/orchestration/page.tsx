@@ -30,6 +30,15 @@ import { isWorkflowTrack } from "../../../../lib/workflow-track";
 import { projectWorkspaceHref } from "../../../../lib/project-navigation";
 import { publicationRequestError } from "../report/publication-pdf";
 
+interface FormalCashFlowChoice {
+  calculationRunId: string;
+  createdAt: string | null;
+  eligible: boolean;
+  issue: string | null;
+  inputHash: string | null;
+  resultHash: string | null;
+}
+
 interface RunSummary {
   run_id: string;
   workflow: string;
@@ -521,6 +530,7 @@ interface OrchestrationRun extends RunSummary {
   agentProgress?: Record<string, AgentProgress>;
   handoffs?: AgentHandoff[];
   artifacts: {
+    formalCashFlowBasis?: { calculationRunId: string; sourceSnapshotId: string };
     developerFeasibility?: {
       summary: string;
       developerReturns: {
@@ -955,6 +965,10 @@ function ProjectOrchestrationPage({ projectId, requestedRunId, track }: {
   const [restructuringCures, setRestructuringCures] = useState<RestructuringCureRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
+  const [cashFlowChoices, setCashFlowChoices] = useState<FormalCashFlowChoice[]>([]);
+  const [cashFlowChoiceId, setCashFlowChoiceId] = useState("");
+  const [cashFlowChoicesError, setCashFlowChoicesError] = useState<string | null>(null);
+  const [loadingCashFlowChoices, setLoadingCashFlowChoices] = useState(true);
   const [approving, setApproving] = useState(false);
   const [savingOutcome, setSavingOutcome] = useState(false);
   const [searchingSimilarCases, setSearchingSimilarCases] = useState(false);
@@ -1142,7 +1156,38 @@ function ProjectOrchestrationPage({ projectId, requestedRunId, track }: {
     };
   }, [loadRuns]);
 
+  const loadCashFlowChoices = useCallback(async (signal?: AbortSignal) => {
+    setLoadingCashFlowChoices(true);
+    setCashFlowChoicesError(null);
+    try {
+      const response = await fetch(
+        apiBase + "/projects/" + encodeURIComponent(projectId) + "/orchestrations/pf-review/cash-flow-bases",
+        { cache: "no-store", signal, headers: authHeaders("web") },
+      );
+      if (!response.ok) throw new Error(await publicationRequestError(response, "기준 계산 목록"));
+      const { choices } = await response.json() as { choices: FormalCashFlowChoice[] };
+      if (!signal?.aborted) setCashFlowChoices(choices);
+    } catch (err) {
+      if (!signal?.aborted) {
+        setCashFlowChoices([]);
+        setCashFlowChoicesError(err instanceof Error ? err.message : "기준 계산 목록을 확인하지 못했습니다.");
+      }
+    } finally {
+      if (!signal?.aborted) setLoadingCashFlowChoices(false);
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadCashFlowChoices(controller.signal);
+    return () => controller.abort();
+  }, [loadCashFlowChoices]);
+
+  const cashFlowChoice = cashFlowChoices.find((choice) => choice.calculationRunId === cashFlowChoiceId);
+  const selectionUnavailable = Boolean(cashFlowChoiceId && (!cashFlowChoice?.eligible || !cashFlowChoice.inputHash || !cashFlowChoice.resultHash));
+
   const startRun = async () => {
+    if (selectionUnavailable) return;
     setStarting(true);
     setError(null);
     setNotice(null);
@@ -1150,9 +1195,19 @@ function ProjectOrchestrationPage({ projectId, requestedRunId, track }: {
       const res = await fetch(`${apiBase}/projects/${projectId}/orchestrations/pf-review`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders("web") },
-        body: JSON.stringify({ options: { requested_by: currentSessionUserId("web") } }),
+        body: JSON.stringify({
+          options: { requested_by: currentSessionUserId("web") },
+          ...(cashFlowChoice ? { cashFlowBasis: {
+            calculationRunId: cashFlowChoice.calculationRunId,
+            inputHash: cashFlowChoice.inputHash,
+            resultHash: cashFlowChoice.resultHash,
+          } } : {}),
+        }),
       });
-      if (!res.ok) throw new Error("Unable to start PF review run.");
+      if (!res.ok) {
+        if (res.status === 409 && cashFlowChoice) void loadCashFlowChoices();
+        throw new Error(await publicationRequestError(res, "PF 심사 실행"));
+      }
       const run = (await res.json()) as OrchestrationRun;
       setSelectedRun(run);
       await loadMarketEvidence(run.run_id);
@@ -1612,7 +1667,7 @@ function ProjectOrchestrationPage({ projectId, requestedRunId, track }: {
           <button
             type="button"
             onClick={() => void startRun()}
-            disabled={starting}
+            disabled={starting || selectionUnavailable || Boolean(cashFlowChoiceId && loadingCashFlowChoices)}
             className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-slate-950 px-4 text-sm font-semibold text-white shadow-sm hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-white dark:text-slate-950"
           >
             {starting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
@@ -1620,6 +1675,42 @@ function ProjectOrchestrationPage({ projectId, requestedRunId, track }: {
           </button>
         </div>
       </div>
+
+      <section className="space-y-2 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900">
+        <label htmlFor="formal-pf-cash-flow" className="block text-sm font-semibold">PF 심사 기준 현금흐름</label>
+        <div className="flex flex-wrap gap-2">
+          <select id="formal-pf-cash-flow" value={cashFlowChoiceId}
+            aria-describedby="formal-pf-cash-flow-status"
+            onChange={(event) => setCashFlowChoiceId(event.target.value)}
+            disabled={starting || loadingCashFlowChoices}
+            className="min-h-10 min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-900">
+            <option value="">현재 저장 입력으로 초안 검토</option>
+            {selectionUnavailable && !cashFlowChoice ? <option value={cashFlowChoiceId} disabled>다시 선택이 필요한 계산</option> : null}
+            {cashFlowChoices.map((choice) => (
+              <option key={choice.calculationRunId} value={choice.calculationRunId} disabled={!choice.eligible}>
+                {choice.createdAt ? new Date(choice.createdAt).toLocaleString("ko-KR") : "저장 시각 미확인"} · {choice.calculationRunId.slice(0, 12)}
+                {choice.issue ? " · " + choice.issue : ""}
+              </option>
+            ))}
+          </select>
+          <button type="button" onClick={() => void loadCashFlowChoices()} disabled={starting || loadingCashFlowChoices}
+            className="min-h-10 rounded-lg border border-slate-200 px-3 text-sm font-medium dark:border-slate-700">
+            계산 목록 새로고침
+          </button>
+        </div>
+        <p id="formal-pf-cash-flow-status" className="text-sm text-slate-600 dark:text-slate-300" aria-live="polite">
+          {loadingCashFlowChoices ? "저장 계산을 확인하고 있습니다."
+            : cashFlowChoicesError ?? (selectionUnavailable ? cashFlowChoice?.issue ?? "기준 계산을 다시 선택하세요."
+              : cashFlowChoices.some((choice) => choice.eligible)
+                ? "승인된 사업수지의 달력 기준 실행을 선택할 수 있습니다."
+                : "선택 가능한 승인 계산이 없습니다. 초안을 검토한 뒤 기준 계산을 저장하면 정식 심사를 실행할 수 있습니다.")}
+        </p>
+        {selectedRun?.artifacts.formalCashFlowBasis ? (
+          <p className="break-all text-sm text-slate-600 dark:text-slate-300">
+            이 심사에 연결된 계산 {selectedRun.artifacts.formalCashFlowBasis.calculationRunId}
+          </p>
+        ) : null}
+      </section>
 
       <OrchestrationToolbar
         projectId={projectId}

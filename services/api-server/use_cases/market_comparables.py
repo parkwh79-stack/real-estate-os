@@ -1,16 +1,7 @@
 from __future__ import annotations
 
-"""Inject live 국토부 실거래가 into a PF review as Marketability comparables.
+"""Fetch public transaction references for display without modifying the project."""
 
-Gated by `REALYTICS_LIVE_MARKET_COMPARABLES` (off by default → tests/CI stay
-offline and deterministic; turn it on in a deployment env to auto-fetch). When
-enabled and a data.go.kr key is configured, the PF run pulls recent 실거래가 for
-the project's 법정동/asset type and adds them to `transactionComparables` so the
-Marketability Agent prices 분양가 적정성 / Exit 분양률 against actual closed
-transactions. Non-fabricating: no key / no LAWD_CD / no data → nothing injected.
-"""
-
-import os
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -45,11 +36,6 @@ ASSET_TYPE_MAP = {
     "land": "land",
     "토지": "land",
 }
-
-
-def live_market_comparables_enabled(environ: Optional[Dict[str, str]] = None) -> bool:
-    env = environ if environ is not None else os.environ
-    return str(env.get("REALYTICS_LIVE_MARKET_COMPARABLES", "")).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def derive_lawd_cd(project_data: Dict[str, Any]) -> Optional[str]:
@@ -128,19 +114,3 @@ def fetch_project_market_comparables(
         "count": len(records),
         "perMonth": per_month,
     }
-
-
-def inject_market_comparables(target: Dict[str, Any], records: List[Dict[str, Any]]) -> int:
-    """Append fetched comparables to `target['market']['transactionComparables']`.
-
-    MarketabilityAgent reads comparables from the nested `market` dict, so they
-    must be injected there (not at the top level)."""
-    if not records:
-        return 0
-    market = target.get("market")
-    if not isinstance(market, dict):
-        market = {}
-        target["market"] = market
-    existing = market.get("transactionComparables")
-    market["transactionComparables"] = ([*existing] if isinstance(existing, list) else []) + records
-    return len(records)

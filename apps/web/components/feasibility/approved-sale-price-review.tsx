@@ -11,6 +11,7 @@ type BasisRun = {
   createdAt: string;
   baseMonth: string;
   lastMonthIndex: number;
+  basisKind?: "captured_workbook";
   products: ApprovedProduct[];
 };
 type SelectionOptions = {
@@ -48,10 +49,15 @@ export function ApprovedPriceSummary({ selection, projectId }: {
   projectId: string; selection: SavedApprovedSalePriceSelection;
 }) {
   return <div className="space-y-2 rounded-lg border border-blue-100 bg-blue-50 p-3 text-sm text-slate-800">
-    <p className="font-semibold text-slate-950">전체 사업 매출 {won(selection.baselineTotalRevenueKrw)} → {won(selection.approvedScenarioTotalRevenueKrw)}</p>
+    <p className="font-semibold text-slate-950">{selection.basisKind === "captured_workbook" ? "영업 현금수입" : "전체 사업 매출"} {won(selection.baselineTotalRevenueKrw)} → {won(selection.approvedScenarioTotalRevenueKrw)}</p>
+    {selection.capturedWorkbookOverlay ? <>
+      <p>공동주택 수금 {won(selection.capturedWorkbookOverlay.baselineHousingReceiptsKrw)} → {won(selection.capturedWorkbookOverlay.reviewedHousingReceiptsKrw)}</p>
+      <p>확인한 공동주택 수금을 반영했습니다. 원본의 옵션·상가·공공 매각 수입과 금융 거래를 유지합니다.</p>
+    </> : null}
     <p>매출 차이 {won(selection.changeKrw)} · 월차 기준 {selection.baseMonth}</p>
     <ul className="space-y-2">{selection.products.map((row) => <li key={row.productId}>
       <p className="font-semibold">{row.housingType} · {row.unitCount.toLocaleString("ko-KR")}세대 × {won(row.approvedUnitPriceKrw)} = {won(row.approvedRevenueKrw)}</p>
+      {row.sourceHousingType ? <p>원본 주택형 {row.sourceHousingType}</p> : null}
       <p>분양가 <EvidenceRef projectId={projectId} source={row.priceSourceLocator} /></p>
       <p>수금계획 <EvidenceRef projectId={projectId} source={row.collectionSourceLocator} /></p>
       <ul className="mt-1 list-inside list-disc">{row.collections.map((month) => <li key={month.monthIndex}>
@@ -97,7 +103,7 @@ export function ApprovedSalePriceReview({ projectId, cashflow, onSaved }: {
       {saved ? <>
         <ApprovedPriceSummary selection={saved} projectId={projectId} />
         {cashflow?.runId ? <a className="inline-block text-sm font-semibold text-blue-700 underline" download
-          href={"/api/projects/" + encodeURIComponent(projectId) + "/cashflow/export?scope=monthly_cashflow&anchorCalculationRunId=" + encodeURIComponent(cashflow.runId)}>
+          href={"/api/projects/" + encodeURIComponent(projectId) + "/cashflow/export?scope=" + (saved.basisKind === "captured_workbook" ? "editable_cashflow" : "monthly_cashflow") + "&anchorCalculationRunId=" + encodeURIComponent(cashflow.runId)}>
           선택한 계산의 검토용 Excel
         </a> : null}
       </> : null}
@@ -119,7 +125,7 @@ export function ApprovedSalePriceReview({ projectId, cashflow, onSaved }: {
         <label className="block max-w-lg text-sm font-medium text-slate-800">분양가 반영 기준 계산
           <select className={FIELD} value={basis.calculationRunId} onChange={(event) => setBasisId(event.target.value)}>
             {bases.map((run) => <option key={run.calculationRunId} value={run.calculationRunId}>
-              {run.createdAt ? new Date(run.createdAt).toLocaleString("ko-KR") + " · " : ""}{run.products.length}개 주택형 · {run.calculationRunId.slice(-8)}
+              {run.createdAt ? new Date(run.createdAt).toLocaleString("ko-KR") + " · " : ""}{run.basisKind === "captured_workbook" ? "보관 원본 · " : ""}{run.products.length}개 주택형 · {run.calculationRunId.slice(-8)}
             </option>)}
           </select>
         </label>
@@ -188,6 +194,9 @@ function AdoptionForm({ endpoint, projectId, basis, documents, onSaved }: {
 
   return <form onSubmit={(event) => void submit(event)} onChange={() => { setPreview(undefined); setMessage(undefined); }} className="space-y-4">
     <p className="text-sm text-slate-600">공고 원본에 적힌 주택형·세대수·계약면적을 입력하면 기준 계산과 대조합니다. 월별 계약금·중도금·잔금의 합은 해당 주택형의 전체 승인 분양수입과 일치해야 합니다. M0는 {basis.baseMonth}입니다.</p>
+    {basis.basisKind === "captured_workbook" ? <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+      주택형마다 공고의 명칭과 근거 위치를 연결하세요. 보관 원본에 합계로 저장된 공동주택 수금만 변경합니다.
+    </p> : null}
     {basis.products.map((product) => <fieldset key={product.productId} disabled={busy} className="space-y-3 rounded-lg border border-slate-200 p-3">
       <legend className="px-1 text-sm font-bold">{product.housingType} · {product.unitCount.toLocaleString("ko-KR")}세대 · 계약면적 {Number.isInteger(product.contractAreaPy) ? "" : "약 "}{product.contractAreaPy.toLocaleString("ko-KR", { maximumFractionDigits: 0 })}평</legend>
       <div className="grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-3">

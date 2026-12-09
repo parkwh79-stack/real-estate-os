@@ -22,7 +22,7 @@ async function fixture(page: Page, options: { candidate?: boolean; viewer?: bool
         { archiveId, originalFileName: fileName, documentType: options.feasibilityWorkbook ? "feasibility_workbook" : "debt_status", contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", archiveIntegrityStatus: "verified", uploadedAt: "2026-11-05T00:00:00Z" },
       ],
       runs: [], packages: [{
-        parsingRun: { parsingRunId: state.candidate ? "run-new" : "run-empty-old", documentVersionId: "bridge-v1", profileId: "realytics.source_review_candidates", profileVersion: state.candidate ? "1.3.0" : "1.0.0", executionStatus: "completed" },
+        parsingRun: { parsingRunId: state.candidate ? "run-new" : "run-empty-old", documentVersionId: "bridge-v1", profileId: "realytics.source_review_candidates", profileVersion: state.candidate ? "1.4.0" : "1.0.0", executionStatus: "completed" },
         documentVersion: { documentVersionId: "bridge-v1", archiveId, sourceHash: archiveId, fileName, mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
         candidates: state.candidate ? [{ candidateId: "principal-candidate", documentVersionId: "bridge-v1", fieldKey: "financing.existing_obligation.principal", normalizedValue: 5_000_000_000, unit: "KRW", reviewStatus: "pending", approvalStatus: "not_requested", validationStatus: "warning", evidence: [{ documentVersionId: "bridge-v1", fileSha256: archiveId, sheetName: "sheet", cellReference: "B4" }] }] : [],
         conflicts: [], reviewDecisions: [], canonicalSelections: [], approvedInputSnapshots: [],
@@ -124,9 +124,9 @@ test("an existing empty extraction can be rerun explicitly without promoting pre
   // One old completed/empty result plus one never-extracted QA original.
   await action.getByRole("button", { name: "보관 원본값 추출", exact: true }).click();
   await expect(page.getByText("파싱값 1건 · 미검토 1건 · 승인된 입력값 0건")).toBeVisible();
-  expect(state.extractions.find((item) => item.archiveId === archiveId)).toMatchObject({ profileVersion: "1.3.0" });
-  expect(String(state.extractions.find((item) => item.archiveId === archiveId)?.idempotencyKey)).toContain("source-review-v1-3-0-");
-  expect(String(state.extractions.find((item) => item.archiveId === archiveId)?.idempotencyKey)).not.toBe("source-review-v1-3-0-" + archiveId);
+  expect(state.extractions.find((item) => item.archiveId === archiveId)).toMatchObject({ profileVersion: "1.4.0" });
+  expect(String(state.extractions.find((item) => item.archiveId === archiveId)?.idempotencyKey)).toContain("source-review-v1-4-0-");
+  expect(String(state.extractions.find((item) => item.archiveId === archiveId)?.idempotencyKey)).not.toBe("source-review-v1-4-0-" + archiveId);
   await viewer.getByRole("button", { name: "B4 셀 상세" }).click();
   await expect(viewer.getByRole("button", { name: "이 셀과 연결된 파싱값 보기" })).toBeVisible();
   await viewer.getByLabel("Excel 시트 선택").selectOption("담보 현황");

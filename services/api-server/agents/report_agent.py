@@ -376,9 +376,12 @@ class ReportAgent:
             quality_checks["inputBasisConsistent"] = basis_review.get("status") == "clear"
             quality_checks["inputBasisWarnings"] = basis_warnings
         saved_cash_flow = input_data.get("cashFlowRunResult")
-        if isinstance(saved_cash_flow, dict) and saved_cash_flow.get("reportEligible") is False:
+        if isinstance(saved_cash_flow, dict) and any(
+            isinstance(entry, dict) and (entry.get("analysisOnly") is True or entry.get("reportEligible") is False)
+            for entry in (saved_cash_flow, saved_cash_flow.get("sourceMetadata"), saved_cash_flow.get("reportFragments"))
+        ):
             quality_checks["cashFlowReportEligible"] = False
-            warning = "원본 Excel 현금흐름의 검토용 재현 결과입니다. 원본 수식 재계산·약정 확인과 정식 입력 승인 전에는 최종 심사보고서의 확정 계산으로 사용할 수 없습니다."
+            warning = "현금흐름은 검토용 결과입니다. 원본 수식·달력 월차·약정 근거와 정식 입력 승인을 확인한 뒤 발행하세요."
             quality_checks["cashFlowUsageRestriction"] = warning
             sections["summaryCashFlow"]["assumption"] += " " + warning
 

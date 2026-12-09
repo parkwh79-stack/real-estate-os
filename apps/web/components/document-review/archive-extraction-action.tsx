@@ -68,11 +68,10 @@ export function ArchiveExtractionAction({ projectId, originals, onComplete, comp
     }
   }
   const currentProgress = { ...persistedProgress, ...progress };
-  const failedDocuments = uniqueDocuments.filter((document) => currentProgress[document.archiveId]?.status === "failed");
-  const hasUnattempted = uniqueDocuments.some((document) => !currentProgress[document.archiveId]);
-  const pending = failedDocuments.length ? failedDocuments : uniqueDocuments.filter((document) => {
-    const state = currentProgress[document.archiveId];
-    return !state || state.status === "needs_mapping";
+  const hasFailures = uniqueDocuments.some(({ archiveId }) => currentProgress[archiveId]?.status === "failed");
+  const pending = uniqueDocuments.filter(({ archiveId }) => {
+    const state = currentProgress[archiveId];
+    return !state || (hasFailures ? state.status === "failed" : state.status === "needs_mapping");
   });
 
   async function extract() {
@@ -164,7 +163,10 @@ export function ArchiveExtractionAction({ projectId, originals, onComplete, comp
         {canAnalyze ? <button type="button" onClick={() => void extract()} disabled={disabled || busy || !pending.length}
           className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-blue-700 px-4 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-50">
           {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileSearch className="h-4 w-4" />}
-          {busy ? "보관 원본 확인 중" : Object.values(currentProgress).some((item) => item.status === "failed") ? "실패한 문서 다시 확인" : !hasUnattempted && Object.values(currentProgress).some((item) => item.status === "needs_mapping") ? "값이 없는 문서 다시 추출" : "보관 원본값 추출"}
+          {busy ? "보관 원본 확인 중" : pending.every(({ archiveId }) => currentProgress[archiveId]?.status === "failed")
+            && pending.length ? "실패한 문서 다시 확인"
+            : pending.every(({ archiveId }) => currentProgress[archiveId]?.status === "needs_mapping")
+              && pending.length ? "값이 없는 문서 다시 추출" : "보관 원본값 추출"}
         </button> : <p className="text-xs text-slate-500">원본값 추출에는 프로젝트 분석 권한이 필요합니다.</p>}
       </div>
       {!uniqueDocuments.length ? <p className="text-xs text-slate-600 dark:text-slate-300">값 추출을 지원하는 보관 PDF·Excel이 없습니다.</p> : null}

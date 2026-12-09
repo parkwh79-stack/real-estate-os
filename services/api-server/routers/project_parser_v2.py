@@ -150,14 +150,14 @@ class StructuralParsingRunInput(ParsingContract):
             raise ValueError("profileId and profileVersion must be supplied together")
         if self.include_scanned_planning_review and (
             self.profile_id != SOURCE_REVIEW_PROFILE_ID
-            or self.profile_version not in {SOURCE_REVIEW_PROFILE_VERSION, "1.2.0"}
+            or self.profile_version not in {SOURCE_REVIEW_PROFILE_VERSION, "1.2.0", "1.3.0"}
         ):
             raise ValueError("scanned planning review requires a supported source-review profile")
         return self
 
 
 
-_LEGACY_SOURCE_REVIEW_VERSIONS = {"1.0.0", "1.1.0", "1.2.0"}
+_LEGACY_SOURCE_REVIEW_VERSIONS = {"1.0.0", "1.1.0", "1.2.0", "1.3.0"}
 
 
 def _replay_legacy_source_review(

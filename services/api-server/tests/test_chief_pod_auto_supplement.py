@@ -46,12 +46,13 @@ def test_supplements_pnu_and_market_from_parsed_address():
 
     statuses = {a["itemId"]: a["status"] for a in log}
     assert statuses["pnu_or_land_ledger_missing"] == "supplemented"
-    assert statuses["market_evidence_missing"] == "supplemented"
+    assert statuses["market_evidence_missing"] == "preview_available"
     # values actually landed on the project (pods read these)
     assert project["land"]["pnu"] == "4146310300100130000"
     assert project["land"]["officialLandPricePerSqm"] == 1466000.0
-    # 3 recent months x 2 rows from the stub connector
-    assert len(project["market"]["transactionComparables"]) == 6
+    assert not (project.get("market") or {}).get("transactionComparables")
+    market_attempt = next(item for item in log if item["itemId"] == "market_evidence_missing")
+    assert "values" not in market_attempt
     # provenance is auditable
     assert project["autoSupplementLog"][0]["attempts"][0]["source"].startswith("VWorld")
 

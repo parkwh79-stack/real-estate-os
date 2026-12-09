@@ -7,7 +7,7 @@ import pytest
 
 from test_sangbong_financial_review import Repository, source
 from use_cases.legal_intelligence import resolve_project_legal_context
-from use_cases.statutory_cost_review import build_statutory_cost_review
+from use_cases.statutory_cost_review import NOTICE_BACKED_COSTS, build_statutory_cost_review, statutory_cost_query_plan
 from use_cases.workbook_import_approval import persist_feasibility_workbook_candidate_use_case
 
 _SCHOOL = "학교용지 확보 등에 관한 특례법"
@@ -99,9 +99,12 @@ def test_verified_law_and_sourced_market_facts_leave_applicability_unknown():
         "fieldSourceLocators": {"units": {"evidenceId": "external-comparable:p1", "pageNumber": 1}},
     }]}
     original = deepcopy(project)
-    school, art = build_statutory_cost_review(
+    items = build_statutory_cost_review(
         project, market_review=market_review, cost_review={"costBreakdown": {"totalCost": 200_000_000}},
     )["items"]
+    school, art = items[:2]
+    assert {item["key"] for item in items if item["noticeBackedOnly"]} == NOTICE_BACKED_COSTS
+    assert all(item["status"] == "unknown" and item["amountKrw"] is None for item in items)
 
     assert project == original
     assert school["legalLookupStatus"] == "reference_found"
@@ -132,9 +135,10 @@ def test_statutory_lookup_is_read_only_public_and_does_not_expand_permit_gate():
     )
     assert baseline["legalIntelligence"]["requiredClaimCount"] == optional["legalIntelligence"]["requiredClaimCount"]
     assert baseline["legalIntelligence"]["citationVerification"] == optional["legalIntelligence"]["citationVerification"]
-    assert {query["query"] for query in queries[-2:]} == {_SCHOOL, _ART}
-    assert all(query["data_classification"].value == "public" for query in queries[-2:])
-    assert optional["statutoryCostLookupStatus"] == {_SCHOOL: "unavailable", _ART: "unavailable"}
+    titles = {item["query"] for item in statutory_cost_query_plan()}
+    assert {query["query"] for query in queries[-len(titles):]} == titles
+    assert all(query["data_classification"].value == "public" for query in queries[-len(titles):])
+    assert optional["statutoryCostLookupStatus"] == dict.fromkeys(titles, "unavailable")
     assert optional["statutoryCostLawReferences"] == []
 
 

@@ -277,6 +277,48 @@ def test_separately_scheduled_school_charge_moves_to_notice_month_and_applies_on
     assert baseline == intact
 
 
+def test_split_notice_replaces_all_identified_rows_and_reopens_with_installment_sources(statutory_api):
+    _authority, client, records, base, payload, existing = _replaceable_school_charge_basis(statutory_api)
+    record = next(row for row in records if row["calculationRunId"] == base["calculationRunId"])
+    snapshot = record["inputSnapshot"]
+    rows = snapshot["costSchedule"]["rows"]
+    rows[2]["otherCost"] -= existing
+    rows.append({
+        "monthIndex": 2, "otherCost": existing, "sourceBreakdown": {"학교용지부담금": existing},
+        "sourceLocator": {"archiveId": ARCHIVE, "location": "사업수지!L116"},
+    })
+    snapshot.pop("financialInputHash")
+    snapshot["financialInputHash"] = record["financialInputHash"] = financial_input_hash(snapshot)
+    payload["expectedFinancialInputHash"] = record["financialInputHash"]
+    item = payload["items"][0]
+    item.pop("replaceExisting")
+    item.pop("noticeDates")
+    listed = client.get("/projects/p/statutory-cost-review").json()["basisRuns"][0]
+    assert listed["replaceableSchoolSiteCharge"] is None
+    item["replaceExistingSchedule"] = [{
+        "sourceRowIndex": row["sourceRowIndex"], "expectedAmountKrw": row["previousAmountKrw"],
+        "expectedMonthIndex": row["previousMonthIndex"],
+    } for row in listed["replaceableCosts"]["school_site_charge"]]
+    item["noticeSchedule"] = {"issuedOn": "2025-01-03", "installments": [
+        {"dueOn": "2025-02-12", "amountKrw": 100, "location": "고지서 1쪽 1회"},
+        {"dueOn": "2025-03-17", "amountKrw": FEE - 100, "location": "고지서 1쪽 2회"},
+    ]}
+    wrong = deepcopy(payload)
+    wrong["items"][0]["noticeSchedule"]["installments"][0]["amountKrw"] += 1
+    assert client.post("/projects/p/statutory-cost-review/calculate", json=wrong).status_code == 422
+    response = client.post("/projects/p/statutory-cost-review/calculate", json=payload)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["summary"]["totalProjectCost"] == pytest.approx(base["summary"]["totalProjectCost"] + FEE - 2 * existing)
+    reopened = client.get(f"/projects/p/calculation-runs/{result['calculationRunId']}").json()
+    saved = reopened["inputSnapshot"]["statutoryCostSelection"]["items"][0]
+    assert [row["paymentMonthIndex"] for row in saved["noticeSchedule"]["installments"]] == [1, 2]
+    assert [row["sourceLocator"]["location"] for row in saved["noticeSchedule"]["installments"]] == [
+        "고지서 1쪽 1회", "고지서 1쪽 2회",
+    ]
+    assert saved["replacement"]["previousAmountKrw"] == 2 * existing
+
+
 @pytest.mark.parametrize(("source_breakdown", "extra_other_cost", "stale"), [
     ({"제세공과금": 50_000}, 0, False),
     ({"학교용지부담금": 50_000, "다른 비용": 1_000}, 1_000, False),

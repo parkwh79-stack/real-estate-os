@@ -33,6 +33,7 @@ function FormulaIntegrity({ result }: { result: JsonRecord }) {
       <li>끊어진 참조 {countLabel(formula.formulaRefCount)}</li>
       {cachedErrorCounts.map(([code, count]) => <li key={code}>저장 결과 {code} {countLabel(count)}</li>)}
     </ul>
+    {formula.scanStatus === "partial" ? <p>보관본의 일부 범위만 검사했습니다. 한도를 넘긴 셀은 원본에서 확인하세요.</p> : null}
     {Array.isArray(formula.scopedSheetNames) ? <p className="break-words">검사 시트 {formula.scopedSheetNames.join(", ")}</p> : null}
     {samples.length > 0 ? <details>
       <summary className="cursor-pointer font-semibold">수식 오류가 발생한 시트·셀 보기</summary>
@@ -47,6 +48,7 @@ function ReviewAction({ projectId, archiveId, archiveVersionId }: Archive) {
   const controllerRef = useRef<AbortController | null>(null);
   const [pending, setPending] = useState<"validate" | "save" | null>(null);
   const [validated, setValidated] = useState<JsonRecord | null>(null);
+  const [diagnosis, setDiagnosis] = useState<JsonRecord | null>(null);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => () => controllerRef.current?.abort(), []);
@@ -59,6 +61,7 @@ function ReviewAction({ projectId, archiveId, archiveVersionId }: Archive) {
     setError(null);
     if (action === "validate") {
       setValidated(null);
+      setDiagnosis(null);
       setSaved(false);
     }
     try {
@@ -75,7 +78,16 @@ function ReviewAction({ projectId, archiveId, archiveVersionId }: Archive) {
       });
       if (!response.ok) {
         if (response.status === 409) throw new Error("보관 버전 또는 프로젝트가 변경되었습니다. 원본을 다시 읽고 재검증해 주세요.");
-        if (validation && response.status === 422) throw new Error("이 Excel에서 사업수지 검토 후보를 준비하지 못했습니다. 원본 형식과 수식을 확인하거나 정정본을 올려 주세요.");
+        if (validation && response.status === 422) {
+          const body = asRecord(await response.json().catch(() => null));
+          const detail = asRecord(body.detail);
+          if (!controller.signal.aborted && Object.keys(asRecord(detail.formulaIntegrity)).length) {
+            setDiagnosis(detail);
+          }
+          throw new Error(detail.validationStatus === "needs_mapping"
+            ? "원본의 시트·셀·단위를 사업수지 항목에 연결해야 합니다. 원본값 추출로 검토할 값을 확인할 수 있습니다."
+            : "이 Excel에서 사업수지 검토 후보를 준비하지 못했습니다. 원본 형식과 수식을 확인하거나 정정본을 올려 주세요.");
+        }
         throw new Error(await backendErrorMessageForResponse(response, { action: validation ? "보관 Excel 재검증" : "사업수지 검토 후보 변경" }));
       }
       const body = asRecord(await response.json());
@@ -118,7 +130,7 @@ function ReviewAction({ projectId, archiveId, archiveVersionId }: Archive) {
       </button>
     </div>
     {error ? <p role="alert" className="text-rose-700 dark:text-rose-300">{error}</p> : null}
-    {validated ? <FormulaIntegrity result={asRecord(validated.validation)} /> : null}
+    {validated || diagnosis ? <FormulaIntegrity result={validated ? asRecord(validated.validation) : asRecord(diagnosis)} /> : null}
     {validated && !saved ? <div className="space-y-2">
       <p>이 원본을 현재 사업수지 검토 후보로 지정합니다. 정식 입력 승인과 저장된 계산은 별도입니다.</p>
       <button type="button" disabled={pending !== null} onClick={() => void run("save")} className="min-h-9 rounded-lg bg-blue-700 px-3 font-semibold text-white disabled:opacity-40">

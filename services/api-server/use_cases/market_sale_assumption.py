@@ -160,7 +160,7 @@ def prepare_market_sale_assumption(
     preview: dict, recruitment_readiness: dict,
 ) -> dict:
     basis, _ = approved_sale_price_basis(baseline)
-    if not basis or basis["calculationRunId"] != selection.baseCalculationRunId:
+    if not basis or basis.get("basisKind") == "captured_workbook" or basis["calculationRunId"] != selection.baseCalculationRunId:
         raise MarketSaleBasisConflict("달력 월차와 주택형별 수입 근거가 저장된 기준 현금흐름을 선택하세요.")
     source = dict(baseline["inputSnapshot"])
     stored_hash = source.pop("financialInputHash")

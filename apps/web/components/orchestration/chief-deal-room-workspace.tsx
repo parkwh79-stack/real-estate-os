@@ -30,7 +30,7 @@ const podLabels = {
   cost_schedule: { title: "공사비·일정", description: "공사비와 사업 일정", path: "feasibility", icon: ClipboardList },
   feasibility_cashflow: { title: "사업성·현금흐름", description: "수입, 비용, 자금 부족액", path: "cashflow", icon: LineChart },
   pf_credit: { title: "PF·금융구조", description: "대출조건, 담보와 상환", path: "pf-structure", icon: Landmark },
-  public_policy: { title: "도시계획·공공성", description: "지구단위계획, 공공 요건", path: "land", icon: FileCheck2 },
+  public_policy: { title: "도시계획·공공성", description: "공공기여 대안과 조달 전 부족액", path: "developer-business-plan", icon: FileCheck2 },
 } satisfies Record<PodKey, { title: string; description: string; path: string; icon: typeof MapPin }>;
 
 const preflightPodTitles = Object.fromEntries(Object.entries(podLabels).map(([key, value]) => [key, value.title]));

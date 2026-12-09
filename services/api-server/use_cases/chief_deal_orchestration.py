@@ -955,8 +955,18 @@ def _run_chief_deal_pod_on_copy(
     if verified_lineage:
         ancestors, bound_fields = resolve_chief_upstream(
             project_id, target_pod, pods, pod_runs, upstream_artifact_loader, upstream_calculation_loader,
+            current_project=project_data,
         )
         dependency_refs = {key: ancestors[key] for key in target_pod.dependencies}
+        # A PF-only request must not silently bring a new financial scenario
+        # alongside a validated cash-flow result from the saved project.
+        if pod_key == "pf_credit" and "feasibility_cashflow" in ancestors:
+            working_pf = build_pf_structure_input(project_data)
+            requested_pf = build_pf_structure_input(project_data, options)
+            if any(working_pf[key] != requested_pf[key] for key in (
+                "tranches", "total_revenue", "total_cost", "finance_cost",
+            )):
+                raise PodUpstreamArtifactError(pod_key, "feasibility_cashflow", "upstream_business_inputs_changed")
     original_bound_fields = {key: project_data[key] for key in bound_fields if key in project_data}
     for key, value in bound_fields.items():
         if value is None:
@@ -2025,10 +2035,11 @@ def _execute_pod_artifact(
             "reviewScope": "preliminary_developability",
             "analysisOnly": True,
             "reportEligible": False,
-            "unsupportedTasks": ["dedicated_policy_simulation", "public_contribution_optimization"],
+            "policyScenarioReview": {"status": "available_on_request", "workspacePath": "developer-business-plan",
+                                     "section": "public-policy-scenarios"},
             "policyNotes": [
                 "토지·규제·사업성·시장성 근거로 개발가능성을 예비 검토했습니다.",
-                "공공기여 조건 산정과 정책 시뮬레이션은 추가 검토가 필요합니다.",
+                "사업계획서에서 근거를 고르고 공공기여 대안별 추가 비용과 조달 전 부족액을 비교하세요.",
             ],
         }
         project_data["publicPolicyReview"] = artifact

@@ -114,6 +114,16 @@ def test_monthly_draft_export_reuses_the_selected_run_without_dependent_engines(
     expected = client.get(f"/projects/{pid}/calculation-runs/{run_id}").json()
     assert actual == expected
     assert actual["resultSnapshot"]["monthlyCashFlow"] == changed.json()["monthlyCashFlow"]
+    eligibility = client.get(f"/projects/{pid}/cashflow-export-eligibility", params={"anchorCalculationRunId": run_id})
+    assert eligibility.status_code == 200, eligibility.text
+    assert eligibility.json()["scopes"]["full"]["available"] is False
+    assert eligibility.json()["scopes"]["monthly_cashflow"]["available"] is True
+    assert eligibility.json()["scopes"]["editable_cashflow"]["available"] is True
+    editable = client.get(package_url, params={**params, "scope": "editable_cashflow"})
+    assert editable.status_code == 200, editable.text
+    assert editable.json()["reportEligible"] is False
+    assert editable.json()["editableInputs"]["periods"][-1]["closingWon"] == actual["resultSnapshot"]["summary"]["endingCash"]
+    assert client.get(package_url, params={**params, "scope": "editable_cashflow", "purpose": "approved"}).status_code == 422
     completion = {
         "exportScope": "monthly_cashflow",
         "anchorCalculationRunId": run_id,

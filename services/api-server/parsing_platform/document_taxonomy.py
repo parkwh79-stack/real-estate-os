@@ -30,6 +30,7 @@ class DocumentType(str, Enum):
     CONSTRUCTION_CONTRACT = "construction_contract"
     CREDIT_REVIEW_MEMO = "credit_review_memo"
     FEASIBILITY_WORKBOOK = "feasibility_workbook"
+    FINANCING_STATUS_WORKBOOK = "financing_status_workbook"
     FINANCIAL_STATEMENT = "financial_statement"
     GUARANTEE = "guarantee"
     INVESTMENT_COMMITTEE_MEMO = "investment_committee_memo"
@@ -102,6 +103,12 @@ _CONTRACTS = (
         DocumentType.FEASIBILITY_WORKBOOK,
         "사업수지 / 현금흐름 워크북",
         "feasibility_workbook_validate",
+        classifier_enabled=True,
+    ),
+    DocumentTypeContract(
+        DocumentType.FINANCING_STATUS_WORKBOOK,
+        "대출·담보 현황 Excel",
+        "source_review",
         classifier_enabled=True,
     ),
     DocumentTypeContract(

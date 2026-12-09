@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import ExcelJS from "exceljs";
 import { createHash } from "node:crypto";
+import {
+  addEditableCashflowWorkbook, isEditableCashflowInputs, type EditableCashflowInputs,
+} from "../../../../../../lib/editable-cashflow-workbook";
 import { fetchAuthenticatedBackend } from "../../../../../../lib/authenticated-backend-fetch";
 import { SCHOOL_EDITION_LABELS, SCHOOL_EVENT_LABELS, type SchoolSiteLawBasis } from "../../../../../../lib/school-site-law-basis";
 import type { SavedApprovedSalePriceSelection } from "../../../../../../lib/approved-sale-price-selection";
@@ -52,7 +55,7 @@ const CASHFLOW_EXPORT_ENGINE_KEYS = [
   "discount_stress",
 ] as const;
 
-type CashflowExportScope = "full" | "monthly_cashflow";
+type CashflowExportScope = "full" | "monthly_cashflow" | "editable_cashflow";
 type EngineKey = (typeof CASHFLOW_EXPORT_ENGINE_KEYS)[number];
 
 type CashflowExportPackage = {
@@ -61,6 +64,7 @@ type CashflowExportPackage = {
   anchorCalculationRunId: string;
   runs: Record<"cash_flow_engine", AnyRecord> & Partial<Record<EngineKey, AnyRecord>>;
   calculationRunIds: Partial<Record<EngineKey, string>>;
+  editableInputs?: EditableCashflowInputs;
 };
 
 async function loadExportPackage(
@@ -70,10 +74,8 @@ async function loadExportPackage(
   scope: CashflowExportScope,
 ): Promise<CashflowExportPackage> {
   const query = new URLSearchParams({ purpose });
-  if (scope === "monthly_cashflow") query.set("scope", scope);
-  const requiredEngines = scope === "monthly_cashflow"
-    ? CASHFLOW_EXPORT_ENGINE_KEYS.slice(0, 1)
-    : CASHFLOW_EXPORT_ENGINE_KEYS;
+  if (scope !== "full") query.set("scope", scope);
+  const requiredEngines = scope === "full" ? CASHFLOW_EXPORT_ENGINE_KEYS : CASHFLOW_EXPORT_ENGINE_KEYS.slice(0, 1);
   if (anchorCalculationRunId !== null) query.set("anchorCalculationRunId", anchorCalculationRunId);
   const response = await fetchAuthenticatedBackend(
     `/projects/${encodeURIComponent(projectId)}/cashflow-export-package?${query}`,
@@ -105,6 +107,7 @@ async function loadExportPackage(
     runs?: unknown;
     missingEngineKeys?: unknown;
     ineligibleEngineKeys?: unknown;
+    editableInputs?: unknown;
   } | null;
   const runs = body?.runs;
   const engineKeys = body?.engineKeys;
@@ -167,7 +170,13 @@ async function loadExportPackage(
     anchorCalculationRunId: body.anchorCalculationRunId,
     runs: typedRuns,
     calculationRunIds,
+    ...(scope === "editable_cashflow" && { editableInputs: requireEditableInputs(body.editableInputs) }),
   };
+}
+
+function requireEditableInputs(value: unknown): EditableCashflowInputs {
+  if (!isEditableCashflowInputs(value)) throw new BackendExportError(502, "invalid_editable_export_inputs");
+  return value;
 }
 
 async function recordExportCompletion(
@@ -184,7 +193,7 @@ async function recordExportCompletion(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         exportPurpose: exportPackage.exportPurpose,
-        ...(exportPackage.exportScope === "monthly_cashflow" && { exportScope: exportPackage.exportScope }),
+        ...(exportPackage.exportScope !== "full" && { exportScope: exportPackage.exportScope }),
         anchorCalculationRunId: exportPackage.anchorCalculationRunId,
         calculationRunIds: exportPackage.calculationRunIds,
         artifactSha256,
@@ -219,7 +228,7 @@ async function recordExportCompletion(
     completion?.schemaVersion !== "realytics-cashflow-export-completion-v1"
     || completion.artifactSha256 !== artifactSha256
     || (completion.exportScope ?? "full") !== exportPackage.exportScope
-    || (exportPackage.exportScope === "monthly_cashflow"
+    || (exportPackage.exportScope !== "full"
       && completion.anchorCalculationRunId !== exportPackage.anchorCalculationRunId)
   ) {
     throw new BackendExportError(502, "invalid_export_completion");
@@ -260,11 +269,12 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   }
 
   const scope = query.get("scope") ?? "full";
-  if (scope !== "full" && scope !== "monthly_cashflow") {
+  if (scope !== "full" && scope !== "monthly_cashflow" && scope !== "editable_cashflow") {
     return exportErrorResponse(new BackendExportError(422, "invalid_export_scope"));
   }
-  if (scope === "monthly_cashflow" && (purpose !== "draft" || !anchorCalculationRunId)) {
-    return exportErrorResponse(new BackendExportError(422, "cashflow_monthly_draft_requires_explicit_run"));
+  if (scope !== "full" && (purpose !== "draft" || !anchorCalculationRunId)) {
+    const key = scope === "monthly_cashflow" ? "monthly" : "editable";
+    return exportErrorResponse(new BackendExportError(422, `cashflow_${key}_draft_requires_explicit_run`));
   }
 
   let exportPackage: CashflowExportPackage;
@@ -279,6 +289,14 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   const workbook = new ExcelJS.Workbook();
   workbook.creator = "REALYTICS Platform9";
   workbook.calcProperties.fullCalcOnLoad = true;
+
+  if (exportPackage.editableInputs) {
+    addEditableCashflowWorkbook(workbook, exportPackage.editableInputs, {
+      projectId: id, id: exportPackage.anchorCalculationRunId,
+      financialInputHash: runs.cash_flow_engine.financialInputHash ?? input.financialInputHash,
+    });
+    return workbookDownload(id, exportPackage, workbook);
+  }
 
   const summary = workbook.addWorksheet("00_계산근거");
   addTitle(summary, "REALYTICS 프로젝트별 Cash Flow 계산서", `프로젝트 ${id}의 저장된 CalculationRun을 기준으로 생성`);
@@ -385,14 +403,21 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
         source?.location ?? null,
       ]);
       if (item.replacement) {
-        costs.addRow([item.label, item.replacement.previousAmountKrw, "교체 전 추정액", "비용 대사", "M" + item.replacement.previousMonthIndex,
-          null, item.replacement.sourceLocator?.fileName ?? null, item.replacement.sourceLocator?.location ?? null]);
+        for (const previous of item.replacement.previousRows ?? [item.replacement]) {
+          costs.addRow([item.label, previous.previousAmountKrw, "교체 전 추정액", "비용 대사",
+            previous.previousMonthIndex == null ? null : "M" + previous.previousMonthIndex,
+            null, previous.sourceLocator?.fileName ?? null, previous.sourceLocator?.location ?? null]);
+        }
         costs.addRow([item.label, item.replacement.deltaKrw, "교체 차액"]);
       }
       if (item.noticeDates) {
         costs.addRow([item.label, null, "고지서 날짜", item.noticeDates.issuedOn, item.noticeDates.dueOn,
           item.noticeCashFlowTiming ? "기준월 " + item.noticeCashFlowTiming.calendarBaseMonth + " · M" + item.noticeCashFlowTiming.paymentMonthIndex : null,
           source?.fileName ?? null, source?.location ?? null]);
+      }
+      for (const installment of item.noticeSchedule?.installments ?? []) {
+        costs.addRow([item.label, installment.amountKrw, "분할 고지액", item.noticeSchedule?.issuedOn,
+          installment.dueOn, "M" + installment.paymentMonthIndex, installment.sourceLocator.fileName, installment.sourceLocator.location]);
       }
     }
     costs.addRows([
@@ -606,10 +631,16 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     sheet.eachRow((row) => row.eachCell((cell) => { cell.border = { top: { style: "thin", color: { argb: "FFE2E8F0" } }, bottom: { style: "thin", color: { argb: "FFE2E8F0" } } }; }));
     sheet.views = [{ state: "frozen", ySplit: 3 }];
   }
+  return workbookDownload(id, exportPackage, workbook);
+}
+
+async function workbookDownload(id: string, exportPackage: CashflowExportPackage, workbook: ExcelJS.Workbook) {
+  const { exportScope: scope, exportPurpose: purpose } = exportPackage;
   const buffer = await workbook.xlsx.writeBuffer();
   const artifact = new Uint8Array(buffer);
   const safeProjectId = id.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 100) || "project";
-  const suffix = scope === "monthly_cashflow" ? "MONTHLY_DRAFT" : purpose === "draft" ? "DRAFT" : "APPROVED";
+  const suffixByScope = { editable_cashflow: "EDITABLE_DRAFT", monthly_cashflow: "MONTHLY_DRAFT", full: purpose === "draft" ? "DRAFT" : "APPROVED" };
+  const suffix = suffixByScope[scope];
   const fileName = `REALYTICS_${safeProjectId}_CashFlow_${suffix}.xlsx`;
   try {
     await recordExportCompletion(id, exportPackage, artifact, fileName);

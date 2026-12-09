@@ -49,6 +49,7 @@ _KEYWORDS: Dict[str, List[str]] = {
     "basic_architectural_plan": ["기본설계", "설계도서", "배치도", "건축계획", "도면", "architectur"],
     "land_ledger": ["토지조서", "토지대장", "지번", "필지", "소유자", "landledger", "land_ledger", "토지목록", "지적"],
     "feasibility_workbook": ["사업수지", "수지분석", "현금흐름", "수지", "feasibility", "cashflow", "cash_flow", "pf검토", "수지표"],
+    "financing_status_workbook": ["브릿지론현황", "브리지론현황", "대출현황", "담보제공현황"],
     "risk_report_workbook": ["리스크", "위험", "risk"],
     "land_evidence": ["land_evidence", "토지증빙", "공시지가", "등기", "감정평가", "토지이용계획"],
     "market_evidence": ["실거래", "시세", "분양가", "시장조사", "market", "거래사례", "comparable", "분양"],
@@ -72,8 +73,8 @@ _CLASSIFIABLE_TYPES = {
     "hwp": ("business_plan",),
     "hwpx": ("business_plan",),
     "txt": _NARRATIVE_TYPES,
-    "xlsx": (*_WORKBOOK_TYPES, "market_evidence"),
-    "xlsm": (*_WORKBOOK_TYPES, "market_evidence"),
+    "xlsx": (*_WORKBOOK_TYPES, "market_evidence", "financing_status_workbook"),
+    "xlsm": (*_WORKBOOK_TYPES, "market_evidence", "financing_status_workbook"),
     "json": ("land_evidence", "market_evidence"),
     "csv": ("market_evidence",),
 }
@@ -241,6 +242,23 @@ def classify_document(
         scores[prior] += 1.0
         reasons.append(f"파일 형식 {media_format.upper()} → {document_type_contract(prior).label} 가능성")
 
+    has_financing_headers = False
+    if "financing_status_workbook" in scores:
+        # Prefer documented worksheet titles/data over loose collateral references
+        # such as a column labeled "지번" in a financing schedule.
+        financing_identity = re.compile(r"(?:브(?:릿|리)지론|대출)(?:현황|잔액)|담보제공현황")
+        header_context = " ".join(_norm(sheet) for sheet in (sheet_names or []))
+        has_financing_headers = sum(cue in sample_norm for cue in ("대출금", "대주", "금리", "만기")) >= 3
+        strong_financing_title = financing_identity.search(name_norm) or financing_identity.search(header_context)
+        looks_financial = bool(strong_financing_title or financing_identity.search(sample_norm) and has_financing_headers)
+        if looks_financial:
+            # A true land-ledger workbook may include a companion financing
+            # sheet. Do not reinterpret its primary title as a loan workbook.
+            named_land_register = bool(re.search(r"토지(?:대장|조서|목록)$", name_norm))
+            if not named_land_register:
+                scores["financing_status_workbook"] += max(scores.values()) + 3
+                reasons.insert(0, "대출·담보 현황 제목 또는 금융표 머리글 → 보관 원본 검토")
+
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
     best_type, best_score = ranked[0] if ranked else ("unknown", 0.0)
 
@@ -276,29 +294,22 @@ def classify_document(
             if s > 0
         ][:4],
     }
+    if best_type == "financing_status_workbook" and not has_financing_headers:
+        result["needsReview"] = True
+        result["confidence"] = min(confidence, 0.54)
     if detected_format is not None:
         result.update(
             detectedFormat=media_format,
-            processingTypes=list(intake_processing_types(filename, detected_format=media_format)),
+            processingTypes=[best_type] if best_type == "financing_status_workbook" else list(
+                intake_processing_types(filename, detected_format=media_format)),
             topics=[
                 topic for topic, cues in _TOPIC_CUES.items()
                 if any(cue in sample_norm for cue in cues)
             ],
         )
-    # Debt-status tables are not parcel registers or attested loan contracts.
-    # Require both a specific title and the actual table headers before choosing
-    # a source-review path; the presence of collateral alone proves nothing.
-    debt_title = any(cue in name_norm + sample_norm[:200] for cue in ("브릿지론현황", "브리지론현황", "대출현황"))
-    debt_headers = sum(cue in sample_norm for cue in ("대출금", "대주", "만기", "금리"))
-    if media_format in {"xlsx", "xlsm"} and debt_title and debt_headers >= 3:
-        result.update(documentType="unknown", label="금융현황 · 항목 매핑 필요", suggestedAction="manual_review",
-                      needsReview=True, confidence=0.0, candidates=[])
-        if detected_format is not None:
-            result.update(processingMode="document_review", processingTypes=[])
-        result["reasons"] = ["브릿지론·대출 현황 제목과 대출금·대주·만기·금리 열이 확인되어 원본 검토로 연결합니다.",
-                             "토지조서나 체결된 대출약정으로 확정하지 않습니다."]
-        if detected_format is not None:
-            result["topics"] = list(dict.fromkeys([*(result.get("topics") or []), "금융구조·대출"]))
+    if detected_format is not None and best_type == "financing_status_workbook":
+        result["processingMode"] = "document_review"
+        result["topics"] = list(dict.fromkeys([*result["topics"], "금융구조·대출"]))
     return result
 
 

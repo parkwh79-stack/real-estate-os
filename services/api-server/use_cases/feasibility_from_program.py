@@ -16,11 +16,14 @@ never invented. Every numeric input is arithmetic, not an LLM output.
 
 from __future__ import annotations
 
+from collections import Counter
+from hashlib import sha256
 from math import isfinite
 from typing import Annotated, Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from agents.marketability_agent import MARKET_AREA_DEFAULTS, PRODUCT_TYPE_ALIASES
 from domains.feasibility.numeric import excel_round_int, to_decimal
 from domains.feasibility.regulatory import (
     build_preliminary_buildable_envelope, evaluate_program_eligibility,
@@ -34,6 +37,24 @@ FEASIBILITY_FROM_PROGRAM_SCHEMA = "realytics-feasibility-from-program-v1"
 DEFAULT_CONSTRUCTION_COST_PER_SQM = 3_000_000  # 연면적당 공사비 벤치마크(원/㎡)
 DEFAULT_RENTAL_SALE_FACTOR = 0.7  # 공공지원민간임대 매각/분양전환가 = 분양가 × factor (가정)
 _RENTAL_MARKERS = ("임대", "rental")
+_PRODUCT_MARKERS = (
+    ("knowledge_industry_center", ("지식산업센터",)),
+    ("serviced_residence", ("생활숙박", "생숙")),
+    ("officetel_residential", ("오피스텔",)),
+    ("commercial_retail", ("근린생활", "상가", "상업", "retail", "shop")),
+    ("section_office", ("업무시설", "업무", "office")),
+    ("apartment", ("공동주택", "아파트", "일반분양", "임대", "housing", "dwelling")),
+)
+
+
+def _market_product_type(asset_type: str, label: str) -> str | None:
+    raw = asset_type.strip().lower()
+    explicit = PRODUCT_TYPE_ALIASES.get(raw, raw)
+    if explicit in MARKET_AREA_DEFAULTS and explicit != "mixed_use_residential":
+        return explicit
+    description = f"{raw} {label.lower()}"
+    return next((kind for kind, markers in _PRODUCT_MARKERS
+                 if any(marker in description for marker in markers)), None)
 
 
 class DrawingAreaSelection(BaseModel):
@@ -85,12 +106,9 @@ def _official_land_price(project_data: Dict[str, Any], parsed_facts) -> Optional
 
 def _comparable_price_per_py(project_data: Dict[str, Any], parsed_facts) -> Optional[float]:
     market = project_data.get("market") or {}
-    depth = project_data.get("marketProductDepth") or {}
-    for cand in (market.get("proposedPricePerPy"), depth.get("publicTransactionMedianPerPy")):
-        v = _num(cand)
-        if v:
-            return v
-    return _parsed(parsed_facts, "marketComparable.pricePerPy")
+    # Public transaction medians can use exclusive area and combine product types.
+    # A project-level proposal can seed a review for a single product family.
+    return _num(market.get("proposedPricePerPy")) or _parsed(parsed_facts, "marketComparable.pricePerPy")
 
 
 def _parcel_land_cost(project_data: Dict[str, Any], envelope: dict) -> dict:
@@ -166,21 +184,51 @@ def build_feasibility_from_program(
     if parcel_envelope and parcel_envelope["blockingCodes"]:
         assumptions.append("필지 규제 용량 산정 전 누락·충돌 자료를 확인하세요.")
     override_price = _num(options.get("sale_price_per_py"))
-    comparable = override_price or _comparable_price_per_py(project_data, parsed_facts)
     rental_factor = _num(options.get("rental_sale_factor")) or DEFAULT_RENTAL_SALE_FACTOR
 
     # --- Revenue from product mix ---
     product_mix = _product_mix(project_data)
-    items: List[Dict[str, Any]] = []
-    total_revenue = 0
-    for index, pm in enumerate(product_mix, start=1):
+    asset_types = [
+        str(row.get("asset_type") or row.get("productType") or row.get("type") or "")
+        for row in product_mix
+    ]
+    labels = [
+        str(row.get("product_name") or row.get("type") or row.get("productType") or f"상품 {index}")
+        for index, row in enumerate(product_mix, start=1)
+    ]
+    families = {_market_product_type(asset, label) for asset, label in zip(asset_types, labels, strict=True)}
+    single_market = len(families) == 1 and None not in families
+    comparable = (override_price or _comparable_price_per_py(project_data, parsed_facts)) if single_market else None
+    overrides = options.get("product_prices_per_py")
+    product_overrides = {
+        key: price for key, raw in overrides.items()
+        if isinstance(key, str) and (price := _num(raw)) is not None
+    } if isinstance(overrides, dict) else {}
+    used_overrides = {}
+    products = []
+    for pm, asset, label in zip(product_mix, asset_types, labels, strict=True):
         units = _num(pm.get("units") or pm.get("unit_count"))
         contract = _num(pm.get("contractAreaPy") or pm.get("contract_area_py"))
-        label = str(pm.get("product_name") or pm.get("type") or pm.get("productType") or f"상품 {index}")
-        asset_type = str(pm.get("asset_type") or pm.get("productType") or pm.get("type") or "")
+        identity = repr((pm.get("key") or pm.get("productId"), asset, label, units, contract))
+        product_id = "program-product-" + sha256(identity.encode()).hexdigest()[:20]
+        products.append((product_id, asset, label, units, contract, pm))
+    counts = Counter(record[0] for record in products)
+    appearances: Counter[str] = Counter()
+
+    items: List[Dict[str, Any]] = []
+    total_revenue = 0
+    for product_id, asset_type, label, units, contract, pm in products:
+        distinct_product = counts[product_id] == 1
+        if not distinct_product:
+            appearances[product_id] += 1
+            product_id = f"{product_id}-{appearances[product_id]}"
         is_rental = any(marker in f"{label} {asset_type}" for marker in _RENTAL_MARKERS)
         price = _num(pm.get("pricePerPy") or pm.get("price_per_py") or pm.get("pricePerContractPy"))
         price_source = "parsed" if price else None
+        if price is None and distinct_product and product_id in product_overrides:
+            price = product_overrides[product_id]
+            used_overrides[product_id] = price
+            price_source = "user_price_estimate"
         if price is None and comparable:
             price = excel_round_int(to_decimal(comparable) * to_decimal(rental_factor if is_rental else 1))
             price_source = "rental_conversion_estimate" if is_rental else (
@@ -196,7 +244,8 @@ def build_feasibility_from_program(
         revenue = None if missing else excel_round_int(to_decimal(price) * to_decimal(contract) * to_decimal(units))
         total_revenue += revenue or 0
         items.append({
-            "productId": f"program-product-{index}",
+            "productId": product_id,
+            "allowPriceOverride": distinct_product and price_source != "parsed",
             "type": label,
             "assetType": asset_type,
             "units": units,
@@ -208,12 +257,16 @@ def build_feasibility_from_program(
             "revenue": revenue,
             "missing": missing,
         })
-    if comparable and any(i["priceSource"] in {"rental_conversion_estimate", "market_comparable_estimate",
-                                                  "user_price_estimate"} for i in items):
+    if used_overrides:
+        assumptions.append("상품별 사용자 계약면적 기준 가정가를 사용했습니다. 승인 분양가와 별도로 검토하세요.")
+    if comparable and any(row["priceSource"] in {"rental_conversion_estimate", "market_comparable_estimate",
+                                                  "user_price_estimate"} for row in items):
         assumptions.append(
-            f"평당가 미기재 → 일반분양 = 시장 비교사례 {round(comparable/10000):,}만원/평, "
-            f"임대(공공지원민간임대·공공임대) = 그 {rental_factor:g}배로 추정(매각/전환가 가정) — 실제 분양가·임대료 확인 필요."
+            f"같은 상품군의 평당 검토 기준 {round(comparable/10000):,}만원을 사용했습니다. "
+            f"임대 전환 가정은 {rental_factor:g}배입니다. 실제 분양가·임대료를 확인하세요."
         )
+    if any("pricePerPy" in row["missing"] for row in items):
+        assumptions.append("가격이 없는 상품은 동일 상품·면적 기준의 사례를 검토하거나 상품별 가정가를 입력하세요.")
 
     # --- Costs ---
     land_cost = _num(options.get("land_cost"))
@@ -298,7 +351,8 @@ def build_feasibility_from_program(
             "amountKrw": feasibility_input.get("total_revenue"),
             "rows": items,
             "options": {key: value for key, value in (("sale_price_per_py", override_price),
-                        ("rental_sale_factor", _num(options.get("rental_sale_factor")))) if value is not None},
+                        ("rental_sale_factor", _num(options.get("rental_sale_factor"))),
+                        ("product_prices_per_py", used_overrides or None)) if value is not None},
         } if items else None,
         "assumptions": assumptions,
         "landAreaSqm": land_area,

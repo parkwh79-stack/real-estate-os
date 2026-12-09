@@ -11,6 +11,7 @@ from db.repositories.report_repository import (
     has_cash_flow_basis,
     is_cash_flow_comparison_report,
 )
+from use_cases.formal_pf_cash_flow import verify_selected_cash_flow_recalculation
 from use_cases.report_pdf_candidate import (
     render_report_pdf_candidate,
     verify_report_pdf_candidate,
@@ -39,6 +40,23 @@ def check_report_run_lineage(report: dict, run: dict) -> None:
         or report.get("report_markdown") != phase_report.get("report_markdown")
     ):
         raise ReportPublicationConflict("보고서 본문 또는 버전이 승인 대상 PF 실행과 일치하지 않습니다.")
+    basis = artifacts.get("formalCashFlowBasis")
+    body = phase_report.get("report") or {}
+    if basis is not None or body.get("formalCashFlowBasis") is not None:
+        section = (body.get("sections") or {}).get("summaryCashFlow") or {}
+        cash_flow = artifacts.get("cashFlowRunResult") or {}
+        if (
+            not isinstance(basis, dict) or body.get("formalCashFlowBasis") != basis
+            or section.get("calculationRunId") != basis.get("calculationRunId")
+            or section.get("summary") != cash_flow.get("summary")
+            or section.get("rows") != cash_flow.get("monthlyCashFlow")
+            or section.get("periodBasis") != cash_flow.get("periodBasis")
+        ):
+            raise ReportPublicationConflict("보고서의 현금흐름이 선택한 저장 계산과 일치하지 않습니다.")
+        try:
+            verify_selected_cash_flow_recalculation(basis, artifacts.get("cashFlowRunRequest"), cash_flow)
+        except (TypeError, ValueError) as exc:
+            raise ReportPublicationConflict("선택한 저장 계산의 입력과 결과를 확인할 수 없습니다.") from exc
 
 
 def run_for_report(orchestrations: Any, report: dict) -> dict:

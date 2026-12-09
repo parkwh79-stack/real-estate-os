@@ -8,7 +8,9 @@ from typing import Any
 
 from integrations.land_data_connectors import LandDataConnectorRouter
 from integrations.vworld import build_pnu, fetch_parcel_by_pnu
-from use_cases.parcel_pnu_resolution import canonical_project_parcel_rows, parcel_lookup_address
+from use_cases.parcel_pnu_resolution import (
+    canonical_project_parcel_rows, parcel_lookup_address, representative_jibun_address,
+)
 
 
 PARCEL_BATCH_SIZE = 5
@@ -56,6 +58,7 @@ class ParcelPreviewBatch:
     indexes: tuple[int, ...]
     total: int
     next_offset: int | None
+    scope: str = "registered_ledger"
 
 
 class StaleParcelPreview(ValueError):
@@ -143,13 +146,51 @@ def with_mined_representative_address(
     return {**project, "land": {
         **land,
         "address": address,
-        "addressDocumentLocator": {
-            "sourceType": "document_page_ocr" if provenance.get("source") == "document_ocr" else "document_page",
-            "sourceDocumentId": provenance["sourceDocumentId"],
-            "pageNumber": provenance["pageNumber"],
-            "reference": address,
-        },
+        "addressDocumentLocator": _document_address_locator(provenance, address),
     }}
+
+
+def _document_address_locator(provenance: dict[str, Any], address: str) -> dict[str, Any]:
+    return {
+        "sourceType": "document_page_ocr" if provenance.get("source") == "document_ocr" else "document_page",
+        "sourceDocumentId": provenance["sourceDocumentId"],
+        "pageNumber": provenance["pageNumber"],
+        "reference": address,
+    }
+
+
+def with_mined_parcel_candidates(project_id: str, project: dict[str, Any]) -> dict[str, Any]:
+    """Keep classified-document address hits separate from registered land scope."""
+    from use_cases.address_mining import mine_project_address_candidates
+
+    known_rows = canonical_project_parcel_rows(project)
+    if any(row.get("parcelScope") != "representative_address" for row in known_rows):
+        return project
+    references = mine_project_address_candidates(project_id, project, representative_only=True, allow_ocr=not known_rows)
+    candidate_rows = list(known_rows)
+    for entry in references:
+        parsed = representative_jibun_address(entry["address"])
+        if parsed is None:
+            continue
+        address, lot = parsed
+        candidate_rows.append({
+            "addressFragment": address,
+            "lotNumber": lot,
+            "parcelScope": "document_address_candidate",
+            "parcelSourceLocators": [_document_address_locator(entry["provenance"], address)],
+        })
+    if len(candidate_rows) == len(known_rows):
+        return project
+    ledger = project.get("landLedger")
+    projection = {**project, "landLedger": {**(ledger if isinstance(ledger, dict) else {}), "parcels": candidate_rows}}
+    grouped = canonical_project_parcel_rows(projection)
+    if len(grouped) == 1:
+        grouped[0]["parcelScope"] = "representative_address"
+    elif grouped:
+        for row in grouped:
+            row["parcelScope"] = "document_address_candidate"
+    projection["landLedger"]["parcels"] = grouped
+    return projection
 
 
 def parcel_preview_batch(project_id: str, project: dict[str, Any], inputs: dict[str, Any]) -> ParcelPreviewBatch:
@@ -170,6 +211,13 @@ def parcel_preview_batch(project_id: str, project: dict[str, Any], inputs: dict[
         raise StaleParcelPreview("Project parcels changed")
 
     total = len(rows)
+    scope = (
+        "no_parcels" if not rows
+        else "manual_selection" if all(row.get("requestedPnu") for row in rows)
+        else "representative_address" if all(row.get("parcelScope") == "representative_address" for row in rows)
+        else "document_address_candidates" if any(row.get("parcelScope") == "document_address_candidate" for row in rows)
+        else "registered_ledger"
+    )
     requested_indexes = inputs.get("parcelIndexes")
     offset = inputs.get("parcelOffset", 0)
     if requested_indexes is not None:
@@ -181,7 +229,7 @@ def parcel_preview_batch(project_id: str, project: dict[str, Any], inputs: dict[
             or len(set(requested_indexes)) != len(requested_indexes)
         ):
             raise ValueError("Invalid parcel indexes")
-        return ParcelPreviewBatch(revision, tuple(sorted(requested_indexes)), total, None)
+        return ParcelPreviewBatch(revision, tuple(sorted(requested_indexes)), total, None, scope)
 
     if (
         type(offset) is not int or offset < 0
@@ -189,7 +237,7 @@ def parcel_preview_batch(project_id: str, project: dict[str, Any], inputs: dict[
     ):
         raise ValueError("Invalid parcel offset")
     end = min(total, offset + PARCEL_BATCH_SIZE)
-    return ParcelPreviewBatch(revision, tuple(range(offset + 1, end + 1)), total, end if end < total else None)
+    return ParcelPreviewBatch(revision, tuple(range(offset + 1, end + 1)), total, end if end < total else None, scope)
 
 
 def compact_land_legal_preview(result: dict[str, Any]) -> dict[str, Any]:

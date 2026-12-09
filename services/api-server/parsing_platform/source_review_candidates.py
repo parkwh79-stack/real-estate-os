@@ -23,7 +23,7 @@ from parsing_platform.schema_contracts import GENERIC_MODULE_INPUT_SCHEMA
 MODULE_ID = "source_review_candidates"
 MODULE_VERSION = "1.3.0"
 PROFILE_ID = "realytics.source_review_candidates"
-PROFILE_VERSION = "1.3.0"
+PROFILE_VERSION = "1.4.0"
 MAX_PAGES = 20
 MAX_CHUNKS = 10000
 MAX_WORKBOOK_CHUNKS = 2500

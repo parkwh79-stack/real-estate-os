@@ -1,3 +1,6 @@
+"use client";
+
+import { useState } from "react";
 import {
   PROGRAM_REVENUE_COLLECTION_LABEL, programPriceSourceLabel, type ProgramRevenueBasis,
 } from "../../lib/program-revenue-basis";
@@ -9,9 +12,19 @@ function display(value: number | null) {
   return value == null ? "—" : integer.format(value);
 }
 
-export function ProgramRevenueReview({ basis, saved }: { basis: ProgramRevenueBasis; saved: boolean }) {
+export function ProgramRevenueReview({ basis, saved, onSavePrices, busy = false }: {
+  basis: ProgramRevenueBasis;
+  saved: boolean;
+  onSavePrices?: (prices: Record<string, number>) => void;
+  busy?: boolean;
+}) {
+  const [values, setValues] = useState<Record<string, string>>({});
+  const editable = saved || !onSavePrices ? [] : basis.rows.filter((row) => row.allowPriceOverride);
+  const entered = editable.filter((row) => values[row.productId]?.trim());
+  const prices = Object.fromEntries(entered.map((row) => [row.productId, Number(values[row.productId])]));
+  const isValid = Object.values(prices).every((value) => Number.isSafeInteger(value) && value > 0);
   return (
-    <details className="rounded-xl border border-slate-200 bg-white p-4 text-sm">
+    <details className="rounded-xl border border-slate-200 bg-white p-4 text-sm" open={basis.status === "incomplete" ? true : undefined}>
       <summary className="cursor-pointer font-bold text-slate-900">
         {saved ? "저장된 계산의 상품별 수입 근거" : "상품별 수입 구성 결과"}
       </summary>
@@ -43,6 +56,25 @@ export function ProgramRevenueReview({ basis, saved }: { basis: ProgramRevenueBa
           </tbody>
         </table>
       </div>
+      {editable.length > 0 && onSavePrices && (
+        <div className="mt-4 space-y-3 border-t border-slate-200 pt-4">
+          <p className="font-semibold text-slate-900">상품별 검토용 계약면적 기준 단가</p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {editable.map((row) => <label key={row.productId} className="text-xs font-medium text-slate-700">
+              {row.type} (원/평)
+              <input type="number" inputMode="numeric" min={1} step={1} disabled={busy}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                value={values[row.productId] ?? ""}
+                onChange={(event) => setValues({ ...values, [row.productId]: event.target.value })} />
+            </label>)}
+          </div>
+          <button type="button" disabled={busy || entered.length === 0 || !isValid}
+            className="rounded-lg bg-indigo-700 px-3 py-2 font-semibold text-white disabled:opacity-50"
+            onClick={() => onSavePrices(prices)}>
+            단가를 반영해 사업수지 구성
+          </button>
+        </div>
+      )}
     </details>
   );
 }

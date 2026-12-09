@@ -252,13 +252,33 @@ def mine_project_address(
     or None when nothing matches. A representative-only preview accepts
     exactly one distinct address from bounded, classified original PDFs.
     """
+    candidates = mine_project_address_candidates(
+        project_id, project_data, archive_root=archive_root, upload_archive_repository=upload_archive_repository,
+        representative_only=representative_only, allow_ocr=allow_ocr, ocr_deadline=ocr_deadline,
+    )
+    if representative_only and len({_site_identity(item["address"]) for item in candidates}) != 1:
+        return None
+    return candidates[0] if candidates else None
+
+
+def mine_project_address_candidates(
+    project_id: str,
+    project_data: Dict[str, Any],
+    *,
+    archive_root: Optional[Path] = None,
+    upload_archive_repository=None,
+    representative_only: bool = False,
+    allow_ocr: bool = False,
+    ocr_deadline: float | None = None,
+) -> List[Dict[str, Any]]:
+    """Return source-located candidates from the same bounded scans."""
     from db.repositories.request_project_repository import current_project_scope
     from storage import storage_backend
 
     normalized = storage_backend() in {"postgres", "postgresql"}
     scope = current_project_scope() if normalized else None
     if normalized and scope is None:
-        return None
+        return []
     root = None if normalized else (archive_root or _default_archive_root()) / str(project_id)
     archive_repository = upload_archive_repository
     if archive_repository is None and (normalized or archive_root is None):
@@ -271,7 +291,7 @@ def mine_project_address(
     if representative_only:
         documents = _representative_documents(documents, title_dong, scope.tenant_id if normalized else None)
         if not documents:
-            return None
+            return []
     # Scan classified documents first (provenance-rich), then any leftover PDFs.
     scanned: set[str] = set()
     ordered: List[Dict[str, Any]] = [
@@ -343,8 +363,7 @@ def mine_project_address(
                 ),
                 title_dong,
             )
-        unique = {_site_identity(item["address"]) for item in candidates}
-        return candidates[0] if len(unique) == 1 else None
+        return candidates
 
     if not candidates and root is not None and root.exists():
         # Fallback: any archived PDF not tracked in source_documents metadata.
@@ -365,4 +384,4 @@ def mine_project_address(
             if candidates:
                 break
 
-    return candidates[0] if candidates else None
+    return candidates

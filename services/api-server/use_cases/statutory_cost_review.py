@@ -14,19 +14,40 @@ STATUTORY_COST_REVIEW_VERSION = "realytics-statutory-cost-review-v1"
 STATUTORY_COST_CATALOG = {
     "school_site_charge": "학교용지부담금",
     "building_artwork": "건축물 미술작품 설치·출연",
+    "wide_area_transport_charge": "광역교통시설부담금",
+    "overcrowding_charge": "과밀부담금",
+    "public_contribution_cash": "공공기여 현금 납부",
 }
+
+NOTICE_BACKED_COSTS = frozenset({"wide_area_transport_charge", "overcrowding_charge", "public_contribution_cash"})
 
 _LAW_TITLES = {
     "school_site_charge": "학교용지 확보 등에 관한 특례법",
     "building_artwork": "문화예술진흥법",
+    "wide_area_transport_charge": "대도시권 광역교통 관리에 관한 특별법",
+    "overcrowding_charge": "수도권정비계획법",
+    "public_contribution_cash": "국토의 계획 및 이용에 관한 법률",
 }
 _RELEVANT_ARTICLES = {
     "school_site_charge": {"제5조", "제5조의2"},
     "building_artwork": {"제9조"},
+    "wide_area_transport_charge": {"제11조", "제11조의2", "제11조의3", "제11조의4"},
+    "overcrowding_charge": {"제12조", "제13조", "제14조", "제15조"},
+    "public_contribution_cash": {"제52조의2"},
 }
 _STATUTE_QUERY_PURPOSES = {
     "school_site_charge": "학교용지부담금 부과 대상, 예외 및 산정 근거 조문 확인",
     "building_artwork": "건축물 미술작품 설치 또는 출연 대상과 산정 근거 조문 확인",
+    "wide_area_transport_charge": "광역교통시설부담금 대상·감면·산정·납부 근거 확인",
+    "overcrowding_charge": "과밀부담금 대상·감면·산정·납부 근거 확인",
+    "public_contribution_cash": "지구단위계획에 따른 공공시설등 설치비용의 현금 납부 근거 확인",
+}
+_MISSING_COST_BASIS = {
+    "school_site_charge": ("분양 대상 주택 세대수·사업유형·면제 근거", "부과 대상 분양가격과 관할 부과 산정 근거"),
+    "building_artwork": ("건축물 용도별 적용 연면적·제외면적", "관할 기준 건축비와 설치·출연 방식"),
+    "wide_area_transport_charge": ("부과 대상 사업의 인허가, 적용 지역·면적, 감면·공제 내역", "관할 부과 산정서 또는 고지서"),
+    "overcrowding_charge": ("과밀억제권역과 대상 건축물·면적, 감면·공제 내역", "관할 부과 산정서 또는 고지서"),
+    "public_contribution_cash": ("확정된 지구단위계획과 관할 협약·조건", "토지 제공·시설 설치와 구분된 현금 금액 및 납부 일정"),
 }
 _ARTICLE = re.compile(r"^(제\s*\d+\s*조(?:\s*의\s*\d+)?)")
 _LAW_HOSTS = {"law.go.kr", "www.law.go.kr", "open.law.go.kr"}
@@ -37,10 +58,11 @@ _WORKBOOK_SUBTOTAL_CELLS = {
 _BONRI_SUBTOTAL_CELL = ("levy_and_charges", "사업수지", "D52", "각종부담금")
 
 
-def statutory_cost_query_plan() -> list[dict[str, str]]:
+def statutory_cost_query_plan(cost_key: str | None = None) -> list[dict[str, str]]:
     return [
         {"tool": "search_law", "query": title, "purpose": _STATUTE_QUERY_PURPOSES[key]}
         for key, title in _LAW_TITLES.items()
+        if cost_key is None or key == cost_key
     ]
 
 
@@ -116,6 +138,18 @@ def _official_law_evidence(key: str, rows: list[dict], expected_date: str | None
         if evidence not in result:
             result.append(evidence)
     return sorted(result, key=lambda item: item["status"] != "verified_article")[:4]
+
+
+def statutory_cost_law_preview(cost_key: str, as_of: date) -> dict[str, Any]:
+    """Load references for a single requested date without adopting a charge."""
+    from use_cases.legal_intelligence import lookup_statutory_cost_laws
+
+    basis = lookup_statutory_cost_laws(as_of, cost_key=cost_key)
+    return {
+        "key": cost_key, "asOf": basis["statutoryCostAsOfDate"], "applicability": "unknown",
+        "lookupStatus": basis["statutoryCostLookupStatus"][_LAW_TITLES[cost_key]],
+        "evidence": _official_law_evidence(cost_key, basis["statutoryCostLawReferences"], as_of.isoformat()),
+    }
 
 
 def _workbook_subtotal(project: dict[str, Any]) -> dict | None:
@@ -235,14 +269,12 @@ def build_statutory_cost_review(
             missing.append("사업 적용일과 산정 기준·요율의 공식 근거")
         if not declared_parcels:
             missing.append("사업 대상 필지와 관할")
-        if key == "school_site_charge":
-            missing.extend(["분양 대상 주택 세대수·사업유형·면제 근거", "부과 대상 분양가격과 관할 부과 산정 근거"])
-        else:
-            missing.extend(["건축물 용도별 적용 연면적·제외면적", "관할 기준 건축비와 설치·출연 방식"])
+        missing.extend(_MISSING_COST_BASIS[key])
         missing.append("기존 사업비 포함 여부와 고지서·납부 확인 자료")
         items.append({
             "key": key, "label": label, "status": "unknown",
             "amountKrw": None, "amountKind": None, "analysisOnly": True,
+            "noticeBackedOnly": key in NOTICE_BACKED_COSTS,
             "legalLookupStatus": _object(legal.get("statutoryCostLookupStatus")).get(_LAW_TITLES[key], "not_requested"),
             "missingInputs": missing, "evidence": law_evidence + common_evidence,
         })

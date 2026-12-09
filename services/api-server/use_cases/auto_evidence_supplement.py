@@ -5,14 +5,8 @@ import statistics
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List
 
-from integrations.market_data import MolitRtmsConnector, lawd_cd_from_pnu
 from storage import list_deal_state_records, load_state, storage_backend, upsert_deal_state_record
 from use_cases.intake_finalize import resolve_address_to_parcel
-from use_cases.market_comparables import (
-    fetch_project_market_comparables,
-    inject_market_comparables,
-    recent_deal_yms,
-)
 
 
 AUTO_SUPPLEMENT_SCHEMA_VERSION = "realytics-auto-evidence-supplement-v1"
@@ -284,13 +278,11 @@ def _supplement_market_benchmark(
 ) -> Dict[str, Any]:
     records = _market_comparables(project_data)
     if not records:
-        records = _fetch_and_inject_market_comparables(project_data)
-    if not records:
         return _failed_attempt(
             pod_key,
             canonical,
             "MOLIT RTMS / project market evidence",
-            "No market comparables were available from project memory or configured public APIs.",
+            "프로젝트에 보관된 시장 비교 근거가 없습니다. 시장성 화면에서 공공 참고자료를 확인하세요.",
         )
 
     prices = [_to_float(record.get("pricePerPy")) for record in records]
@@ -672,25 +664,6 @@ def _market_comparables(project_data: Dict[str, Any]) -> List[Dict[str, Any]]:
             if isinstance(value, list):
                 records.extend([item for item in value if isinstance(item, dict)])
     return records
-
-
-def _fetch_and_inject_market_comparables(project_data: Dict[str, Any]) -> List[Dict[str, Any]]:
-    lawd = None
-    land = project_data.get("land") if isinstance(project_data.get("land"), dict) else {}
-    if land.get("pnu"):
-        lawd = lawd_cd_from_pnu(land.get("pnu"))
-    try:
-        fetched, _diag = fetch_project_market_comparables(
-            project_data,
-            connector=MolitRtmsConnector(),
-            deal_yms=recent_deal_yms(3),
-            lawd_cd=lawd,
-        )
-    except Exception:
-        return []
-    if fetched:
-        inject_market_comparables(project_data, fetched)
-    return fetched
 
 
 def _historical_candidate(project_id: str, canonical: str) -> Dict[str, Any] | None:

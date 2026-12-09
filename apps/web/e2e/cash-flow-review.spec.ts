@@ -117,6 +117,12 @@ async function fixture(page: Page, options: { runConflict?: boolean; saveConflic
     } else if (path.endsWith("/workspace/context")) body = { projectId: "r2-1", projectMemory: { projectName: "R2 검토" }, pageData: {} };
     else if (path.endsWith("/orchestrations")) body = [];
     else if (path.endsWith("/feasibility-workbook/review")) body = { reviewHash: "reviewed-input", terms: { schedule: { construction_start: workingStart } } };
+    else if (path.endsWith("/cashflow-export-eligibility")) {
+      body = { anchorCalculationRunId: url.searchParams.get("anchorCalculationRunId"), scopes: {
+        full: { available: false, missingEngineKeys: ["discount_stress"] },
+        monthly_cashflow: { available: !sourceSequence }, editable_cashflow: { available: true },
+      } };
+    }
     else if (path.endsWith("/calculation-runs")) {
       const engine = url.searchParams.get("engine_key");
       if (engine === "cash_flow_engine") calculationReads += 1;
@@ -400,16 +406,19 @@ for (const firstRowMaximum of [true, false]) {
     await expect(metric.getByText(label, { exact: true })).toBeVisible();
     await page.getByRole("link", { name: "저장된 현금흐름 전체 보기", exact: true }).click();
     await expect(page.getByText(`${label} 발생`, { exact: true })).toBeVisible();
-    await expect(page.getByRole("link", { name: "수식 Excel 다운로드", exact: true })).toHaveAttribute(
-      "href", "/api/projects/r2-1/cashflow/export?anchorCalculationRunId=base-run",
+    await expect(page.getByRole("link", { name: "편집용 사업수지 Excel", exact: true })).toHaveAttribute(
+      "href", "/api/projects/r2-1/cashflow/export?anchorCalculationRunId=base-run&scope=editable_cashflow",
     );
+    await expect(page.getByText(/확인이 필요한 계산 · 할인 스트레스/)).toBeVisible();
+    await expect(page.getByRole("link", { name: "전체 PF 계산서 Excel", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "월별 검토 Excel", exact: true })).toHaveCount(0);
     const mainTable = page.getByRole("table").filter({ has: page.getByRole("columnheader", { name: "Cash-In", exact: true }) });
     await expect(mainTable.locator("tbody tr").nth(index)).toHaveClass(/bg-rose-50/);
     await expect(mainTable.locator("tbody tr").nth(index === 0 ? 1 : 0)).not.toHaveClass(/bg-rose-50/);
     await page.goto("/cashflow-detail?projectId=r2-1", { waitUntil: "domcontentloaded" });
     await expect(page.getByText(`${label} 시점`, { exact: true })).toBeVisible();
-    await expect(page.getByRole("link", { name: "프로젝트 Cash Flow Excel", exact: true })).toHaveAttribute(
-      "href", "/api/projects/r2-1/cashflow/export?anchorCalculationRunId=base-run",
+    await expect(page.getByRole("link", { name: "편집용 사업수지 Excel", exact: true })).toHaveAttribute(
+      "href", "/api/projects/r2-1/cashflow/export?anchorCalculationRunId=base-run&scope=editable_cashflow",
     );
     const legacyTable = page.getByRole("table").filter({ has: page.getByRole("columnheader", { name: "현금유입", exact: true }) });
     await expect(legacyTable.locator("tbody tr").nth(index)).toHaveClass(/bg-rose-50/);

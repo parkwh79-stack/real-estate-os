@@ -21,6 +21,7 @@ export const PROJECT_WORKSPACE_GROUPS = [
   {
     key: "feasibility", label: "사업성", routes: [
       { path: "feasibility", label: "프로젝트 사업성" },
+      { path: "developer-business-plan", label: "시행사 사업계획서" },
       { path: "marketability", label: "시장성" },
       { path: "asset-comparison", label: "자산 비교" },
     ],

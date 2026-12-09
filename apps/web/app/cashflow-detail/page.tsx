@@ -6,7 +6,6 @@ import type { ReactNode } from "react";
 import {
   Calculator,
   CalendarDays,
-  Download,
   FileSpreadsheet,
   Landmark,
   Loader2,
@@ -16,6 +15,7 @@ import {
 import { formatEok } from "../../lib/platform-data";
 import { ProjectPicker, getStoredSelectedProjectId } from "../../components/project/project-picker";
 import { fetchLatestCashflow, type CashflowResult } from "../../lib/project-client";
+import { CashflowExportOptions } from "../../components/feasibility/cashflow-export-options";
 import { cashFlowPeriodLabel } from "../../components/feasibility/cash-flow-period-basis";
 
 const wonToEok = (v?: number): number => (typeof v === "number" ? v / 1e8 : 0);
@@ -56,9 +56,6 @@ export default function CashFlowDetailPage() {
 
   const s = cf?.summary ?? {};
   const sourceSequence = cf?.periodBasis?.kind === "source_sequence";
-  const exportHref = selectedId && cf?.artifactType === "calculation_run" && cf.runId && !loading
-    ? `/api/projects/${encodeURIComponent(selectedId)}/cashflow/export?anchorCalculationRunId=${encodeURIComponent(cf.runId)}`
-    : undefined;
 
   return (
     <div className="space-y-6 pb-8">
@@ -76,17 +73,11 @@ export default function CashFlowDetailPage() {
           <div className="w-72">
             <ProjectPicker value={selectedId} onChange={(id) => void load(id)} label="심사 프로젝트" />
           </div>
-          <a
-            href={exportHref}
-            download
-            aria-disabled={!exportHref}
-            className="inline-flex h-11 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-800 hover:bg-slate-50 aria-disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
-          >
-            <Download className="h-4 w-4" />
-            프로젝트 Cash Flow Excel
-          </a>
         </div>
       </div>
+
+      {selectedId && cf?.artifactType === "calculation_run" && cf.runId && !loading
+        ? <CashflowExportOptions projectId={selectedId} runId={cf.runId} /> : null}
 
       {error ? <p className="text-sm font-bold text-rose-600 dark:text-rose-300">{error}</p> : null}
 

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from math import fsum
+from math import fsum, isclose, isfinite
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from core.calculations import sqm_to_py
 from core.cash_flow_periods import require_monthly_financing_period
+from core.captured_workbook_sales import PRIVATE_HOUSING_PRODUCTS, private_housing_receipt_rows, reviewed_housing_receipts
 from use_cases.cash_flow import CASH_FLOW_REQUEST_TYPE, _external_candidate_request
 from use_cases.cash_flow_dependencies import financial_input_hash
 from use_cases.statutory_cost_selection import statutory_cost_calendar_base_month
@@ -122,7 +124,11 @@ def approved_sale_price_basis(run: dict) -> tuple[dict | None, str | None]:
         and snapshot.get("financialInputHash") == run["financialInputHash"]
     ):
         return None, "basis_input_unavailable"
-    if any(key in snapshot for key in (APPROVED_SALE_PRICE_SELECTION, "statutoryCostSelection", "marketSaleAssumption")):
+    if any(key in snapshot for key in (APPROVED_SALE_PRICE_SELECTION, "marketSaleAssumption")):
+        return None, "basis_input_unavailable"
+    if "capturedWorkbookCashFlow" in snapshot:
+        return _captured_approved_sale_price_basis(run)
+    if "statutoryCostSelection" in snapshot:
         return None, "basis_input_unavailable"
     try:
         require_monthly_financing_period(snapshot)
@@ -132,7 +138,7 @@ def approved_sale_price_basis(run: dict) -> tuple[dict | None, str | None]:
     result = run.get("resultSnapshot")
     monthly = result.get("monthlyCashFlow") if isinstance(result, dict) else None
     if (
-        "capturedWorkbookCashFlow" in snapshot or not base_month
+        not base_month
         or not isinstance(monthly, list) or not monthly or len(monthly) > 601
         or any(not isinstance(row, dict) or row.get("monthIndex") != index
                for index, row in enumerate(monthly))
@@ -181,6 +187,47 @@ def approved_sale_price_basis(run: dict) -> tuple[dict | None, str | None]:
         "calculationRunId": run["calculationRunId"], "financialInputHash": run["financialInputHash"],
         "createdAt": run.get("createdAt"), "baseMonth": base_month,
         "lastMonthIndex": len(monthly) - 1, "products": products,
+    }, None
+
+
+def _captured_approved_sale_price_basis(run: dict) -> tuple[dict | None, str | None]:
+    snapshot = run["inputSnapshot"]
+    base_month = statutory_cost_calendar_base_month(snapshot)
+    result = run.get("resultSnapshot")
+    monthly = result.get("monthlyCashFlow") if isinstance(result, dict) else None
+    capture = snapshot["capturedWorkbookCashFlow"]
+    if (
+        not base_month or not isinstance(monthly, list) or len(monthly) != len(capture["rows"])
+        or result.get("status") != "completed"
+        or result.get("sourceBasis") != "captured_workbook_cash_flow" or result.get("analysisOnly") is not True
+        or result.get("reportEligible") is not False
+        or any(not isinstance(row, dict) or row.get("monthIndex") != index
+               or row.get("period") != capture["rows"][index].get("period") for index, row in enumerate(monthly))
+    ):
+        return None, "calendar_month_unconfirmed"
+    mix = _keyed_rows(snapshot.get("productMix"))
+    products = []
+    for key in sorted(PRIVATE_HOUSING_PRODUCTS):
+        row = mix.get(key, {})
+        units = _whole_number(row.get("units"))
+        area_sqm = row.get("contractAreaSqm")
+        name = row.get("productName")
+        revenue = _whole_number(row.get("totalSalesRevenue"))
+        if (row.get("type") != "apartment" or not units or units > 100_000 or
+                type(area_sqm) not in (int, float) or not isfinite(area_sqm) or not 0 < sqm_to_py(area_sqm) <= 10_000
+                or not isinstance(name, str) or not name.strip() or revenue is None):
+            return None, "housing_breakdown_unconfirmed"
+        products.append({"productId": key, "housingType": name, "unitCount": units,
+                         "contractAreaPy": round(sqm_to_py(area_sqm), 8), "baselineRevenueKrw": revenue})
+    try:
+        private_rows = private_housing_receipt_rows(monthly)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None, "housing_breakdown_unconfirmed"
+    return {
+        "calculationRunId": run["calculationRunId"], "financialInputHash": run["financialInputHash"],
+        "createdAt": run.get("createdAt"), "baseMonth": base_month, "lastMonthIndex": len(monthly) - 1,
+        "basisKind": "captured_workbook", "sourceFileHash": capture["originalFileHash"],
+        "baselineHousingReceiptsKrw": sum(amount for _, amount in private_rows), "products": products,
     }, None
 
 
@@ -244,6 +291,8 @@ def review_approved_sale_price_cash_flow(
     products = {row["productId"]: row for row in basis["products"]}
     if products.keys() != {item.productId for item in selection.products}:
         raise ApprovedSalePriceBasisConflict("이 기준 계산의 일반분양 공동주택 주택형을 모두 대조하세요.")
+    if basis.get("basisKind") == "captured_workbook":
+        return _review_captured_sale_price(project, base_run, source, selection, basis, products, documents)
     request = _external_candidate_request(project, source, allow_program_revenue=True)
     if "programAreaBasis" in source:
         request["programAreaBasis"] = source["programAreaBasis"]
@@ -272,6 +321,69 @@ def review_approved_sale_price_cash_flow(
     request["inputEvidenceIds"] = list(dict.fromkeys([
         *(request.get("inputEvidenceIds") or request.get("evidenceIds") or []),
         *sorted(selection.archive_ids()),
+    ]))
+    return request
+
+
+def _review_captured_sale_price(
+    project: dict, base_run: dict, source: dict, selection: ApprovedSalePriceAdoption,
+    basis: dict, products: dict[str, dict], documents: dict[str, dict],
+) -> dict:
+    # The archived source holds an aggregate. Only reviewer-confirmed type/stage
+    # collections can replace that group. Keep the stored workbook capture intact.
+    if basis["sourceFileHash"] in selection.archive_ids():
+        raise ValueError("재현한 원본의 공동주택 수금은 합계입니다. 주택형별 승인·수금 원본을 별도로 연결하세요.")
+    if len({"".join(item.housingType.casefold().split()) for item in selection.products}) != len(products):
+        raise ValueError("공고의 주택형을 각각 구분해 주세요.")
+    for field in ("priceEvidence", "collectionEvidence"):
+        locators = [(getattr(item, field).archiveId, "".join(getattr(item, field).location.casefold().split()))
+                    for item in selection.products]
+        if len(set(locators)) != len(products):
+            raise ValueError("각 주택형의 분양가와 수금 근거 위치를 구분해 주세요.")
+
+    reviewed = []
+    for item in sorted(selection.products, key=lambda row: row.productId):
+        row = products[item.productId]
+        if item.unitCount != row["unitCount"] or not isclose(item.contractAreaPy, row["contractAreaPy"], rel_tol=0, abs_tol=0.001):
+            raise ApprovedSalePriceBasisConflict("공고의 세대수와 계약면적이 연결한 원본 주택형과 일치하지 않습니다.")
+        if any(period.monthIndex > basis["lastMonthIndex"] for period in item.collections):
+            raise ValueError("수금 계획이 기준 계산의 월별 기간을 벗어났습니다.")
+        reviewed.append({
+            **row, "sourceHousingType": row["housingType"], "housingType": item.housingType,
+            "approvedUnitPriceKrw": item.approvedUnitPriceKrw, "approvedRevenueKrw": item.unitCount * item.approvedUnitPriceKrw,
+            "priceSourceLocator": _locator(item.priceEvidence, documents),
+            "collectionSourceLocator": _locator(item.collectionEvidence, documents),
+            "collections": [month.model_dump() for month in sorted(item.collections, key=lambda period: period.monthIndex)],
+        })
+
+    baseline_result = base_run["resultSnapshot"]
+    total = _whole_number(baseline_result.get("summary", {}).get("totalRevenue"))
+    before = basis["baselineHousingReceiptsKrw"]
+    verified = reviewed_housing_receipts(reviewed, basis["lastMonthIndex"] + 1)
+    after = sum(sum(row.values()) for row in verified)
+    if total is None or not 0 <= before <= total or not 0 < after <= MAX_SAFE_WON or total - before + after > MAX_SAFE_WON:
+        raise ApprovedSalePriceBasisConflict("기존 영업수입과 변경 후 수금 합계의 대사가 필요합니다.")
+
+    request = _external_candidate_request(project, source, allow_captured=True)
+    for key in ("programAreaBasis", "programRevenueBasis", "statutoryCostSelection"):
+        if key in source:
+            request[key] = source[key]
+    request["sourceMetadata"].update(sourceType="captured_workbook_reviewed_sale_price", analysisOnly=True, reportEligible=False)
+    request[APPROVED_SALE_PRICE_SELECTION] = {
+        "schemaVersion": "realytics-approved-sale-price-selection-v1", "analysisOnly": True,
+        "evidenceReviewStatus": "reviewer_confirmed", "basisKind": "captured_workbook",
+        "baseCalculationRunId": selection.baseCalculationRunId, "baseFinancialInputHash": selection.expectedFinancialInputHash,
+        "baseMonth": basis["baseMonth"], "products": reviewed,
+        "baselineTotalRevenueKrw": total, "approvedScenarioTotalRevenueKrw": total - before + after,
+        "changeKrw": after - before,
+        "capturedWorkbookOverlay": {
+            "sourceFileHash": basis["sourceFileHash"], "baselineHousingReceiptsKrw": before,
+            "reviewedHousingReceiptsKrw": after, "financingTreatment": "original_workbook_flows_unchanged",
+        },
+    }
+    request["inputEvidenceIds"] = list(dict.fromkeys([
+        *(request.get("inputEvidenceIds") or request.get("evidenceIds") or []),
+        basis["sourceFileHash"], *sorted(selection.archive_ids()),
     ]))
     return request
 

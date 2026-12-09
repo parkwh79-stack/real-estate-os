@@ -119,6 +119,11 @@ def validate_feasibility_workbook(
         try:
             detected_profile = _detect_profile(probe)
             if detected_profile is None:
+                value_probe = load_workbook(workbook_path, data_only=True, read_only=True)
+                try:
+                    integrity = _formula_integrity(probe, value_probe, max_error_samples, cell_scan_limit=50_000)
+                finally:
+                    value_probe.close()
                 return {
                     "status": "needs_mapping", "profile": "unsupported-workbook-layout",
                     "fileName": workbook_path.name, "sheetCount": len(probe.worksheets),
@@ -127,8 +132,8 @@ def validate_feasibility_workbook(
                     "templateSupport": {"status": "unsupported_layout", "reason": "no_supported_cell_map"},
                     "diagnostics": [{"code": "unsupported_workbook_layout", "severity": "review_required",
                                      "message": "읽을 수 있는 통합문서이지만 지원하는 사업수지 셀 매핑과 다릅니다."}],
-                    "formulaIntegrity": {"status": "not_evaluated"},
-                    "calculationEvidence": {"method": "not_evaluated", "recalculated": False},
+                    "formulaIntegrity": integrity,
+                    "calculationEvidence": {"method": "saved_workbook_cache", "recalculated": False},
                     "schemaReadiness": {"directV2ImportReady": False, "requiresExplicitMapping": True},
                     "recommendations": ["원본값을 문서 검토 후보로 확인하고 시트·셀·단위 매핑을 검토하세요. 수식 재계산과 사업수지 반영은 완료되지 않았습니다."],
                 }
@@ -392,6 +397,8 @@ def _formula_integrity(
     value_wb: Any,
     max_error_samples: int,
     included_sheet_names: Optional[List[str]] = None,
+    *,
+    cell_scan_limit: int | None = None,
 ) -> Dict[str, Any]:
     cached_error_counts: Dict[str, int] = {}
     cached_error_samples: List[Dict[str, Any]] = []
@@ -404,18 +411,35 @@ def _formula_integrity(
     external_reference_count = 0
     external_reference_samples: List[Dict[str, Any]] = []
     included_sheet_set = set(included_sheet_names or [])
-
+    visited_cells = 0
+    truncated = False
     for value_sheet in value_wb.worksheets:
         if included_sheet_set and value_sheet.title not in included_sheet_set:
             continue
         formula_sheet: Worksheet = formula_wb[value_sheet.title]
-        for row in value_sheet.iter_rows():
-            for value_cell in row:
-                raw_formula = formula_sheet[value_cell.coordinate].value
+        dimensions = {}
+        if cell_scan_limit is not None:
+            available = cell_scan_limit - visited_cells
+            dimensions_known = bool(formula_sheet.max_column and formula_sheet.max_row)
+            columns = min(available, formula_sheet.max_column or 256)
+            if not columns:
+                truncated = True
+                break
+            rows = min(available // columns, formula_sheet.max_row or 1_000)
+            dimensions = {"max_col": columns, "max_row": rows}
+            visited_cells += rows * columns
+            truncated |= not dimensions_known or (
+                columns != formula_sheet.max_column or rows != formula_sheet.max_row
+            )
+        for formula_row, value_row in zip(formula_sheet.iter_rows(**dimensions), value_sheet.iter_rows(**dimensions)):
+            for formula_cell, value_cell in zip(formula_row, value_row):
+                raw_formula = formula_cell.value
                 formula = _formula_value(raw_formula)
+                coordinate = getattr(formula_cell, "coordinate", None) or getattr(value_cell, "coordinate", None)
+                is_formula = isinstance(formula, str) and formula.startswith("=")
                 if isinstance(raw_formula, ArrayFormula):
                     array_formula_count += 1
-                if isinstance(formula, str) and formula.startswith("="):
+                if is_formula:
                     formula_count += 1
                     for function_name in re.findall(r"\b(OFFSET|INDIRECT)\s*\(", formula, flags=re.IGNORECASE):
                         name = function_name.upper()
@@ -423,7 +447,7 @@ def _formula_integrity(
                         if len(volatile_formula_samples) < max_error_samples:
                             volatile_formula_samples.append({
                                 "sheetName": value_sheet.title,
-                                "cell": value_cell.coordinate,
+                                "cell": coordinate,
                                 "function": name,
                                 "formula": formula,
                             })
@@ -432,24 +456,24 @@ def _formula_integrity(
                         if len(external_reference_samples) < max_error_samples:
                             external_reference_samples.append({
                                 "sheetName": value_sheet.title,
-                                "cell": value_cell.coordinate,
+                                "cell": coordinate,
                                 "formula": formula,
                             })
-                if isinstance(value_cell.value, str) and value_cell.value.startswith("#"):
+                if value_cell.data_type == "e" and isinstance(value_cell.value, str):
                     cached_error_counts[value_cell.value] = cached_error_counts.get(value_cell.value, 0) + 1
                     if len(cached_error_samples) < max_error_samples:
                         cached_error_samples.append({
                             "sheetName": value_sheet.title,
-                            "cell": value_cell.coordinate,
+                            "cell": coordinate,
                             "value": value_cell.value,
                             "formula": formula,
                         })
-                if isinstance(formula, str) and "#REF!" in formula:
+                if is_formula and "#REF!" in formula.upper():
                     formula_ref_count += 1
                     if len(formula_ref_samples) < max_error_samples:
                         formula_ref_samples.append({
                             "sheetName": value_sheet.title,
-                            "cell": value_cell.coordinate,
+                            "cell": coordinate,
                             "formula": formula,
                         })
 
@@ -468,6 +492,8 @@ def _formula_integrity(
         "hasExternalWorkbookReferences": external_reference_count > 0,
         "hasBlockingFormulaErrors": formula_ref_count > 0 or bool(cached_error_counts),
         "scopedSheetNames": sorted(included_sheet_set) if included_sheet_set else "all",
+        "scanStatus": "partial" if truncated else "complete",
+        **({"cellScanLimit": cell_scan_limit} if cell_scan_limit is not None else {}),
     }
 
 

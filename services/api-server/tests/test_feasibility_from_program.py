@@ -47,6 +47,28 @@ def test_parsed_price_preferred_over_estimate():
     assert item["priceSource"] == "parsed"
 
 
+def test_individual_market_price_cannot_leak_to_a_different_product():
+    apartment = {"type": "apartment", "units": 1, "contractAreaPy": 30, "pricePerPy": 20_000_000}
+    retail = {"type": "상가", "units": 2, "contractAreaPy": 12}
+    project = {"product_mix": [apartment, retail], "market": {"proposedPricePerPy": 30_000_000},
+               "marketProductDepth": {"publicTransactionMedianPerPy": 20_000_000}}
+    incomplete = build_feasibility_from_program(project)
+    assert "total_revenue" not in incomplete["feasibilityInput"]
+    rows = incomplete["productRevenue"]
+    assert rows[0]["pricePerPy"] == 20_000_000
+    assert rows[1]["pricePerPy"] is None
+    assert rows[1]["allowPriceOverride"]
+    retail_id = rows[1]["productId"]
+    options = {"product_prices_per_py": {retail_id: 10_000_000}}
+    project["product_mix"].reverse()
+    result = build_feasibility_from_program(project, options=options)
+    assert result["feasibilityInput"]["total_revenue"] == 840_000_000
+    assert result["productRevenue"][0]["priceSource"] == "user_price_estimate"
+    retail["contractAreaPy"] = 13
+    revised = build_feasibility_from_program(project, options=options)
+    assert "total_revenue" not in revised["feasibilityInput"]
+
+
 def test_multi_parcel_far_uses_weighted_capacity_not_max_far():
     pd = {
         "land": {"area_sqm": 3000},

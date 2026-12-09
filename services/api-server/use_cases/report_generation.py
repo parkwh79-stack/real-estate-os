@@ -25,12 +25,6 @@ from use_cases.report_pdf_publication import (
     readiness_with_pdf_proof,
     verify_bound_publication_pdf,
 )
-from use_cases.report_pdf_publication import (
-    check_report_run_lineage,
-    publication_pdf_proof,
-    readiness_with_pdf_proof,
-    verify_bound_publication_pdf,
-)
 
 REPORT_TEMPLATE_TO_REPORT_SECTION = {
     "cover": "cover",
@@ -419,6 +413,8 @@ def publish_saved_report_use_case(
         "projectSnapshotSchemaVersion": snapshot.get("schemaVersion"),
         "projectSnapshotHash": snapshot_hash,
         "orchestrationRunId": run_id,
+        **({"formalCashFlowBasis": deepcopy(run["artifacts"]["formalCashFlowBasis"])}
+           if (run.get("artifacts") or {}).get("formalCashFlowBasis") else {}),
         "workflow": run.get("workflow"),
         "approvalStatus": run.get("approvalStatus"),
         "approvedBy": approval.get("approved_by") or approval.get("approvedBy"),

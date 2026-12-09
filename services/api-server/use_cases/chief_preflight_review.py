@@ -459,7 +459,9 @@ def _execute_agents(
         if isinstance(score, dict):
             patch["publicPolicyReview"] = {"developabilityScore": score, "analysisOnly": True}
         result["supportScope"] = "existing_developability_review"
-        result["unsupportedTasks"] = ["dedicated_policy_simulation", "public_contribution_optimization"]
+        result["policyScenarioReview"] = {"status": "available_on_request", "workspacePath": "developer-business-plan",
+                                          "section": "public-policy-scenarios"}
+        result["unsupportedTasks"] = ["automatic_statutory_valuation", "legal_approval_optimization"]
 
     input_sources = _reviewed_input_sources(source)
     if input_sources:

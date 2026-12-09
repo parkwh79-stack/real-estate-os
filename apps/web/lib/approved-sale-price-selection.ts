@@ -12,6 +12,12 @@ export type ApprovedPriceSource = { archiveId: string; fileName: string; locatio
 export type SavedApprovedSalePriceSelection = {
   schemaVersion: "realytics-approved-sale-price-selection-v1";
   analysisOnly: true;
+  basisKind?: "captured_workbook";
+  capturedWorkbookOverlay?: {
+    sourceFileHash: string;
+    baselineHousingReceiptsKrw: number;
+    reviewedHousingReceiptsKrw: number;
+  };
   baseCalculationRunId: string;
   baseFinancialInputHash: string;
   baseMonth: string;
@@ -19,6 +25,7 @@ export type SavedApprovedSalePriceSelection = {
   approvedScenarioTotalRevenueKrw: number;
   changeKrw: number;
   products: (ApprovedProduct & {
+    sourceHousingType?: string;
     approvedUnitPriceKrw: number;
     approvedRevenueKrw: number;
     priceSourceLocator: ApprovedPriceSource;
