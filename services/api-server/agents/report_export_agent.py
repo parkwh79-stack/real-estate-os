@@ -263,7 +263,7 @@ class ReportExportAgent:
     def _cash_flow_excerpt_sections(sections: list[tuple[dict, Any]]) -> list[tuple[dict, Any]]:
         cash = next((value for meta, value in sections if meta.get("key") == "summaryCashFlow"), None)
         periods = cash.get("rows") if isinstance(cash, dict) else None
-        if not isinstance(periods, list) or not periods or not all(isinstance(row, dict) for row in periods):
+        if not isinstance(periods, list) or len(periods) <= 12 or not all(isinstance(row, dict) for row in periods):
             return sections
 
         summary = cash.get("summary") or {}
