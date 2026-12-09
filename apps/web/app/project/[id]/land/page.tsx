@@ -589,6 +589,22 @@ export default function LandAnalysisPage() {
     return { parcel, name, key: `${parcel.sequence ?? index}-${name}` };
   });
   const selectedParcel = visibleParcels.find(({ key }) => key === selectedParcelKey);
+  const showInlinePreview = automaticPreviewEligible && !preview?.request.pnus
+    && Boolean(previewBatch && previewBatch.totalParcels > 0);
+  const parcelPreviewResults = previewSession && previewBatch && previewBatch.totalParcels > 0 ? (
+    <ParcelPreviewResults projectId={projectId} session={previewSession} batch={previewBatch} mapUrl={mapUrl}
+      storedPnus={new Set(parcels.map(parcelPnu).filter((pnu): pnu is string => Boolean(pnu)))}
+      manualPnus={preview?.request.pnus} inlineHeading={showInlinePreview ? previewHeading : undefined}
+      busy={running !== null || loading} onRequest={(request) => void runLandPod(request)}
+      onPause={running === "pod" ? pauseLandPod : undefined}
+      onRefreshBatch={supersededBatch && preview ? () => void runLandPod({ ...preview.request, parcelRevision: previewBatch.parcelRevision }, false) : undefined}
+      onSelectBatch={(active) => setLegalPreview((current) => current ? { ...current, active } : null)} />
+  ) : null;
+  const collateralLink = (
+    <Link href={`${projectWorkspaceHref(projectId, "pf-structure", activeTrack)}#collateral-review`} className={actionClass(false)}>
+      감정평가·담보 범위 확인
+    </Link>
+  );
 
   return (
     <div className="space-y-4 pb-8">
@@ -640,11 +656,10 @@ export default function LandAnalysisPage() {
                 {running === "pod" && !preview ? (
                   <button type="button" onClick={pauseLandPod} className={actionClass(false)}>필지 조회 중지</button>
                 ) : null}
-                <Link href={`${projectWorkspaceHref(projectId, "pf-structure", activeTrack)}#collateral-review`} className={actionClass(false)}>
-                  감정평가·담보 범위 확인
-                </Link>
+                {!automaticPreviewEligible ? collateralLink : null}
               </div>
             </div>
+            {showInlinePreview ? <div className="px-3 pb-3 sm:px-5">{parcelPreviewResults}</div> : null}
             <dl className="grid grid-cols-2 gap-x-4 gap-y-3 border-t border-re-border bg-re-subtle px-4 py-3 sm:flex sm:flex-wrap sm:gap-x-8 sm:px-5">
               <SummaryItem label="원장에 저장된 필지" value={parcelCount === 0 ? "등록 자료 없음" : formatCount(parcelCount, "필지")} />
               <SummaryItem label="저장된 PNU" value={pnuLabel} />
@@ -652,17 +667,17 @@ export default function LandAnalysisPage() {
             </dl>
           </section>
 
-          <Panel title="토지·인허가 검토" titleRef={previewHeading}>
+          <Panel title="토지·인허가 검토" titleRef={showInlinePreview ? undefined : previewHeading}>
             {running === "pod" && !preview ? (
               <p role="status" className="mb-3 text-sm text-re-secondary">필지와 공공 토지이용 정보를 확인하는 중입니다.</p>
             ) : null}
-            {preview ? (
+            {preview && !showInlinePreview ? (
               <p className="mb-3 text-sm text-re-secondary">
                 {preview.request.pnus
                   ? "직접 입력한 PNU로 만든 임시 토지조서입니다. 계약금액과 등기 정보는 별도 근거가 필요합니다."
                   : "화면 전용 예비 검토입니다. 예비 검토에서 확인한 필지는 위의 저장된 원장과 별도로 표시됩니다."}
               </p>
-            ) : running !== "pod" ? (
+            ) : !preview && running !== "pod" ? (
               <p className="mb-3 text-sm text-re-secondary">{automaticPreviewEligible && error
                 ? "미리보기를 완료하지 못했습니다. 다시 조회하거나 PNU를 직접 입력하세요."
                 : "미리보기에서 필지와 용도지역을 확인하고, 인허가 근거를 살펴볼 수 있습니다."}</p>
@@ -672,15 +687,7 @@ export default function LandAnalysisPage() {
                 보관 자료와 사업 주소에서 일치하는 필지를 찾지 못했습니다. 지번이 적힌 자료를 추가하거나 PNU를 직접 입력하세요.
               </p>
             ) : null}
-            {previewSession && previewBatch && previewBatch.totalParcels > 0 ? (
-              <ParcelPreviewResults projectId={projectId} session={previewSession} batch={previewBatch} mapUrl={mapUrl}
-                storedPnus={new Set(parcels.map(parcelPnu).filter((pnu): pnu is string => Boolean(pnu)))}
-                manualPnus={preview?.request.pnus}
-                busy={running !== null || loading} onRequest={(request) => void runLandPod(request)}
-                onPause={running === "pod" ? pauseLandPod : undefined}
-                onRefreshBatch={supersededBatch && preview ? () => void runLandPod({ ...preview.request, parcelRevision: previewBatch.parcelRevision }, false) : undefined}
-                onSelectBatch={(active) => setLegalPreview((current) => current ? { ...current, active } : null)} />
-            ) : null}
+            {!showInlinePreview ? parcelPreviewResults : null}
             {preview ? (
               <div className="mb-4">
                 {typeof legalIntelligence.verifiedReferenceCount === "number" ? (
@@ -702,7 +709,10 @@ export default function LandAnalysisPage() {
                   : preview?.request.parcelIndexes ? { reviewedParcelIndexes: preview.request.parcelIndexes } : { parcelOffset: preview?.request.parcelOffset ?? 0 }),
                 rows: previewBatch.rows.filter((row) => row.status === "confirmed" && row.pnu),
               } : undefined} />
-            <Link href={intakeUrl} className="mt-3 inline-block text-sm font-semibold text-re-action underline">토지이용계획·인허가 자료 입력</Link>
+            <div className="mt-3 flex flex-wrap items-center gap-3">
+              <Link href={intakeUrl} className="text-sm font-semibold text-re-action underline">토지이용계획·인허가 자료 입력</Link>
+              {automaticPreviewEligible ? collateralLink : null}
+            </div>
           </Panel>
 
           {activeContext && !loadError ? (
@@ -968,13 +978,14 @@ function ParcelPreviewMap({ projectId, parcelRevision, parcelIndex, pnu, pnus, o
   );
 }
 
-function ParcelPreviewResults({ projectId, session, batch, mapUrl, storedPnus, manualPnus, busy, onRequest, onPause, onSelectBatch, onRefreshBatch }: {
+function ParcelPreviewResults({ projectId, session, batch, mapUrl, storedPnus, manualPnus, inlineHeading, busy, onRequest, onPause, onSelectBatch, onRefreshBatch }: {
   projectId: string;
   session: PreviewSession;
   batch: PreviewParcelBatch;
   mapUrl: string;
   storedPnus: ReadonlySet<string>;
   manualPnus?: string[];
+  inlineHeading?: RefObject<HTMLHeadingElement | null>;
   busy: boolean;
   onRequest: (request: PreviewRequest) => void;
   onPause?: () => void;
@@ -1000,18 +1011,17 @@ function ParcelPreviewResults({ projectId, session, batch, mapUrl, storedPnus, m
   }[batch.scope ?? "registered_ledger"];
 
   return (
-    <div className="mb-4 space-y-3 rounded-re-panel border border-re-border bg-re-subtle p-3 sm:p-4">
+    <div className={`${inlineHeading ? "" : "mb-4"} space-y-3 rounded-re-panel border border-re-border bg-re-subtle p-3 sm:p-4`}>
       <div>
-        <h3 className="text-sm font-bold text-re-text">필지별 조회 진행 · {scopeLabel}</h3>
+        <h3 ref={inlineHeading} tabIndex={inlineHeading ? -1 : undefined}
+          className="text-sm font-bold text-re-text">필지별 조회 진행 · {scopeLabel}</h3>
+        {inlineHeading ? <p className="mt-1 text-xs text-re-secondary">화면 전용 검토 · 원장에 저장되지 않았습니다.</p> : null}
         <p role="status" className="mt-1 text-xs leading-5 text-re-secondary">
           검토 범위 {formatCount(batch.totalParcels, "필지")} 중 {formatCount(rows.length, "필지")} 상태 확인
           {" · "}PNU 확인 {formatCount(confirmed, "필지")} · 후보 확인 {formatCount(ambiguous, "필지")}
           {" · "}미조회 {formatCount(Math.max(0, batch.totalParcels - confirmed - ambiguous - failed), "필지")}
           {" · "}실패 {formatCount(failed, "필지")} · 토지이용 근거 {formatCount(zoned, "필지")}
           {landUseFailed ? ` · 토지이용 조회 실패 ${formatCount(landUseFailed, "필지")}` : null}
-        </p>
-        <p className="mt-1 text-xs text-re-secondary">
-          편입 범위는 토지조서와 승인 도면으로 대사하세요. PNU와 용도지역은 필지별로 확인합니다.
         </p>
       </div>
       {session.batches.length > 1 ? (
@@ -1076,6 +1086,7 @@ function ParcelPreviewResults({ projectId, session, batch, mapUrl, storedPnus, m
           })}
         </ul>
       ) : null}
+      <p className="text-xs text-re-secondary">편입 범위는 토지조서와 승인 도면으로 대사하세요. PNU와 용도지역은 필지별로 확인합니다.</p>
       {mapRow?.pnu ? <ParcelPreviewMap key={batch.parcelRevision + ":" + mapRow.pnu + ":" + mapRow.parcelIndex}
         projectId={projectId} parcelRevision={batch.parcelRevision} parcelIndex={mapRow.parcelIndex}
         pnu={mapRow.pnu} pnus={manualPnus} onClose={() => setMapSelection(null)} /> : null}

@@ -1165,8 +1165,16 @@ function ProjectOrchestrationPage({ projectId, requestedRunId, track }: {
         { cache: "no-store", signal, headers: authHeaders("web") },
       );
       if (!response.ok) throw new Error(await publicationRequestError(response, "기준 계산 목록"));
-      const { choices } = await response.json() as { choices: FormalCashFlowChoice[] };
-      if (!signal?.aborted) setCashFlowChoices(choices);
+      const data = await response.json() as { choices?: FormalCashFlowChoice[] } | null;
+      if (!Array.isArray(data?.choices) || data.choices.some((choice) => (
+        !choice || typeof choice.calculationRunId !== "string" || typeof choice.eligible !== "boolean"
+        || [choice.createdAt, choice.issue, choice.inputHash, choice.resultHash].some(
+          (value) => value !== null && typeof value !== "string"
+        )
+      ))) {
+        throw new Error("기준 계산 목록을 확인하지 못했습니다.");
+      }
+      if (!signal?.aborted) setCashFlowChoices(data.choices);
     } catch (err) {
       if (!signal?.aborted) {
         setCashFlowChoices([]);

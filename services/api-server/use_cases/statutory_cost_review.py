@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+
+import httpx
 
 from agents.legal_permit_route import classify_permit_use
 from use_cases.parcel_pnu_resolution import canonical_project_parcel_rows, parcel_pnu
@@ -27,6 +29,13 @@ _LAW_TITLES = {
     "wide_area_transport_charge": "대도시권 광역교통 관리에 관한 특별법",
     "overcrowding_charge": "수도권정비계획법",
     "public_contribution_cash": "국토의 계획 및 이용에 관한 법률",
+}
+_PUBLIC_STATUTE_IDS = {
+    "school_site_charge": ("000894", "005383"),
+    "building_artwork": ("000836", "003501"),
+    "wide_area_transport_charge": ("000106", "003305"),
+    "overcrowding_charge": ("000266", "004002"),
+    "public_contribution_cash": ("009294", "009419"),
 }
 _RELEVANT_ARTICLES = {
     "school_site_charge": {"제5조", "제5조의2"},
@@ -140,15 +149,51 @@ def _official_law_evidence(key: str, rows: list[dict], expected_date: str | None
     return sorted(result, key=lambda item: item["status"] != "verified_article")[:4]
 
 
+def _published_cost_law_references(cost_key: str, as_of: date) -> list[dict]:
+    """Find fixed public versions without treating edition metadata as approved law evidence."""
+    from use_cases.public_law_history import published_law_edition
+
+    law_id, decree_id = _PUBLIC_STATUTE_IDS[cost_key]
+    title = _LAW_TITLES[cost_key]
+    statutes = [(law_id, title, "법률"), (decree_id, title + " 시행령", "대통령령")]
+    today = datetime.now(timezone(timedelta(hours=9))).date()
+    references = []
+    with httpx.Client(timeout=3, follow_redirects=False, trust_env=False) as client:
+        for official_id, law_title, issuer in statutes:
+            try:
+                selected = published_law_edition(client, law_id=official_id, title=law_title,
+                                                 issuer=issuer, as_of=as_of, today=today)
+            except (httpx.HTTPError, ValueError):
+                continue
+            if selected is None:
+                continue
+            edition, _notice = selected
+            references.append({
+                "sourceType": "official_law",
+                "label": law_title,
+                "status": "reference_only",
+                "locator": {
+                    "url": edition["url"], "versionId": edition["officialVersionId"],
+                    "effectiveDate": edition["effectiveFrom"], "asOfDate": as_of.isoformat(),
+                },
+            })
+    return references
+
+
 def statutory_cost_law_preview(cost_key: str, as_of: date) -> dict[str, Any]:
     """Load references for a single requested date without adopting a charge."""
     from use_cases.legal_intelligence import lookup_statutory_cost_laws
 
     basis = lookup_statutory_cost_laws(as_of, cost_key=cost_key)
+    rows = _official_law_evidence(cost_key, basis["statutoryCostLawReferences"], as_of.isoformat())
+    if not any(row["status"] == "verified_article" for row in rows):
+        published = _published_cost_law_references(cost_key, as_of)
+        existing = {row["locator"]["url"] for row in published}
+        rows = [*published, *(row for row in rows if row["locator"]["url"] not in existing)][:4]
     return {
         "key": cost_key, "asOf": basis["statutoryCostAsOfDate"], "applicability": "unknown",
-        "lookupStatus": basis["statutoryCostLookupStatus"][_LAW_TITLES[cost_key]],
-        "evidence": _official_law_evidence(cost_key, basis["statutoryCostLawReferences"], as_of.isoformat()),
+        "lookupStatus": "reference_found" if rows else basis["statutoryCostLookupStatus"][_LAW_TITLES[cost_key]],
+        "evidence": rows,
     }
 
 

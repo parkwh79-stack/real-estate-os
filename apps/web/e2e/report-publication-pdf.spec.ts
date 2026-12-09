@@ -171,6 +171,7 @@ test("an earlier PF approval can be renewed once the saved report PDF is verifie
     else if (path.endsWith("/workspace/context")) response = { projectId, projectMemory: { projectName: "PF 승인 검증" }, pageData: {} };
     else if (path.endsWith(`/projects/${projectId}`)) response = { project: { name: "PF 승인 검증" } };
     else if (path.endsWith("/orchestrations")) response = [run()];
+    else if (path.endsWith("/orchestrations/pf-review/cash-flow-bases")) response = verified ? { choices: [] } : {};
     else if (path.endsWith(`/orchestrations/${runId}`)) response = run();
     else if (path.endsWith("/market-evidence") || path.endsWith("/snapshots")) response = [];
     else if (path.endsWith(`/orchestrations/${runId}/approve`)) {
@@ -182,6 +183,7 @@ test("an earlier PF approval can be renewed once the saved report PDF is verifie
   });
   await page.goto(`/project/${projectId}/orchestration`, { waitUntil: "domcontentloaded" });
   await expect(page.getByRole("link", { name: "보고서에서 발행용 PDF 검증" })).toHaveAttribute("href", `/project/${projectId}/report?reportId=saved-pf-report`, { timeout: 60_000 });
+  await expect(page.getByText("기준 계산 목록을 확인하지 못했습니다.", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "현재 PDF로 다시 승인" })).toHaveCount(0);
 
   verified = true;
@@ -242,6 +244,10 @@ test("the publication links keep the linked versions when a newer run and report
     else if (path.endsWith("/deal-state-records")) body = { records: [] };
     else if (path.endsWith("/cash-flow/comparison")) body = { availableRuns: [], comparisonHash: "a".repeat(64), selection: null };
     else if (path.endsWith("/orchestrations")) body = [run(newRun), run(oldRun)];
+    else if (path.endsWith("/orchestrations/pf-review/cash-flow-bases")) {
+      await route.fulfill({ status: 503, json: { detail: { error: "calculation_run_authority_unavailable" } } });
+      return;
+    }
     else if (path.endsWith("/orchestrations/" + oldRun)) body = run(oldRun);
     else if (path.endsWith("/orchestrations/" + newRun)) body = run(newRun);
     else if (path.endsWith("/reports")) body = metadata;
@@ -259,6 +265,7 @@ test("the publication links keep the linked versions when a newer run and report
   await page.goto(runUrl, { waitUntil: "domcontentloaded" });
   const linkedRunHeading = page.getByRole("heading", { name: oldRun, exact: true });
   await expect(linkedRunHeading).toBeVisible({ timeout: 60_000 });
+  await expect(page.locator("#formal-pf-cash-flow-status")).toContainText("기준 계산 목록");
   const pdf = page.getByRole("link", { name: "보고서에서 발행용 PDF 검증" });
   await expect(pdf).toHaveAttribute("href", reportUrl);
   await pdf.click();
