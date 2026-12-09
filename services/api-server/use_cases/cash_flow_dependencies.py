@@ -5,6 +5,7 @@ import json
 
 from agents.cash_flow_engine import COST_SCHEDULE_BUCKET_ALIASES
 from core.cash_flow_periods import is_source_sequence, require_stress_calendar_period
+from core.financial_input_validation import FinancialInputError
 
 
 def financial_input_hash(request: dict) -> str:
@@ -59,6 +60,11 @@ def scale_cash_flow_request(base: dict, *, revenue: float, construction: float, 
     such scenarios require a reviewed allocation instead of inventing dates.
     """
     require_stress_calendar_period(base)
+    if base.get("capturedWorkbookCashFlow") is not None or base.get("monthlyFinancing") is not None:
+        raise FinancialInputError(
+            "원본 거래 재현 또는 월별 금융 방식에 맞는 별도 스트레스 계산이 필요합니다.",
+            code="cash_flow_stress_financing_unsupported",
+        )
     request = deepcopy(base)
     amounts = request["sourcesAndUses"]
     def factor(before, after):

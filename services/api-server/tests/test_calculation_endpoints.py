@@ -393,7 +393,7 @@ def test_discount_stress_endpoint_persists_calculation_run_and_metrics():
     runs = runs_res.json()["records"]
     run = next(record for record in runs if record["calculationRunId"] == run_id)
     assert run["engineKey"] == "discount_stress"
-    assert run["engineVersion"] == "discount_stress_v1"
+    assert run["engineVersion"] == "discount_stress_v2"
     assert run["inputEvidenceIds"] == ["evidence:discount-stress-input"]
     assert run["assumptionIds"] == ["assumption:discount-stress-base"]
     assert run["sourceLocator"] == {"documentId": "stress-input", "page": 4}
@@ -403,6 +403,8 @@ def test_discount_stress_endpoint_persists_calculation_run_and_metrics():
     metrics = metrics_res.json()["records"]
     metric_keys = {row["key"] for row in metrics}
     assert "discount_stress.summary.discountStressStageCount" in metric_keys
+    assert "discount_stress.discount10.assumedSaleRate" in metric_keys
+    assert "discount_stress.discount10.minimumExitSaleRate" not in metric_keys
     discount10 = next(row for row in metrics if row["key"] == "discount_stress.discount10.exitSaleRate")
     assert discount10["value"] == 0.6
     assert discount10["sourceLocator"]["sourceType"] == "discount_stress_scenario"

@@ -31,6 +31,7 @@ import {
   type FinancialDecisionBinding,
 } from "../../../../lib/financial-decision-package";
 import { fetchCashFlowDependentRuns, fetchLatestCashflow, fetchSavedCashflow, type CashflowResult } from "../../../../lib/project-client";
+import { CashflowWorkbookEdits } from "../../../../components/feasibility/cashflow-workbook-edits";
 import { CashFlowReviewWorkspace } from "../../../../components/feasibility/cash-flow-review-workspace";
 import { ModelReviewWorkspace } from "../../../../components/feasibility/model-review-workspace";
 import { SavedFeasibilityDiagnosis } from "../../../../components/feasibility/saved-feasibility-diagnosis";
@@ -440,6 +441,9 @@ export default function FeasibilityPage() {
       <CashFlowReviewWorkspace key={projectId} projectId={projectId} cashflow={cashflow}
         recalculatedRunId={recalculation?.projectId === projectId ? recalculation.runId : undefined}
         disabled={loading || running} onCalculated={onMonthlyCalculated} onBusyChange={setRunning} />
+
+      {!loading && cashflow?.artifactType === "calculation_run" && cashflow.runId &&
+        <CashflowWorkbookEdits key={projectId} projectId={projectId} />}
 
       {!loading && cashflow?.artifactType === "calculation_run" && cashflow.runId &&
         <SavedFeasibilityDiagnosis key={JSON.stringify([projectId, cashflow.runId])} projectId={projectId} runId={cashflow.runId}

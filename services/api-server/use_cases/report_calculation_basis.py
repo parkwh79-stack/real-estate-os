@@ -5,6 +5,10 @@ import math
 from use_cases.cash_flow_comparison import content_hash, run_issues, run_summary
 from use_cases.report_permit_schedule import permit_schedule_section, valid_permit_schedule_run
 from use_cases.report_integrated_feasibility import attach_integrated_statement, verify_integrated_statement
+from use_cases.report_discount_stress import (
+    SECTION as STRESS_SECTION, TITLE as STRESS_TITLE,
+    discount_stress_reference, discount_stress_section, validate_discount_stress_basis,
+)
 
 
 CALCULATION_SLOTS = {
@@ -15,6 +19,7 @@ CALCULATION_SLOTS = {
     "unsold_ltv": ("미분양 LTV 시나리오", ("unsold_ltv",)),
     "tranche_recovery": ("트랜치 회수 시나리오", ("tranche_recovery",)),
     "permit_schedule": ("인허가 지연 비교", ("dated_financing",)),
+    "discount_stress": (STRESS_TITLE, ("discount_stress",)),
 }
 CALCULATION_NOTE = (
     "각 항목은 표시된 저장 계산의 입력·결과를 사용합니다. 서로 다른 계산의 입력 정합성이나 실제 약정이 "
@@ -50,7 +55,10 @@ def calculation_issue(run: dict, slot: str) -> str | None:
                 return "Pod 계산의 입력·결과 검증값이 일치하지 않습니다."
         elif (run.get("inputDigest") or {}).get("capturePolicy") != "effective_request_v1":
             return "실제 실행 입력을 보관하지 않은 과거 기록입니다. 다시 계산해 주세요."
-        if slot == "permit_schedule":
+        if slot == "discount_stress":
+            discount_stress_reference(run)
+            valid = True
+        elif slot == "permit_schedule":
             valid = valid_permit_schedule_run(run)
         elif run["engineKey"] == "development_feasibility":
             valid = (source.get("developmentFeasibilityVersion") == result.get("engineVersion")
@@ -78,7 +86,8 @@ def calculation_issue(run: dict, slot: str) -> str | None:
 
 def calculation_choice(run: dict, slot: str) -> dict:
     issue = calculation_issue(run, slot)
-    return {"slot": slot, "label": CALCULATION_SLOTS[slot][0],
+    reference = discount_stress_reference(run) if issue is None and slot == "discount_stress" else {}
+    return {"slot": slot, **reference, "label": CALCULATION_SLOTS[slot][0],
             "calculationRunId": run.get("calculationRunId"), "createdAt": run.get("createdAt"),
             "engineKey": run.get("engineKey"), "eligible": issue is None, "issue": issue,
             "inputHash": content_hash(run["inputSnapshot"]) if issue is None else None,
@@ -115,7 +124,14 @@ def _calculation_block(runs: dict, slot: str) -> dict:
 def calculation_sections(runs: dict, *, note: str = CALCULATION_NOTE) -> dict:
     permit_run = runs.get("permit_schedule")
     appendix = {"permitScheduleComparison": permit_schedule_section(permit_run)} if permit_run else {}
-    if not (runs.keys() - {"permit_schedule"}):
+    stress = runs.get("discount_stress")
+    if stress:
+        reference = discount_stress_reference(stress)
+        appendix[STRESS_SECTION] = discount_stress_section(
+            stress["resultSnapshot"], parent_id=reference["parentCalculationRunId"],
+            financial_hash=reference["financialInputHash"], calculation_id=stress["calculationRunId"],
+        )
+    if not (runs.keys() - {"permit_schedule", "discount_stress"}):
         return appendix
     return {
         **appendix,
@@ -130,6 +146,7 @@ def calculation_sections(runs: dict, *, note: str = CALCULATION_NOTE) -> dict:
 
 
 def attach_calculation_bases(report: dict, runs: dict) -> None:
+    validate_discount_stress_basis(report.get("cashFlowCalculationSnapshot"), runs.get("discount_stress"))
     report["calculationSnapshots"] = deepcopy(runs)
     report["calculationSnapshotsHash"] = content_hash(runs)
     report["reportEligible"] = False
@@ -161,6 +178,7 @@ def verify_calculation_bases(report: dict, *, project_id: str, tenant_id: str | 
                 or (tenant_id is not None and str(run.get("tenantId") or "legacy") != tenant_id)
                 or calculation_issue(run, slot)):
             raise ValueError("Invalid calculation scope or payload")
+    validate_discount_stress_basis(report.get("cashFlowCalculationSnapshot"), runs.get("discount_stress"))
     note = CONNECTED_CALCULATION_NOTE if "financingBasis" in report else CALCULATION_NOTE
     for key, expected in calculation_sections(runs, note=note).items():
         if report["sections"].get(key) != expected:

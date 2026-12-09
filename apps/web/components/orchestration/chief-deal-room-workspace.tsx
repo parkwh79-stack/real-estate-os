@@ -9,10 +9,9 @@ import {
 import { DashboardAtmosphere } from "../dashboard/dashboard-atmosphere";
 import { ProjectWorkspaceLink } from "../layout/project-workspace-link";
 import { isNormalizedLegalEvidenceApprovalEligible } from "../../lib/legal-approval-readiness";
-import { apiBase, authHeaders } from "../../lib/auth-client";
 import { useAuth } from "../auth/auth-context";
 import {
-  clearChiefPreflightMemory, isChiefPreflightResult, readChiefPreflightMemory, rememberChiefPreflight,
+  ChiefPreflightRequestError, clearChiefPreflightMemory, readChiefPreflightMemory, rememberChiefPreflight, requestChiefPreflight,
   type ChiefPreflightMemory, type ChiefPreflightMaterial,
 } from "../../lib/chief-deal-orchestration";
 import { TRACK_LABELS } from "../../lib/workflow-track";
@@ -192,25 +191,11 @@ export function ChiefDealRoomWorkspace({
     setPreflightBusy(true);
     try {
       for (let requestIndex = 0; requestIndex < 3; requestIndex += 1) {
-        const response = await fetch(apiBase + "/projects/" + encodeURIComponent(projectId) + "/chief-orchestration/preflight", {
-          method: "POST",
-          cache: "no-store",
-          headers: { ...authHeaders("web"), "Content-Type": "application/json" },
-          body: JSON.stringify({
-            workflowTrack: track,
-            ...(result ? { previousReview: { receiptId: result.receiptId, resumeState: result.resumeState } } : {}),
-            ...(retryFailed && requestIndex === 0 ? { retryFailed: true } : {}),
-          }),
-          signal: controller.signal,
+        const next = await requestChiefPreflight(projectId, track, result, {
+          signal: controller.signal, retryFailed: retryFailed && requestIndex === 0,
         });
-        if (!response.ok) {
-          if (response.status === 409) result = null;
-          throw new Error("Preflight unavailable");
-        }
-        const body: unknown = await response.json();
-        if (!isChiefPreflightResult(body, projectId, track)) throw new Error("Preflight contract mismatch");
         if (controller.signal.aborted) return;
-        result = body;
+        result = next;
         value = { attemptedRevision: result.inputRevision, result, settled: false, error: false };
         remember(value);
         if (result.reviewLoop.status !== "limit_reached" || !result.reviewLoop.canContinue) break;
@@ -219,7 +204,8 @@ export function ChiefDealRoomWorkspace({
         remember({ ...value, settled: true });
         if (result?.inputRevision !== revision) refreshRef.current();
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof ChiefPreflightRequestError && error.status === 409) result = null;
       if (!controller.signal.aborted) remember({ attemptedRevision: revision, result, settled: true, error: true });
     } finally {
       if (preflightRequest.current === controller) {

@@ -208,6 +208,11 @@ def test_formal_review_recalculates_and_exports_on_one_basis(selected_calculatio
     assert artifacts["integratedFeasibilityStatement"] == statement
     assert stored_report["report"]["integratedFeasibilityStatement"] == statement
     assert "통합 사업수지" in stored_report["report_markdown"]
+    stress = stored_report["report"]["sections"]["discountStressSensitivity"]
+    assert stress["기준 현금흐름 계산"] == record["calculationRunId"]
+    assert stress["민감도 결과"][0]["최소 EXIT 분양률(소수)"] == pytest.approx(0.9)
+    assert stress["민감도 결과"][2]["가정 분양률(소수)"] == 0.6
+    assert "할인 민감도와 최소 EXIT 분양률" in stored_report["report_markdown"]
     check_report_run_lineage(stored_report, run)
     changed_run = deepcopy(run)
     changed_report = {**stored_report, **changed_run["artifacts"]["phase11Report"]}

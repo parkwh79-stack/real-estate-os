@@ -170,3 +170,28 @@ test("a snapshot report can download its own editable workbook as a review draft
   await expect(page.getByRole("button", { name: "최종 발행", exact: true })).toBeDisabled();
   expect(new Set(requests.exports)).toEqual(new Set([calculationRunId]));
 });
+
+test("a saved PF report runs the shared Pod review and opens the real material action", async ({ page }) => {
+  await openReport(page, "analysis");
+  const posts: unknown[] = [];
+  await page.route(`**/api/backend/projects/${projectId}/chief-orchestration/preflight`, async (route) => {
+    posts.push(route.request().postDataJSON());
+    await route.fulfill({ json: {
+      schemaVersion: "realytics-chief-pod-preflight-v1", projectId, workflowTrack: "pf",
+      inputRevision: "c".repeat(64), analysisOnly: true, receiptId: "d".repeat(64), resumeState: {},
+      pods: [{ podKey: "pf_credit", status: "partial", executionStatus: "completed", checks: [] }],
+      materialRequests: [{ itemId: "pf-terms", category: "finance", severity: "high", podKeys: ["pf_credit"],
+        nextActor: "user", description: "본PF 약정서의 만기와 상환 조항을 확인하세요.", acceptableSources: ["대출 약정서"] }],
+      publicLookups: [], handoffs: [{ payload: { fromPod: "feasibility_cashflow", toPod: "pf_credit" } }],
+      reviewLoop: { status: "needs_material", stopReason: "user_material_required", rounds: 1, executedCount: 1,
+        reusedCount: 0, pendingPodKeys: [], canContinue: false },
+    } });
+  });
+  const review = page.getByRole("region", { name: "다음 할 일" });
+  await review.getByRole("button", { name: "Pod 보완자료 확인" }).click();
+  await expect(review.getByRole("status")).toContainText("인계 1건");
+  await expect(review.getByText("본PF 약정서의 만기와 상환 조항을 확인하세요.", { exact: true })).toBeVisible();
+  await expect(review.getByRole("link", { name: "새 초안의 계산 선택" })).toHaveAttribute("href", "#pf-calculation-basis");
+  await expect(page.getByLabel("검토할 보고서 버전")).toHaveValue(reportId);
+  expect(posts).toEqual([{ workflowTrack: "pf" }]);
+});

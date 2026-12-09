@@ -5109,22 +5109,13 @@ def _save_project_cash_flow(project_id: str, request: Request, request_data: Dic
         scenario_run_ids = {}
 
     try:
-        stress_request = build_stress_test_request_from_project({}, stress_input)
-        stress_result = StressTestAgent().run_stress_test(stress_request)
-        stress_payload = stress_test_run_payload(stress_result.model_dump())
-        stress_run = _persist_calculation_run(
-            project_id,
-            engine_key=stress_payload["engineKey"],
-            result=stress_payload["result"],
-            input_data={**stress_input, **stress_request.model_dump(mode="json"), "engineVersion": stress_payload["engineVersion"]},
-            artifact_ref=stress_payload["artifactRef"],
-            effective_input_captured=True,
-        )
+        stress_run = _persist_linked_discount_stress(project_id, run, stress_input)
         discount_stress_run_id = str(stress_run.get("calculationRunId"))
     except FinancialInputError as exc:
-        if exc.code == "cash_flow_stress_period_unconfirmed":
+        if exc.code in {"cash_flow_stress_period_unconfirmed", "cash_flow_stress_financing_unsupported",
+                        "captured_sale_discount_basis_unavailable"}:
             dependent_failures.append({"engines": ["discount_stress"], "status": "not_supported",
-                                       "reason": "cash_flow_stress_period_unconfirmed", "message": "사건·일정의 시간 근거를 확인한 뒤 기간 스트레스를 실행해 주세요."})
+                                       "reason": exc.code, "message": str(exc)})
         else:
             dependent_failures.append({"engines": ["discount_stress"], "status": "failed", "reason": "dependent_stress_failed"})
         discount_stress_run_id = None
@@ -5367,11 +5358,74 @@ def _to_number(value: Any) -> float:
         return 0.0
 
 
+def _persist_linked_discount_stress(project_id: str, cash_flow_run: dict, stress_input: dict) -> dict:
+    from use_cases.captured_sale_discount_stress import DISCOUNT_RATES, calculate_captured_sale_discount
+
+    base = stress_input["baseCashFlowRequest"]
+    if base.get("monthlyFinancing") is not None:
+        raise FinancialInputError(
+            "월별 금융 방식에 맞는 별도의 할인 스트레스 계산이 필요합니다.",
+            code="cash_flow_stress_financing_unsupported",
+        )
+    if "capturedWorkbookCashFlow" in base:
+        dump = calculate_captured_sale_discount(cash_flow_run, base)
+        effective = {**stress_input, "discountRates": list(map(float, DISCOUNT_RATES)),
+                     "analysisOnly": True, "reportEligible": False}
+    else:
+        stress_request = build_stress_test_request_from_project({}, stress_input)
+        dump = StressTestAgent().run_stress_test(stress_request).model_dump()
+        effective = {**stress_input, **stress_request.model_dump(mode="json")}
+    payload = stress_test_run_payload(dump)
+    return _persist_calculation_run(
+        project_id,
+        engine_key=payload["engineKey"],
+        result=payload["result"],
+        input_data={**effective, "engineVersion": payload["engineVersion"]},
+        artifact_ref=payload["artifactRef"],
+        effective_input_captured=True,
+    )
+
+
 @router.post("/{project_id}/stress-test/run")
-def run_project_stress_test(project_id: str, input_data: Dict[str, Any] | None = None):
+def run_project_stress_test(project_id: str, request: Request, input_data: Dict[str, Any] | None = None):
+    if input_data and "anchorCalculationRunId" in input_data:
+        from use_cases.cash_flow_comparison import run_issues
+
+        anchor = input_data["anchorCalculationRunId"]
+        if set(input_data) != {"anchorCalculationRunId"} or not isinstance(anchor, str) or not anchor.strip() or len(anchor) > 256:
+            raise HTTPException(422, "할인 스트레스의 기준 계산 기록만 선택해 주세요.")
+        project = authoritative_project(project_id, request)
+        authorize_request(request, "project:analyze")
+        enforce_project_tenant_scope(request, project)
+        cash_flow_run = _scoped_calculation_run(project_id, request, anchor)
+        if not cash_flow_run:
+            raise HTTPException(404, "선택한 기준 현금흐름 계산을 찾을 수 없습니다.")
+        source = cash_flow_run.get("inputSnapshot") or {}
+        digest = cash_flow_run.get("financialInputHash") or source.get("financialInputHash")
+        if not digest or run_issues(cash_flow_run) or str(cash_flow_run.get("projectId")) != project_id:
+            raise HTTPException(409, "검증된 기준 현금흐름 계산을 선택해 주세요.")
+        base_request = {key: value for key, value in source.items() if key != "financialInputHash"}
+        _, stress_input = dependent_inputs(base_request, cash_flow_run["resultSnapshot"], anchor)
+        try:
+            run = _persist_linked_discount_stress(project_id, cash_flow_run, stress_input)
+        except ValueError as exc:
+            raise HTTPException(409, {"error": getattr(exc, "code", "dependent_stress_failed"), "message": str(exc)}) from exc
+        record_sensitive_project_event(
+            request, event_type="discount_stress_calculated", project_id=project_id,
+            metadata={"calculationRunId": run["calculationRunId"], "parentCalculationRunId": anchor,
+                      "financialInputHash": digest},
+        )
+        return {**run["resultSnapshot"], "calculationRunId": run["calculationRunId"],
+                "parentCalculationRunId": anchor, "financialInputHash": digest}
+
     if project_id not in _project_store():
         raise HTTPException(status_code=404, detail="Project not found")
-    req = build_stress_test_request_from_project(_project_store()[project_id], input_data or {})
+    source_fields = {"parentCalculationRunId", "financialInputHash"}
+    scenario_inputs = {key: value for key, value in (input_data or {}).items() if key not in source_fields}
+    for field in ("sourceLocator", "source_locator"):
+        if isinstance(locator := scenario_inputs.get(field), dict):
+            scenario_inputs[field] = {key: value for key, value in locator.items() if key not in source_fields}
+    req = build_stress_test_request_from_project(_project_store()[project_id], scenario_inputs)
     result = StressTestAgent().run_stress_test(req)
     dump = result.model_dump()
     # Persist as a first-class CalculationRun (covers the discount-stress stages);
@@ -5381,7 +5435,7 @@ def run_project_stress_test(project_id: str, input_data: Dict[str, Any] | None =
         project_id,
         engine_key=payload["engineKey"],
         result=payload["result"],
-        input_data={**(input_data or {}), **req.model_dump(mode="json"), "engineVersion": payload["engineVersion"]},
+        input_data={**scenario_inputs, **req.model_dump(mode="json"), "engineVersion": payload["engineVersion"]},
         artifact_ref=payload["artifactRef"],
         effective_input_captured=True,
     )
@@ -6408,6 +6462,12 @@ def generate_report(project_id: str, request: Request, input_data: Dict[str, Any
                 raise HTTPException(404, str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from exc
+        from use_cases.report_discount_stress import validate_discount_stress_basis
+
+        try:
+            validate_discount_stress_basis(cash_flow_run, calculation_runs.get("discount_stress"))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
         input_data = {key: value for key, value in input_data.items() if key not in {"cashFlowBasis", "calculationBases"}}
     result = generate_and_save_pf_report_use_case(
         report_repository(request),
@@ -9047,6 +9107,29 @@ def get_project_orchestration(project_id: str, run_id: str, request: Request):
     return run
 
 
+TERM_SHEET_STAGES = ("bridge", "main_pf")
+
+
+def _term_sheet_drafts(artifacts: dict) -> dict:
+    primary = artifacts.get("termSheet")
+    stored_stages = artifacts.get("termSheetStages")
+    candidates = stored_stages if isinstance(stored_stages, dict) else {}
+    drafts = {}
+    for stage in TERM_SHEET_STAGES:
+        for candidate in (candidates.get(stage), primary):
+            if not isinstance(candidate, dict) or candidate.get("stage") != stage or not isinstance(candidate.get("markdown"), str) or not candidate["markdown"].strip():
+                continue
+            draft = {**candidate, "status": "draft"}
+            if not (draft.get("facility") or {}).get("status"):
+                draft["markdown"] = (
+                    "> 과거에 저장된 거래조건서 초안입니다. 표준 예시와 단계별 약정 조건을 원본에서 확인하세요.\n\n"
+                    + draft["markdown"]
+                )
+            drafts[stage] = draft
+            break
+    return drafts
+
+
 @router.get("/{project_id}/orchestrations/{run_id}/credit-documents")
 def get_project_orchestration_credit_documents(project_id: str, run_id: str, request: Request):
     """Return the Term Sheet and IC Memo generated during a PF review run."""
@@ -9055,19 +9138,20 @@ def get_project_orchestration_credit_documents(project_id: str, run_id: str, req
     enforce_project_tenant_scope(request, project)
 
     run = orchestration_repository(request).get(project_id, run_id)
-    if not run:
-        raise HTTPException(status_code=404, detail="Orchestration run not found")
-    artifacts = run.get("artifacts", {})
-    term_sheet = artifacts.get("termSheet")
+    if not run or run.get("workflow") != "pf-review":
+        raise HTTPException(status_code=404, detail="PF 심사 실행을 찾을 수 없습니다.")
+    artifacts = run.get("artifacts") or {}
+    stage_drafts = _term_sheet_drafts(artifacts)
+    primary_stage = (artifacts.get("termSheet") or {}).get("stage")
     ic_memo = artifacts.get("icMemo")
-    if term_sheet is None and ic_memo is None:
+    if not stage_drafts and ic_memo is None:
         raise HTTPException(status_code=404, detail="Credit documents were not generated for this run")
     return {
         "schemaVersion": "realytics-credit-documents-v1",
         "projectId": project_id,
         "runId": run_id,
-        "termSheet": term_sheet,
-        "termSheetStages": artifacts.get("termSheetStages") or {},
+        "termSheet": stage_drafts.get(primary_stage),
+        "termSheetStages": stage_drafts,
         "icMemo": ic_memo,
     }
 
@@ -9104,22 +9188,28 @@ def export_project_credit_document(
         export_format = "markdown"
 
     run = orchestration_repository(request).get(project_id, run_id)
-    if not run:
-        raise HTTPException(status_code=404, detail="Orchestration run not found")
+    if not run or run.get("workflow") != "pf-review":
+        raise HTTPException(status_code=404, detail="PF 심사 실행을 찾을 수 없습니다.")
     artifacts = run.get("artifacts", {}) or {}
     document_payload = artifacts.get(artifact_key)
-    if artifact_key == "termSheet" and stage:
-        normalized_stage = stage.strip().lower()
-        if normalized_stage not in {"bridge", "main_pf"}:
-            raise HTTPException(status_code=400, detail="stage must be 'bridge' or 'main_pf'")
-        document_payload = (artifacts.get("termSheetStages") or {}).get(normalized_stage) or document_payload
+    normalized_stage = None
+    if artifact_key == "termSheet":
+        if stage is not None:
+            normalized_stage = stage.strip().lower()
+            if normalized_stage not in TERM_SHEET_STAGES:
+                raise HTTPException(status_code=400, detail="stage must be 'bridge' or 'main_pf'")
+        else:
+            normalized_stage = (document_payload or {}).get("stage")
+        document_payload = _term_sheet_drafts(artifacts).get(normalized_stage)
+        if not document_payload:
+            raise HTTPException(status_code=404, detail="이 심사 실행에 요청한 단계의 거래조건서 초안이 없습니다.")
     if not document_payload:
         raise HTTPException(status_code=404, detail="Credit document was not generated for this run")
 
     from agents.report_export_agent import ReportExportAgent
 
     record = {
-        "report_id": f"{document}-{run_id}",
+        "report_id": f"{document}-{normalized_stage}-{run_id}" if normalized_stage else f"{document}-{run_id}",
         "title": document_payload.get("documentType") or document,
         "report_markdown": document_payload.get("markdown") or "",
         "report": {},
@@ -9139,6 +9229,7 @@ def export_project_credit_document(
         run_id=run_id,
         metadata={
             "document": document,
+            "stage": normalized_stage,
             "format": export_format,
             "fileName": result.get("file_name"),
             "authorization": authz.get("authorization"),

@@ -24,7 +24,7 @@ import {
   normalizeExecutionStatus,
 } from "../../../../components/ui/primitives";
 import { apiBase, authHeaders } from "../../../../lib/auth-client";
-import { isWorkflowTrack } from "../../../../lib/workflow-track";
+import { isWorkflowTrack, type WorkflowTrack } from "../../../../lib/workflow-track";
 import { projectWorkspaceHref } from "../../../../lib/project-navigation";
 import { ProjectWorkspaceLink } from "../../../../components/layout/project-workspace-link";
 import {
@@ -39,6 +39,7 @@ import { CreditDocumentsPanel } from "../../../../components/orchestration/credi
 import { SimilarCasesRagPanel } from "../../../../components/orchestration/similar-cases-rag-panel";
 import { TermAnnotationsPanel } from "../../../../components/orchestration/term-annotations-panel";
 import { PfReportPreview, type ReportPreviewContent } from "../../../../components/feasibility/pf-report-preview";
+import { ReportPodReview } from "../../../../components/feasibility/report-pod-review";
 import { ComparisonReportReview, type ComparisonReportSnapshot, type ReportCashFlowSnapshot, type ReportCalculationSnapshots, type ReportFinancingBasis, type ReportTimingBasis } from "../../../../components/feasibility/comparison-report-review";
 import type { ReportInputReconciliation } from "../../../../components/feasibility/report-input-reconciliation";
 import { CashflowExportOptions } from "../../../../components/feasibility/cashflow-export-options";
@@ -258,7 +259,7 @@ export default function ReportPage() {
 function ReportPreviewPage({ projectId, requestedReportId, track }: {
   projectId: string;
   requestedReportId: string | null;
-  track?: string;
+  track?: WorkflowTrack;
 }) {
   const [project, setProject] = useState<ProjectResponse | null>(null);
   const [templates, setTemplates] = useState<ReportTemplate[]>([]);
@@ -271,6 +272,8 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
   const [latestRun, setLatestRun] = useState<OrchestrationRun | null>(null);
   const [boundRun, setBoundRun] = useState<OrchestrationRun | null>(null);
   const [dealState, setDealState] = useState<DealStateGroups>(EMPTY_GROUPS);
+  const [recordDetailsOpen, setRecordDetailsOpen] = useState(false);
+  const [recordDetailsLoading, setRecordDetailsLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [selectingReport, setSelectingReport] = useState(false);
@@ -360,12 +363,11 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
       setBoundRun(null);
     }
     try {
-      const [projectRes, templateRes, reportsRes, runsRes, recordGroups] = await Promise.all([
+      const [projectRes, templateRes, reportsRes, runsRes] = await Promise.all([
         fetch(`${apiBase}/projects/${projectId}`, { cache: "no-store", headers: authHeaders("web") }),
         fetch(`${apiBase}/projects/${projectId}/report-templates`, { cache: "no-store", headers: authHeaders("web") }),
         fetch(`${apiBase}/projects/${projectId}/reports`, { cache: "no-store", headers: authHeaders("web") }),
         fetch(`${apiBase}/projects/${projectId}/orchestrations`, { cache: "no-store", headers: authHeaders("web") }),
-        fetchDealStateRecordGroups(projectId, 700),
       ]);
       if (!projectRes.ok) throw new Error(await responseError(projectRes));
       if (!templateRes.ok) throw new Error(await responseError(templateRes));
@@ -412,7 +414,6 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
       setReportListsChecked(true);
       setLatestRun(latestRunDetail);
       setBoundRun(selectedBoundRun);
-      setDealState(recordGroups);
       setSelectedTemplateId((current) => current || loadedTemplates[0]?.templateId || "");
     } catch (err) {
       setError(err instanceof Error ? err.message : "보고서 생성 정보를 불러오지 못했습니다.");
@@ -424,6 +425,18 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    if (!recordDetailsOpen) return;
+    let canceled = false;
+    setDealState(EMPTY_GROUPS);
+    setRecordDetailsLoading(true);
+    void fetchDealStateRecordGroups(projectId, 700)
+      .then((groups) => { if (!canceled) setDealState(groups); })
+      .catch(() => { /* The detailed ledger remains available in the evidence workspace. */ })
+      .finally(() => { if (!canceled) setRecordDetailsLoading(false); });
+    return () => { canceled = true; };
+  }, [projectId, recordDetailsOpen]);
 
   async function generateReport() {
     setGenerating(true);
@@ -516,10 +529,10 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
             <ArrowLeft className="h-4 w-4" />
           </Link>
           <div>
-            <p className="text-sm font-semibold text-slate-500">프로젝트 #{projectId}</p>
+            <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">{project?.project?.name ?? "프로젝트 #" + projectId}</p>
             <h2 className="mt-1 text-3xl font-black tracking-tight text-slate-950 dark:text-white">PF 심사보고서</h2>
             <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-500">
-              정식 발행에는 결합된 PF 심사의 독립 승인, 승인 준비도 통과, 내려받을 PDF의 검증이 필요합니다.
+              심사에 사용한 수치와 원본 근거를 확인하고, 필요한 자료를 보완하세요.
             </p>
           </div>
         </div>
@@ -553,6 +566,34 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
       {error?.includes("다중요소 인증") ? <Link href="/settings" className="text-sm font-semibold text-blue-700 underline dark:text-blue-300">계정 보안 설정</Link> : null}
       {message && <Notice tone="good" message={message} />}
 
+      <nav aria-label="보고서 바로가기" className="flex flex-wrap gap-x-4 gap-y-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-blue-800 dark:border-slate-800 dark:bg-slate-900 dark:text-blue-200">
+        <a href="#pf-report-preview" className="hover:underline">보고서 요약</a>
+        <a href="#report-pod-review" className="hover:underline">다음 할 일</a>
+        <a href="#report-saved-evidence" className="hover:underline">저장 근거</a>
+        <a href="#report-version-controls" className="hover:underline">버전·발행</a>
+      </nav>
+      {!loading && !selectingReport ? <ReportPodReview key={projectId + (track ?? "")} projectId={projectId}
+        track={track} links={paragraphLinks?.links ?? []} hasReport={Boolean(report)} hasBoundCashFlow={Boolean(cashflowBasis)} /> : null}
+
+      {!loading && !selectingReport && cashflowBasis ? (
+        <ReportCashflowBasisCard projectId={projectId} track={track}
+          runId={cashflowBasis.runId} hasFormalBasis={cashflowBasis.hasFormalBasis} />
+      ) : null}
+
+      <PfReportPreview
+        key={report?.report_id}
+        supplementalIntegratedStatement={report?.integratedFeasibilityStatement}
+        statementRunId={cashflowBasis?.runId}
+        statementInputHash={cashflowBasis?.financialInputHash}
+        content={report?.report}
+        markdown={report?.report_display_markdown || report?.report_markdown}
+        title={selectedReport?.title}
+        status={selectedReport?.status}
+        version={selectedReport?.version ?? report?.version}
+        loading={loading || selectingReport}
+        evidence={paragraphLinks?.links}
+      />
+
       <ComparisonReportReview projectId={projectId} reportId={report?.report_id} snapshot={report?.report?.cashFlowComparisonSnapshot}
         cashFlowSnapshot={report?.report?.cashFlowCalculationSnapshot}
         calculationSnapshots={report?.report?.calculationSnapshots}
@@ -561,7 +602,7 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
         timingBasis={report?.report?.timingBasis}
         disabled={loading || generating || publishing || selectingReport} onCreated={loadData} onBusyChange={setGenerating} />
 
-      <section className="grid grid-cols-1 gap-4 xl:grid-cols-[1.05fr_0.95fr]">
+      <section id="report-version-controls" className="grid grid-cols-1 gap-4 scroll-mt-24 xl:grid-cols-[1.05fr_0.95fr]">
         <div className="min-w-0 rounded-lg border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -691,25 +732,6 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
         </div>
       </section>
 
-      {!loading && !selectingReport && cashflowBasis ? (
-        <ReportCashflowBasisCard projectId={projectId} track={track}
-          runId={cashflowBasis.runId} hasFormalBasis={cashflowBasis.hasFormalBasis} />
-      ) : null}
-
-      <PfReportPreview
-        key={report?.report_id}
-        supplementalIntegratedStatement={report?.integratedFeasibilityStatement}
-        statementRunId={cashflowBasis?.runId}
-        statementInputHash={cashflowBasis?.financialInputHash}
-        content={report?.report}
-        markdown={report?.report_display_markdown || report?.report_markdown}
-        title={selectedReport?.title}
-        status={selectedReport?.status}
-        version={selectedReport?.version ?? report?.version}
-        loading={loading || selectingReport}
-        evidence={paragraphLinks?.links}
-      />
-
       <section className="grid grid-cols-1 gap-4 xl:grid-cols-[0.9fr_1.1fr]">
         <div className="min-w-0 rounded-lg border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-4 flex items-center gap-2">
@@ -775,11 +797,14 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
           )}
         </div>
 
-        <div className="min-w-0 rounded-lg border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+        <details onToggle={(event) => setRecordDetailsOpen(event.currentTarget.open)} className="min-w-0 self-start rounded-lg border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+          <summary className="cursor-pointer font-bold text-slate-950 dark:text-white">근거 원장 상세</summary>
+          {recordDetailsOpen ? <div className="mt-4">
           <div className="mb-4 flex items-center gap-2">
             <Database className="h-5 w-5 text-slate-700 dark:text-slate-200" />
             <h3 className="font-bold text-slate-950 dark:text-white">보고서 근거 원장</h3>
           </div>
+          {recordDetailsLoading ? <p role="status" className="mb-3 text-sm text-slate-500">근거 원장을 불러오는 중입니다.</p> : null}
           <div className="grid gap-3 md:grid-cols-5">
             <Kpi label="지표" value={`${dealState.metrics.length}건`} />
             <Kpi label="리스크" value={`${dealState.risks.length}건`} />
@@ -831,18 +856,23 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
               </tbody>
             </table>
           </div>
-        </div>
+          </div> : null}
+        </details>
       </section>
 
       <ParagraphEvidenceLinkPanel links={paragraphLinks} fallbackSections={sectionRows} />
+      <CreditDocumentsPanel projectId={projectId} reportRunId={selectedReport?.run_id} />
 
-      {report ? <TemplateApplication report={report} /> : null}
-
-      <EngineMetricsPanel projectId={projectId} />
-      <ConsensusPanel projectId={projectId} />
-      <CreditDocumentsPanel projectId={projectId} />
-      <SimilarCasesRagPanel projectId={projectId} />
-      <TermAnnotationsPanel projectId={projectId} />
+      <details className="rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+        <summary className="cursor-pointer font-bold text-slate-950 dark:text-white">계산·템플릿 진단</summary>
+        <div className="mt-4 space-y-4">
+          {report ? <TemplateApplication report={report} /> : null}
+          <EngineMetricsPanel projectId={projectId} />
+          <ConsensusPanel projectId={projectId} />
+          <SimilarCasesRagPanel projectId={projectId} />
+          <TermAnnotationsPanel projectId={projectId} />
+        </div>
+      </details>
     </div>
   );
 }
@@ -880,8 +910,7 @@ function ParagraphEvidenceLinkPanel({
       ) : null}
       {!hasGeneratedLinks ? (
         <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm font-semibold text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
-          아직 저장된 문단별 근거 링크가 없습니다. 보고서를 생성하면 서버가 Deal State 원장을 읽어
-          `paragraphEvidenceLinks`를 저장합니다.
+          이 버전에 저장된 문단별 근거가 없습니다. Pod 보완자료를 확인한 뒤 근거를 연결한 새 보고서를 생성하세요.
         </div>
       ) : null}
 
@@ -929,7 +958,7 @@ function ParagraphEvidenceLinkPanel({
                 ))
               ) : (
                 <p className="rounded-lg bg-amber-50 p-3 text-xs font-semibold text-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
-                  연결된 저장 근거가 부족합니다. 해당 Pod 실행 또는 source locator 보강이 필요합니다.
+                  이 절에 연결된 근거가 없습니다. <a href="#report-pod-review" className="underline">Pod별 보완 작업</a>에서 확인하세요.
                 </p>
               )}
             </div>

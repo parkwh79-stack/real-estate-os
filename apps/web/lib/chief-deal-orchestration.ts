@@ -2,6 +2,7 @@
 
 import type { StatutoryCostItem } from "../components/feasibility/statutory-cost-workspace";
 import type { PodKey } from "../components/orchestration/chief-deal-room-map";
+import { apiBase, authHeaders } from "./auth-client";
 
 export type ChiefPreflightMaterial = {
   itemId: string;
@@ -201,6 +202,30 @@ export function rememberChiefPreflight(actor: string, scope: string, value: Chie
   while (memory.size > MAX_ENTRIES) memory.delete(memory.keys().next().value!);
   expire();
   return stored;
+}
+
+export class ChiefPreflightRequestError extends Error {
+  constructor(readonly status: number) {
+    super("자료 사전 검토를 조회하지 못했습니다.");
+  }
+}
+
+export async function requestChiefPreflight(projectId: string, track: string, previous: ChiefPreflightResult | null,
+  options: { signal: AbortSignal; retryFailed?: boolean }): Promise<ChiefPreflightResult> {
+  const response = await fetch(apiBase + "/projects/" + encodeURIComponent(projectId) + "/chief-orchestration/preflight", {
+    method: "POST", cache: "no-store",
+    headers: { ...authHeaders("web"), "Content-Type": "application/json" },
+    body: JSON.stringify({
+      workflowTrack: track,
+      ...(previous ? { previousReview: { receiptId: previous.receiptId, resumeState: previous.resumeState } } : {}),
+      ...(options.retryFailed ? { retryFailed: true } : {}),
+    }),
+    signal: options.signal,
+  });
+  if (!response.ok) throw new ChiefPreflightRequestError(response.status);
+  const body: unknown = await response.json();
+  if (!isChiefPreflightResult(body, projectId, track)) throw new Error("자료 사전 검토 응답을 확인할 수 없습니다.");
+  return body;
 }
 
 export function isChiefPreflightResult(value: unknown, projectId: string, track: string): value is ChiefPreflightResult {

@@ -60,6 +60,16 @@ def check_report_run_lineage(report: dict, run: dict) -> None:
             verify_selected_cash_flow_recalculation(basis, artifacts.get("cashFlowRunRequest"), cash_flow)
         except (TypeError, ValueError) as exc:
             raise ReportPublicationConflict("선택한 저장 계산의 입력과 결과를 확인할 수 없습니다.") from exc
+    from use_cases.report_discount_stress import SECTION, discount_stress_section
+
+    sections = body.get("sections") or {}
+    if SECTION in sections:
+        sensitivity = discount_stress_section(
+            artifacts.get("stressTest") or {}, parent_id=basis["calculationRunId"],
+            financial_hash=basis["effectiveInputHash"],
+        ) if isinstance(basis, dict) and basis.get("calculationRunId") and basis.get("effectiveInputHash") else None
+        if sensitivity is None or sections[SECTION] != sensitivity:
+            raise ReportPublicationConflict("할인 민감도와 최소 EXIT가 승인 대상 현금흐름 계산과 일치하지 않습니다.")
     if INTEGRATED_STATEMENT in body or INTEGRATED_STATEMENT_HASH in body or INTEGRATED_STATEMENT in artifacts:
         try:
             if not basis or body.get(INTEGRATED_STATEMENT) != artifacts.get(INTEGRATED_STATEMENT):

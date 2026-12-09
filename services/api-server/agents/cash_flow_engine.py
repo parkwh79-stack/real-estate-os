@@ -407,6 +407,10 @@ def _run_captured_workbook_cash_flow(request: Dict[str, Any]) -> Dict[str, Any]:
     statutory_overlay = (request.get("statutoryCostSelection") or {}).get("capturedWorkbookOverlay")
     if statutory_overlay is not None:
         _apply_captured_statutory_overlay(result, capture["originalFileHash"], statutory_overlay)
+    from use_cases.cashflow_workbook_edits import EDIT_KEY, apply_edit_overlay
+
+    for review in request.get(EDIT_KEY, []):
+        apply_edit_overlay(result, review)
     return result
 
 

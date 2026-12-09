@@ -433,6 +433,14 @@ Typed handoff artifacts currently include:
 - **Request Body**: `{ "review_status": "approved | rejected | needs_revision", "reviewed_by": "credit_officer", "comment": "..." }`
 - **Response**: Updated orchestration run with the handoff review status, review history, and related `agentProgress` review flags.
 
+### `GET /projects/{project_id}/orchestrations/{run_id}/credit-documents`
+
+Returns the Term Sheet and IC Memo drafts stored on the selected PF review execution. Requires `project:read` and project tenant access. `termSheetStages` contains each stored `bridge` or `main_pf` draft whose declared stage matches the key. Missing loan inputs are displayed as missing and sample clauses are marked as references.
+
+### `GET /projects/{project_id}/orchestrations/{run_id}/credit-documents/{document}/export`
+
+Downloads the stored draft as Markdown, PDF, or DOCX with `report:export` and project tenant access. `document` is `term-sheet` or `ic-memo`. Pass `stage=bridge` or `stage=main_pf` to export the corresponding Term Sheet preview on the same run. A missing stage returns 404. The separate PF report publication workflow governs formal publication.
+
 ### `POST /projects/{project_id}/orchestrations/{run_id}/risk-register/{risk_id}/review`
 - **Description**: Review one Risk Register row inside an orchestration run.
 - **Request Body**: `{ "review_status": "approved | waived | needs_revision | resolved", "reviewed_by": "credit_officer", "comment": "...", "waiver_reason": "..." }`

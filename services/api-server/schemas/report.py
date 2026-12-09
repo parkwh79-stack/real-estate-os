@@ -9,12 +9,14 @@ class ReportCashFlowBasis(BaseModel):
     resultHash: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
-ReportCalculationSlot = Literal["feasibility", "pf", "returns", "waterfall", "unsold_ltv", "tranche_recovery", "permit_schedule"]
+ReportCalculationSlot = Literal[
+    "feasibility", "pf", "returns", "waterfall", "unsold_ltv", "tranche_recovery", "permit_schedule", "discount_stress",
+]
 
 
 class ReportCalculationSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    calculationBases: dict[ReportCalculationSlot, ReportCashFlowBasis] = Field(min_length=1, max_length=7)
+    calculationBases: dict[ReportCalculationSlot, ReportCashFlowBasis] = Field(min_length=1, max_length=8)
 
 
 PHASE_11_TEMPLATE = "phase-11-pf-review"

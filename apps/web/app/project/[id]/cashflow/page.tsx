@@ -9,6 +9,7 @@ import { fetchCashFlowDependentRuns, fetchLatestCashflow, fetchSavedCashflow, ty
 import { projectWorkspaceHref } from "../../../../lib/project-navigation";
 import { trancheAmounts, amountInEok } from "../../../../lib/tranche-display";
 import { CashFlowPeriodBasisPanel, cashFlowPeriodLabel, type SavedRunPeriod } from "../../../../components/feasibility/cash-flow-period-basis";
+import { CashflowWorkbookEdits } from "../../../../components/feasibility/cashflow-workbook-edits";
 import { CashflowExportOptions } from "../../../../components/feasibility/cashflow-export-options";
 import { CashFlowPeriodChart } from "../../../../components/feasibility/cash-flow-period-chart";
 import { PfFollowupStatus } from "../../../../components/feasibility/pf-followup-status";
@@ -241,7 +242,8 @@ function CashflowWorkspace({ projectId, requestedRunId, track }: {
       </header>
 
       {cashflow?.artifactType === "calculation_run" && cashflow.runId && !loading && !running && !buildingFeas
-        ? <CashflowExportOptions projectId={projectId} runId={cashflow.runId} /> : null}
+        ? <><CashflowExportOptions projectId={projectId} runId={cashflow.runId} />
+          <CashflowWorkbookEdits key={projectId} projectId={projectId} track={track} /></> : null}
 
       {!viewingSavedRun ? <>
         <CashFlowRecalculationBasisSelector value={recalculationBasis} onChange={setRecalculationBasis} disabled={loading || running || buildingFeas} />

@@ -37,6 +37,8 @@ class ReportExportAgent:
         "senior_ltv": "선순위 LTV", "total_ltv": "총 LTV", "ltv": "LTV", "ltc": "LTC",
         "bestCaseLtv": "최선 LTV", "baseCaseLtv": "기준 LTV", "stressCaseLtv": "스트레스 LTV", "maxLtv": "최대 LTV",
         "exitSalesRate": "Exit 분양률", "exitSaleRate": "Exit 분양률", "exit_sale_rate": "Exit 분양률",
+        "할인율(소수)": "할인율", "가정 분양률(소수)": "가정 분양률", "최소 EXIT 분양률(소수)": "최소 EXIT 분양률",
+        "사업 IRR(소수)": "사업 IRR", "선순위 회수율(소수)": "선순위 회수율",
         "projectIrr": "사업 IRR", "project_irr": "사업 IRR", "equityIrr": "자기자본 IRR", "equity_irr": "자기자본 IRR", "irr": "IRR",
         "profit_margin": "이익률", "profit_on_cost": "원가 대비 수익률", "cost_ratio": "원가 비율", "recoveryRatio": "회수율", "share": "지분율",
         "profitMargin": "이익률", "profitOnCost": "원가 대비 수익률", "breakEvenSaleRate": "손익분기 분양률",
@@ -232,6 +234,11 @@ class ReportExportAgent:
                              if meta.get("key") == "businessFeasibility"), len(rows))
             rows.insert(position, ({"index": "부록", "key": INTEGRATED_STATEMENT, "title": STATEMENT_TITLE},
                                    integrated_statement_document(statement)))
+        from use_cases.report_discount_stress import SECTION, TITLE
+
+        sensitivity = (report.get("sections") or {}).get(SECTION)
+        if sensitivity:
+            rows.append(({"index": "부록", "key": SECTION, "title": TITLE}, sensitivity))
         permit_schedule = (report.get("sections") or {}).get("permitScheduleComparison")
         if permit_schedule:
             permit_run = (report.get("calculationSnapshots") or {}).get("permit_schedule")
@@ -724,6 +731,8 @@ class ReportExportAgent:
                     blocks.append(self._docx_reconciliation(report["calculationReconciliation"]))
                 elif meta.get("key") == "integratedFeasibilityStatement":
                     blocks.append(self._docx_integrated_statement(value))
+                elif meta.get("key") == "discountStressSensitivity":
+                    blocks.append(self._docx_cash_flow_excerpt(value, "민감도 결과"))
                 elif meta.get("key") == "podEvidence":
                     blocks.append(self._docx_empty_pod_evidence(value))
                 elif report.get("financingBasis") and meta.get("key") in {"financialTerms", "fundingStructure", "useOfFunds"}:

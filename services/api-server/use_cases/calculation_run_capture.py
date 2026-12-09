@@ -16,7 +16,7 @@ run that produced them. Nothing is recomputed or invented here.
 from typing import Any, Dict, List
 
 SCENARIO_ENGINE_VERSION = "calculation_scenario_engine_v1"
-DISCOUNT_STRESS_ENGINE_VERSION = "discount_stress_v1"
+DISCOUNT_STRESS_ENGINE_VERSION = "discount_stress_v2"
 
 # Engine-key -> risk-flag code prefixes emitted by ScenarioEngineAgent.
 _FLAG_ROUTING: Dict[str, tuple] = {
@@ -104,10 +104,12 @@ def _discount_stress_metrics(scenarios: List[Dict[str, Any]]) -> Dict[str, Dict[
             continue
         discount_pct = int(round(discount_rate * 100))
         key_prefix = f"discount{discount_pct}"
-        metrics[f"{key_prefix}.exitSaleRate"] = {
+        if f"{key_prefix}.assumedSaleRate" in metrics:
+            continue
+        assumption = {
             "value": sale_rate,
             "unit": "ratio",
-            "label": f"Discount {discount_pct}% exit sale rate",
+            "label": f"{discount_pct}% 할인 시 가정 분양률",
             "sourceLocator": {
                 "sourceType": "discount_stress_scenario",
                 "source": "stressTest.scenarios",
@@ -117,6 +119,34 @@ def _discount_stress_metrics(scenarios: List[Dict[str, Any]]) -> Dict[str, Dict[
                 "saleRate": sale_rate,
             },
         }
+        # Keep the legacy key readable for older clients. Its value is the
+        # assumed sale rate, including in historical snapshots.
+        metrics.setdefault(f"{key_prefix}.exitSaleRate", assumption)
+        metrics.setdefault(f"{key_prefix}.assumedSaleRate", assumption)
+        threshold = scenario.get("exitThreshold") or {}
+        minimum = _num(threshold.get("minimumSaleRate"))
+        if threshold.get("status") == "calculated" and minimum is not None:
+            metrics.setdefault(f"{key_prefix}.minimumExitSaleRate", {
+                "value": minimum,
+                "unit": "ratio",
+                "label": f"{discount_pct}% 할인 시 최소 EXIT 분양률",
+                "sourceLocator": {
+                    **assumption["sourceLocator"],
+                    "path": f"scenarios[key={scenario.get('key')}].exitThreshold.minimumSaleRate",
+                    "basis": "gross_discounted_sales_coverage",
+                },
+            })
+        if (loss := _num(scenario.get("receiptReductionWon"))) is not None:
+            metrics[f"{key_prefix}.housingReceiptReductionWon"] = {
+                "value": loss,
+                "unit": "KRW",
+                "label": f"{discount_pct}% 할인 시 공동주택 수금 감소",
+                "sourceLocator": {
+                    **assumption["sourceLocator"],
+                    "path": f"scenarios[key={scenario.get('key')}].receiptReductionWon",
+                    "basis": "captured_private_housing_price_discount",
+                },
+            }
         senior_recovery = _num(scenario.get("seniorRecoveryRatio"))
         if senior_recovery is not None:
             metrics[f"{key_prefix}.seniorRecoveryRatio"] = {

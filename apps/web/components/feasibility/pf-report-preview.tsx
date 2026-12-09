@@ -217,6 +217,8 @@ export function PfReportPreview({ content, markdown, title, status, version, loa
     ["최대 자금 부족", typeof summary.maxMinus === "number" && summary.maxMinus <= 0 ? Math.abs(summary.maxMinus) : undefined],
     ["기말 현금 잔액", summary.endingCash],
   ] as const;
+  const sensitivity = statementRunId && asRecord(sections.discountStressSensitivity)["기준 현금흐름 계산"] === statementRunId
+    ? sections.discountStressSensitivity : undefined;
   const hasSections = Array.from(sectionOrder.keys()).some((key) => key in sections);
   const published = status === "published";
   const embeddedStatement = content?.integratedFeasibilityStatement;
@@ -250,6 +252,19 @@ export function PfReportPreview({ content, markdown, title, status, version, loa
         </a> : null}
       </header>
 
+      {!loading && snapshot?.calculationRunId ? <dl aria-label="저장된 현금흐름 주요 지표" className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+        {metrics.map(([label, value]) => <div key={label} className={card + " px-3 py-3 sm:px-4"}>
+          <dt className="text-xs font-semibold text-slate-600 dark:text-slate-300">{label}</dt>
+          <dd className="mt-1 break-words text-base font-bold tabular-nums text-slate-950 sm:text-lg dark:text-white">{formatWon(value)}</dd>
+        </div>)}
+      </dl> : null}
+
+      {!loading && sensitivity ? <ReportDisclosure className={card + " px-4 py-3"} title="할인 민감도와 최소 EXIT 분양률">
+        {() => <div className="space-y-3 py-3 text-sm leading-6">
+          <SectionValue value={sensitivity} label="할인 민감도와 최소 EXIT 분양률" />
+        </div>}
+      </ReportDisclosure> : null}
+
       {!loading && statement ? <IntegratedFeasibilityPreview statement={statement} supplemental={supplemental} /> : null}
       {!loading && selectedStatement != null && !statement ? <p role="status" className="text-sm text-amber-800 dark:text-amber-200">
         보고서와 통합 사업수지에 연결된 계산 기록을 확인할 수 없습니다.
@@ -257,13 +272,9 @@ export function PfReportPreview({ content, markdown, title, status, version, loa
 
       {!loading && snapshot?.calculationRunId ? (
         <div className="space-y-3">
-          <dl aria-label="저장된 현금흐름 주요 지표" className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-            {metrics.map(([label, value]) => <div key={label} className={card + " px-3 py-3 sm:px-4"}>
-              <dt className="text-xs font-semibold text-slate-600 dark:text-slate-300">{label}</dt>
-              <dd className="mt-1 break-words text-base font-bold tabular-nums text-slate-950 sm:text-lg dark:text-white">{formatWon(value)}</dd>
-            </div>)}
-          </dl>
-          {cashflow ? <CashFlowPeriodChart cashflow={cashflow} /> : <p className={card + " flex items-center gap-2 p-4 text-sm text-slate-600 dark:text-slate-300"}><BarChart3 className="h-4 w-4 shrink-0" aria-hidden="true" /> 저장된 기간별 현금흐름이 없습니다.</p>}
+          {cashflow ? <ReportDisclosure className={card + " px-4 py-3"} title="현금흐름 그래프">
+            {() => <div className="mt-3"><CashFlowPeriodChart cashflow={cashflow} /></div>}
+          </ReportDisclosure> : <p className={card + " flex items-center gap-2 p-4 text-sm text-slate-600 dark:text-slate-300"}><BarChart3 className="h-4 w-4 shrink-0" aria-hidden="true" /> 저장된 기간별 현금흐름이 없습니다.</p>}
           {cashflow ? <ReportDisclosure className={card + " px-4 py-3"}
             title={<>현금흐름 표 <span className="ml-1 font-normal text-slate-500">({cashflow.monthly.length}개 기간)</span></>}>
             {() => <div className="mt-3">

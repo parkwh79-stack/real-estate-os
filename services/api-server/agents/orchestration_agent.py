@@ -515,6 +515,15 @@ class OrchestrationAgent:
                     )
                 else:
                     report["formalCashFlowBasis"] = deepcopy(selected_cash_flow_basis)
+                    from use_cases.report_discount_stress import SECTION, discount_stress_section
+
+                    sensitivity = discount_stress_section(
+                        report_source.get("stressTest") or {},
+                        parent_id=selected_cash_flow_basis["calculationRunId"],
+                        financial_hash=selected_cash_flow_basis["effectiveInputHash"],
+                    )
+                    if sensitivity is not None:
+                        report["sections"][SECTION] = sensitivity
                     if integrated_statement is not None:
                         attach_integrated_statement(report, integrated_statement,
                             calculation_run_id=selected_cash_flow_basis["calculationRunId"],

@@ -21,10 +21,12 @@ export type ReportCashFlowSnapshot = {
 };
 
 const calculationLabels = { feasibility: "사업성 요약", pf: "PF 지표", returns: "투자 수익률",
-  waterfall: "상환순서 시나리오", unsold_ltv: "미분양 LTV 시나리오", tranche_recovery: "트랜치 회수 시나리오", permit_schedule: "인허가 지연 비교" } as const;
+  waterfall: "상환순서 시나리오", unsold_ltv: "미분양 LTV 시나리오", tranche_recovery: "트랜치 회수 시나리오",
+  permit_schedule: "인허가 지연 비교", discount_stress: "할인 민감도·최소 Exit 분양률" } as const;
 type CalculationSlot = keyof typeof calculationLabels;
 type CalculationChoice = { slot: CalculationSlot; calculationRunId: string; createdAt?: string;
-  engineKey: string; eligible: boolean; issue?: string; inputHash?: string; resultHash?: string; reviewReason?: string };
+  engineKey: string; eligible: boolean; issue?: string; inputHash?: string; resultHash?: string; reviewReason?: string;
+  parentCalculationRunId?: string; financialInputHash?: string; };
 export type ReportCalculationSnapshots = Partial<Record<CalculationSlot, {
   calculationRunId: string;
   createdAt?: string;
@@ -101,8 +103,17 @@ export function ComparisonReportReview({ projectId, reportId, snapshot, cashFlow
 
   const eligible = Boolean(saved?.selection?.saved && saved.comparison && saved.comparison.status !== "incompatible");
   const locked = disabled || busy || loading;
+  useEffect(() => {
+    const boundRun = cashFlowSnapshot?.calculationRunId;
+    if (boundRun && saved?.availableRuns.some((run) => run.calculationRunId === boundRun)) {
+      setCashFlowRunId((current) => current || boundRun);
+    }
+  }, [cashFlowSnapshot?.calculationRunId, saved]);
   const selectedCashFlow = saved?.availableRuns.find((run) => run.calculationRunId === cashFlowRunId);
-  const selectedCalculations = (choices ?? []).filter((choice) => choice.eligible && choice.inputHash && choice.resultHash && selected[choice.slot] === choice.calculationRunId);
+  const compatibleStress = (choice: CalculationChoice) => choice.slot !== "discount_stress" ||
+    Boolean(selectedCashFlow && selectedCashFlow.calculationRunId === choice.parentCalculationRunId);
+  const selectedCalculations = (choices ?? []).filter((choice) => choice.eligible && compatibleStress(choice)
+    && choice.inputHash && choice.resultHash && selected[choice.slot] === choice.calculationRunId);
   const permitRun = calculationSnapshots?.permit_schedule;
   const permitReview = permitRun?.resultSnapshot?.permitScheduleReview;
   const canCreatePf = Boolean(selectedCashFlow?.inputHash && selectedCashFlow?.resultHash) || selectedCalculations.length > 0;
@@ -149,6 +160,24 @@ export function ComparisonReportReview({ projectId, reportId, snapshot, cashFlow
     if (typeof report.report_id !== "string" || !report.report_id) throw new Error("생성된 초안의 저장 번호를 확인하지 못했습니다.");
     await onCreated(report.report_id);
     if (activeEndpoint.current === endpoint) setNotice("비교 검토 초안을 저장했습니다. 아래 저장 보고서에서 다시 열고 내보낼 수 있습니다.");
+  }
+
+  async function runDiscountStress() {
+    if (!selectedCashFlow) return;
+    const stress = await responseBody<{ calculationRunId?: string; parentCalculationRunId?: string }>(
+      await fetch(`${endpoint}/stress-test/run`, {
+        method: "POST", headers: { "Content-Type": "application/json", ...authHeaders("web") },
+        body: JSON.stringify({ anchorCalculationRunId: selectedCashFlow.calculationRunId }),
+      }), "이 기준 계산의 민감도 저장");
+    if (activeEndpoint.current !== endpoint) return;
+    if (!stress.calculationRunId || stress.parentCalculationRunId !== selectedCashFlow.calculationRunId) {
+      throw new Error("현금흐름과 민감도의 기준 실행을 확인할 수 없습니다.");
+    }
+    await loadCalculations();
+    if (activeEndpoint.current === endpoint) {
+      setSelected((current) => ({ ...current, discount_stress: stress.calculationRunId }));
+      setNotice("같은 기준으로 민감도를 저장했습니다. 선택 계산으로 PF 초안을 만들 수 있습니다.");
+    }
   }
 
   async function createPf() {
@@ -210,7 +239,10 @@ export function ComparisonReportReview({ projectId, reportId, snapshot, cashFlow
       <h4 className="font-bold">PF 초안의 계산 기준 선택</h4>
       <p className="mt-2 text-sm text-slate-500">현금흐름·사업성·PF·시나리오와 인허가 지연 비교를 선택할 수 있습니다. 선택한 입력·결과를 보고서에 보관합니다. 서로 다른 실행의 입력 정합성이나 실제 약정이 확인되었다는 뜻은 아닙니다.</p>
       <label className="mt-3 block text-sm font-bold">보고서에 넣을 현금흐름 계산
-        <select value={cashFlowRunId} onChange={(event) => setCashFlowRunId(event.target.value)} disabled={locked}
+        <select value={cashFlowRunId} onChange={(event) => {
+          setCashFlowRunId(event.target.value);
+          setSelected((current) => ({ ...current, discount_stress: undefined }));
+        }} disabled={locked}
           className="mt-2 w-full min-w-0 rounded-lg border border-slate-300 bg-white p-2 dark:border-slate-700 dark:bg-slate-900">
           <option value="">저장 계산 선택</option>
           {(saved?.availableRuns ?? []).map((run) => <option key={run.calculationRunId} value={run.calculationRunId}>
@@ -218,7 +250,11 @@ export function ComparisonReportReview({ projectId, reportId, snapshot, cashFlow
           </option>)}
         </select>
       </label>
-      <button type="button" className={`${button} mt-3`} disabled={locked} onClick={() => void perform(loadCalculations)}>사업성·PF·시나리오 계산 불러오기</button>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <button type="button" className={button} disabled={locked} onClick={() => void perform(loadCalculations)}>사업성·PF·시나리오 계산 불러오기</button>
+        <button type="button" className={button} disabled={locked || !selectedCashFlow?.inputHash || !selectedCashFlow.resultHash}
+          onClick={() => void perform(runDiscountStress)}>이 기준으로 민감도 계산·저장</button>
+      </div>
       {choices !== null ? <div className="mt-3 grid min-w-0 gap-3 sm:grid-cols-2">
         <p className="text-sm text-slate-500 sm:col-span-2">계산 종류별 최근 20개 기록입니다. 사업성·PF·시나리오를 선택하면 해당 절의 미선택 항목은 미확인으로 표시합니다. 인허가 지연 비교는 부록에 연결됩니다. 과거 입력 미보관 기록은 다시 계산해야 합니다.</p>
         {(Object.entries(calculationLabels) as [CalculationSlot, string][]).map(([slot, label]) => <label key={slot} className="min-w-0 text-sm font-bold">보고서에 넣을 {label}
@@ -226,12 +262,16 @@ export function ComparisonReportReview({ projectId, reportId, snapshot, cashFlow
             aria-label={`보고서에 넣을 ${label}`}
             value={selected[slot] ?? ""} disabled={locked} onChange={(event) => setSelected((current) => ({ ...current, [slot]: event.target.value }))}>
             <option value="">미선택</option>
-            {choices.filter((choice) => choice.slot === slot).map((choice) => <option key={choice.calculationRunId} value={choice.calculationRunId} disabled={!choice.eligible}>
+            {choices.filter((choice) => choice.slot === slot && compatibleStress(choice)).map((choice) => <option key={choice.calculationRunId} value={choice.calculationRunId} disabled={!choice.eligible}>
               {choice.reviewReason ? `${choice.reviewReason} · ` : ""}{choice.createdAt || "시각 미기록"} · {choice.calculationRunId.slice(-8)}{choice.issue ? ` · ${choice.issue}` : ""}
             </option>)}
           </select>
+          {slot === "discount_stress" && !choices.some((choice) => choice.slot === slot && choice.eligible && compatibleStress(choice))
+            ? <span className="mt-1 block text-xs font-normal text-slate-600 dark:text-slate-300">
+              {selectedCashFlow ? "이 계산에 연결된 민감도 결과를 먼저 저장하세요." : "민감도와 같은 기준 현금흐름을 먼저 선택하세요."}
+            </span> : null}
         </label>)}
-        {!choices.some((choice) => choice.eligible) ? <p className="text-sm text-amber-700 sm:col-span-2">선택 가능한 추가 계산이 없습니다. 해당 분석을 실행·저장한 뒤 다시 불러오세요.</p> : null}
+        {!choices.some((choice) => choice.eligible && compatibleStress(choice)) ? <p className="text-sm text-amber-700 sm:col-span-2">선택 가능한 추가 계산이 없습니다. 해당 분석을 실행·저장한 뒤 다시 불러오세요.</p> : null}
       </div> : null}
       <button type="button" className={`${button} mt-3`} disabled={locked || !canCreatePf} onClick={() => void perform(createPf)}>선택 계산으로 PF 초안 생성</button>
       {!loading && !saved?.availableRuns.length ? <p className="mt-2 text-sm text-amber-700">선택 가능한 현금흐름 계산이 없습니다. 사업성 화면에서 현금흐름 계산을 저장한 뒤 다시 불러오세요.</p> : null}

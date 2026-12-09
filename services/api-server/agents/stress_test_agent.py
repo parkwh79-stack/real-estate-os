@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import datetime
+from math import isfinite
 from typing import Any, Dict, List, Optional
 
 from agents.cash_flow_engine import run_cash_flow_engine
 from core.financial_input_validation import FinancialInputError, require_finite_numbers
 from core.calculations import (
+    calculate_exit_sale_rate,
     calculate_irr_annualized,
     calculate_profit_margin,
     simulate_waterfall,
 )
 from schemas.stress_test import (
+    StressExitThreshold,
     StressScenarioDriver,
     StressScenarioResult,
     StressTestRequest,
@@ -44,6 +47,9 @@ class StressTestAgent:
         self._validate_parent_amounts(request)
         schedule = request.schedule or StressTestSchedule()
         scenarios = request.scenarios or DEFAULT_STRESS_SCENARIOS
+        from use_cases.cash_flow_dependencies import financial_input_hash
+
+        base_hash = financial_input_hash(request.baseCashFlowRequest) if request.baseCashFlowRequest is not None else None
         sorted_tranches = sorted(request.pfStructure, key=lambda t: t.priority)
         pf_amount = request.pfAmount or sum(t.amount for t in sorted_tranches)
 
@@ -60,6 +66,7 @@ class StressTestAgent:
             analysisType=self.analysis_type,
             scenarioCount=len(results),
             hurdleRate=request.hurdleRate,
+            baseFinancialInputHash=base_hash,
             scenarios=results,
             worstCaseKey=worst.key if results else None,
             firstLossScenarioKey=first_loss.key if first_loss else None,
@@ -142,11 +149,57 @@ class StressTestAgent:
             projectIrr=round(project_irr, 6) if project_irr is not None else None,
             projectIrrStatus=self._irr_status(project_irr, request.hurdleRate),
             meetsHurdle=project_irr is not None and project_irr >= request.hurdleRate,
+            exitThreshold=self._exit_threshold(request, driver, pf_amount, adjusted_finance),
             seniorRecoveryRatio=round(senior_ratio, 4) if senior_ratio is not None else None,
             seniorStatus=senior_status,
             statusLabel=_SENIOR_STATUS_LABELS.get(senior_status, senior_status),
             cashflowSource=cashflow_source,
             cashflowDiagnostics=cashflow_diagnostics,
+        )
+
+    @staticmethod
+    def _exit_threshold(
+        request: StressTestRequest, driver: StressScenarioDriver, pf_amount: float, finance_cost: float,
+    ) -> StressExitThreshold:
+        """Evaluate aggregate PF coverage on a linked financial basis."""
+        def missing(reason: str) -> StressExitThreshold:
+            return StressExitThreshold(status="unavailable", reason=reason)
+
+        def known(value) -> bool:
+            return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+
+        base = request.baseCashFlowRequest
+        if base is None:
+            return missing("saved_cash_flow_basis_required")
+        if "capturedWorkbookCashFlow" in base or "monthlyFinancing" in base:
+            return missing("funding_policy_unsupported")
+        amounts = base.get("sourcesAndUses") or {}
+        revenues, costs = amounts.get("revenue") or {}, amounts.get("cost") or {}
+        revenue, base_finance = revenues.get("totalSalesRevenue"), costs.get("financialCost")
+        if not known(revenue) or revenue <= 0 or not 0 <= driver.discountRate < 1:
+            return missing("positive_full_sales_required")
+        if not known(base_finance) or base_finance < 0 or finance_cost < 0:
+            return missing("finance_cost_required")
+        tranches = base.get("pfStructure") or []
+        principals = [row.get("amount") for row in tranches if isinstance(row, dict)]
+        funding = (amounts.get("funding") or {}).get("pfLoan")
+        if tranches:
+            if len(principals) != len(tranches) or not all(known(value) and value >= 0 for value in principals):
+                return missing("pf_principal_required")
+            funding = sum(principals)
+        if not known(funding) or funding <= 0 or funding != pf_amount:
+            return missing("pf_principal_required")
+
+        full_sales = revenue * (1 - driver.discountRate)
+        repayment_need = pf_amount + finance_cost
+        if not all(isfinite(value) for value in (full_sales, finance_cost, repayment_need)) or full_sales <= 0:
+            return missing("threshold_amount_unavailable")
+        rate = calculate_exit_sale_rate(pf_amount, finance_cost, full_sales)
+        if not isfinite(rate):
+            return missing("threshold_amount_unavailable")
+        return StressExitThreshold(
+            status="calculated", minimumSaleRate=rate, pfPrincipalWon=pf_amount,
+            financeCostWon=finance_cost, repaymentNeedWon=repayment_need, discountedFullSalesWon=full_sales,
         )
 
     def _adjusted_finance_cost(

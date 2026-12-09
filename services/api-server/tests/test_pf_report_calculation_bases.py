@@ -79,6 +79,52 @@ def test_all_sections_save_reopen_export_same_calculations_after_project_changes
         if fmt == "docx": assert downloaded.content.startswith(b"PK")
 
 
+def test_discount_stress_report_freezes_exact_cash_flow_and_separates_assumed_from_minimum(project):
+    client, pid, _ = project
+    cash_result = client.post(f"/projects/{pid}/cash-flow/run", json={})
+    assert cash_result.status_code == 200, cash_result.text
+    cash = saved_run(client, pid, cash_result.json()["calculationRunId"])
+    stress_response = client.post(f"/projects/{pid}/stress-test/run",
+                                  json={"anchorCalculationRunId": cash["calculationRunId"]})
+    assert stress_response.status_code == 200, stress_response.text
+    stress = saved_run(client, pid, stress_response.json()["calculationRunId"])
+    severe = next(row for row in stress["resultSnapshot"]["scenarios"] if row["key"] == "severe")
+    threshold = severe["exitThreshold"]
+    assert threshold["status"] == "calculated"
+    assert severe["saleRate"] == 0.6
+    assert threshold["minimumSaleRate"] == pytest.approx(
+        (1200 + threshold["financeCostWon"]) / (2800 * 0.90))
+    assert threshold["minimumSaleRate"] != severe["saleRate"]
+    choices = client.get(f"/projects/{pid}/reports/calculation-bases").json()["records"]
+    choice = next(row for row in choices if row["calculationRunId"] == stress["calculationRunId"])
+    assert choice["parentCalculationRunId"] == cash["calculationRunId"]
+    assert choice["financialInputHash"] == cash["financialInputHash"]
+
+    def choose(run):
+        return {"calculationRunId": run["calculationRunId"], "inputHash": content_hash(run["inputSnapshot"]),
+                "resultHash": content_hash(run["resultSnapshot"])}
+
+    selection = {"calculationBases": {"discount_stress": choose(stress)}}
+    endpoint = f"/projects/{pid}/reports/generate"
+    assert client.post(endpoint, json=selection).status_code == 409
+    different_base = upsert_calculation_run_record(pid, {**cash, "calculationRunId": "same-input-different-run"})
+    assert client.post(endpoint, json={**selection, "cashFlowBasis": choose(different_base)}).status_code == 409
+    response = client.post(endpoint, json={**selection, "cashFlowBasis": choose(cash)})
+    assert response.status_code == 200, response.text
+    generated = response.json()
+    snapshot = generated["report"]["calculationSnapshots"]["discount_stress"]
+    assert snapshot == stress
+    section = generated["report"]["sections"]["discountStressSensitivity"]
+    assert section["기준 현금흐름 계산"] == cash["calculationRunId"]
+    assert section["민감도 결과"][2]["가정 분양률(소수)"] == 0.6
+    assert section["민감도 결과"][2]["최소 EXIT 분양률(소수)"] == threshold["minimumSaleRate"]
+    assert "할인 민감도와 최소 EXIT 분양률" in generated["report_markdown"]
+    change_project(project)
+    reopened = client.get(f"/projects/{pid}/reports/{generated['report_id']}")
+    assert reopened.status_code == 200, reopened.text
+    assert reopened.json()["report"]["sections"]["discountStressSensitivity"] == section
+
+
 def test_partial_selection_never_fills_unselected_sections_with_current_project(selected):
     client, pid, runs, selections = selected
     result = client.post(f"/projects/{pid}/reports/generate", json={"calculationBases": {"pf": selections["pf"]}})

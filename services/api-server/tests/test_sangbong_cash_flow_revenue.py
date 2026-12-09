@@ -169,6 +169,113 @@ def test_source_capture_content_is_bound_including_provenance_and_controls(key, 
         run_cash_flow_engine(request)
 
 
+def test_saved_general_sale_discount_only_scales_verified_housing_receipts(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from main import app
+    from routers import projects
+    from storage import upsert_calculation_run_record
+    from use_cases.cash_flow_comparison import content_hash
+    from use_cases.cash_flow_dependencies import financial_input_hash
+
+    monkeypatch.setattr(projects, "verified_actor_id", lambda _: "synthetic-reviewer")
+    client = TestClient(app)
+    created = client.post("/projects/", json={"project": {"name": "Synthetic captured sale discount"}})
+    pid = created.json()["id"]
+    study = _captured_study()
+    study["project_id"] = pid
+    for row, column in zip(study["monthly_cash_flow"], ("J", "K"), strict=True):
+        row["source_locator"]["cell"] = f"{column}115:{column}239"
+    days = study["monthly_cash_flow"]
+    days[0]["cash_in"] = {"row_132_환입금": 5}
+    days[1]["cash_in"] = {"row_123_공동주택": 90}
+    study["raw_import"]["sourceFinancialInputHash"] = captured_study_financial_binding(study)
+    base = build_cash_flow_run_request_from_feasibility_study(study)
+    assert "capturedWorkbookCashFlow" in base
+    snapshot = run_cash_flow_engine(base)
+    digest = financial_input_hash(base)
+    cash_flow_id = "captured-sale-discount-anchor"
+    saved = upsert_calculation_run_record(pid, {
+        "calculationRunId": cash_flow_id, "engineKey": "cash_flow_engine", "financialInputHash": digest,
+        "status": "completed", "inputSnapshot": {**base, "financialInputHash": digest}, "resultSnapshot": snapshot,
+    })
+    endpoint = f"/projects/{pid}/stress-test/run"
+    payload = {"anchorCalculationRunId": cash_flow_id}
+    try:
+        assert client.post(endpoint, json={**payload, "totalRevenue": 1}).status_code == 422
+        response = client.post(endpoint, json=payload)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["parentCalculationRunId"] == cash_flow_id and result["financialInputHash"] == digest
+        assert result["analysisOnly"] is True and result["reportEligible"] is False
+        scenarios = result["scenarios"]
+        assert [row["receiptReductionWon"] for row in scenarios] == [0, 9, 18]
+        assert [row["endingCashWon"] for row in scenarios] == [25, 16, 7]
+        assert [row["peakFundingNeedWon"] for row in scenarios] == [75, 75, 75]
+        assert scenarios[1]["monthlyResults"][0]["netCashFlowBeforeAllFinancingWon"] == -75
+        assert scenarios[1]["monthlyResults"][1]["sourceLocator"]["cell"] == "K123"
+        assert all(row["exitThreshold"] == {"status": "unavailable", "reason": "confirmed_repayment_basis_required"}
+                   for row in scenarios)
+        assert client.get(f"/projects/{pid}/calculation-runs/{cash_flow_id}").json()["resultSnapshot"] == snapshot
+        choices = client.get(f"/projects/{pid}/reports/calculation-bases").json()["records"]
+        child = next(row for row in choices if row["calculationRunId"] == result["calculationRunId"])
+        assert child["eligible"] and child["parentCalculationRunId"] == cash_flow_id
+        choose = {key: child[key] for key in ("calculationRunId", "inputHash", "resultHash")}
+        report = client.post(f"/projects/{pid}/reports/generate", json={
+            "cashFlowBasis": {"calculationRunId": cash_flow_id, "inputHash": content_hash(saved["inputSnapshot"]),
+                              "resultHash": content_hash(snapshot)},
+            "calculationBases": {"discount_stress": choose},
+        })
+        assert report.status_code == 200, report.text
+        section = report.json()["report"]["sections"]["discountStressSensitivity"]
+        assert section["민감도 결과"][1]["수금 감소(원)"] == 9
+        assert "대출 약정" in section["민감도 결과"][1]["최소 EXIT 상태"]
+
+        from test_cashflow_workbook_edits import edit_file, upload
+        from use_cases.cashflow_editable_export import editable_cashflow_inputs
+        from use_cases.cashflow_workbook_edits import MONTHS, _monthly_layout
+
+        edited_file = edit_file(saved, edits=[("summary", "B11", 11)])
+        preview = upload(client, "preview", edited_file, project_id=pid)
+        assert preview.status_code == 200, preview.text
+        applied = upload(client, "apply", edited_file, preview.json()["previewHash"], project_id=pid)
+        assert applied.status_code == 200, applied.text
+        edited = applied.json()
+        edited_stress = client.post(endpoint, json={"anchorCalculationRunId": edited["calculationRunId"]})
+        assert edited_stress.status_code == 200, edited_stress.text
+        edited_result = edited_stress.json()
+        assert edited_result["parentCalculationRunId"] == edited["calculationRunId"]
+        edited_saved = client.get(f"/projects/{pid}/calculation-runs/{edited['calculationRunId']}").json()
+        assert edited_result["financialInputHash"] == edited_saved["financialInputHash"]
+        assert [row["endingCashWon"] for row in edited_result["scenarios"]] == [36, 27, 18]
+        assert [row["receiptReductionWon"] for row in edited_result["scenarios"]] == [0, 9, 18]
+        child = next(row for row in client.get(f"/projects/{pid}/reports/calculation-bases").json()["records"]
+                     if row["calculationRunId"] == edited_result["calculationRunId"])
+        edited_report = client.post(f"/projects/{pid}/reports/generate", json={
+            "cashFlowBasis": {"calculationRunId": edited_saved["calculationRunId"],
+                              "inputHash": content_hash(edited_saved["inputSnapshot"]),
+                              "resultHash": content_hash(edited_saved["resultSnapshot"])},
+            "calculationBases": {"discount_stress": {key: child[key] for key in choose}},
+        })
+        assert edited_report.status_code == 200, edited_report.text
+        edited_section = edited_report.json()["report"]["sections"]["discountStressSensitivity"]
+        assert edited_section["기준 현금흐름 계산"] == edited_saved["calculationRunId"]
+        assert edited_section["민감도 결과"][1]["기말 잔액(원)"] == 27
+        row_index = next(index for index, (_, field, key, _) in enumerate(
+            _monthly_layout(editable_cashflow_inputs(saved)), start=5)
+            if field == "receiptsWon" and key and key.startswith("row_123_"))
+        changed_income = edit_file(saved, edits=[(MONTHS, f"D{row_index}", 80)])
+        preview = upload(client, "preview", changed_income, project_id=pid)
+        assert preview.status_code == 200, preview.text
+        applied = upload(client, "apply", changed_income, preview.json()["previewHash"], project_id=pid)
+        assert applied.status_code == 200, applied.text
+        unavailable = client.post(endpoint, json={"anchorCalculationRunId": applied.json()["calculationRunId"]})
+        assert unavailable.status_code == 409
+        assert unavailable.json()["detail"]["error"] == "captured_sale_discount_basis_unavailable"
+    finally:
+        assert client.delete(f"/projects/{pid}").status_code == 200
+
+
 def test_incomplete_revenue_cannot_be_calculated_as_zero():
     request = _request([("sales", "sales_revenue", None)])
     with pytest.raises(ValueError, match="미확인 금액"):
