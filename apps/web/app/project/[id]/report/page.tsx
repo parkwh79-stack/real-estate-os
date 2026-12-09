@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { PfLiquiditySizing } from "../../../../components/feasibility/pf-liquidity-sizing";
 import { useParams, useSearchParams } from "next/navigation";
 import {
   AlertCircle,
@@ -594,6 +595,10 @@ function ReportPreviewPage({ projectId, requestedReportId, track }: {
         evidence={paragraphLinks?.links}
       />
 
+      {report?.report?.cashFlowCalculationSnapshot?.calculationRunId ? <PfLiquiditySizing
+        key={report.report.cashFlowCalculationSnapshot.calculationRunId}
+        projectId={projectId} runId={report.report.cashFlowCalculationSnapshot.calculationRunId}
+        supportsReplacement={(report.report.cashFlowCalculationSnapshot.inputSnapshot?.capturedWorkbookCashFlow as { sourceProfile?: string } | undefined)?.sourceProfile === "sangbong-sale-feasibility"} /> : null}
       <ComparisonReportReview projectId={projectId} reportId={report?.report_id} snapshot={report?.report?.cashFlowComparisonSnapshot}
         cashFlowSnapshot={report?.report?.cashFlowCalculationSnapshot}
         calculationSnapshots={report?.report?.calculationSnapshots}

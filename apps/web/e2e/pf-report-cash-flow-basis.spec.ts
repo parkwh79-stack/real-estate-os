@@ -277,3 +277,61 @@ test("duplicate creation is blocked and a response after navigation is ignored",
   await expect(page.locator('[aria-label="PF 초안에 고정된 현금흐름"]')).toHaveCount(0);
   expect(posts.length).toBeLessThanOrEqual(1);
 });
+
+test("PF funding draft is bound to the report's cash flow, reopened and downloaded", async ({ page }) => {
+  const { panel, selector, snapshot } = await fixture(page);
+  const paymentPlan = {
+    calculationRunId: "sizing-saved-9",
+    inputSnapshot: { parentCalculationRunId: snapshot.calculationRunId, stage: "main_pf", basisMode: "supplemental" },
+    resultSnapshot: {
+      sizing: { status: "covered_through_maturity", drawMonth: "2026-01", principalWon: 500, minimumCashWon: 0,
+        firstShortfallMonth: "2026-01", minimumProjectedCashWon: 0, firstUncoveredMonth: null,
+        endingOutstandingPrincipalWon: 0, maturityShortfallWon: 0,
+        monthly: [{ month: "2026-01", monthIndex: 9, sourceCell: "S240", baseClosingCashWon: -500,
+          drawWon: 500, interestWon: 0, feeWon: 0, principalRepaidWon: 0, projectedClosingCashWon: 0 }] },
+      baseline: { recordedPlanMinCashWon: -500, archivedPfDrawWon: 0 },
+      termSheet: { title: "본PF 추가 대출 거래조건서 초안",
+        rows: [{ label: "추가 대출 필요액", value: "500원" }],
+        notes: ["분석용 초안입니다."], pendingClauses: ["인출 선행조건 확인"] },
+    },
+  };
+  let created = false;
+  await page.route("**/api/backend/projects/basis/pf-liquidity-sizing**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (request.method() === "POST") {
+      expect(request.postDataJSON()).toEqual({ anchorCalculationRunId: snapshot.calculationRunId, stage: "main_pf",
+        basisMode: "supplemental", minimumCashWon: 0, annualInterestRatePct: null, upfrontFeeRatePct: null,
+        availableFromMonth: null, maturityMonth: "2026-02" });
+      created = true;
+      return route.fulfill({ json: paymentPlan });
+    }
+    if (url.pathname.endsWith("/download")) {
+      expect(url.pathname.endsWith("/sizing-saved-9/download")).toBe(true);
+      expect(url.searchParams.get("format")).toBe("xlsx");
+      return route.fulfill({ body: "formula-review-workbook",
+        contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+    }
+    expect(url.searchParams.get("anchor_calculation_run_id")).toBe(snapshot.calculationRunId);
+    return route.fulfill({ json: { records: created ? [{ calculationRunId: paymentPlan.calculationRunId,
+      stage: "main_pf", drawMonth: "2026-01", principalWon: 500 }] : [] } });
+  });
+  await page.route("**/api/backend/projects/basis/calculation-runs/sizing-saved-9", (route) => route.fulfill({ json: paymentPlan }));
+
+  await selector.selectOption(snapshot.calculationRunId);
+  await panel.getByRole("button", { name: "선택 계산으로 PF 초안 생성" }).click();
+  const section = page.locator("details").filter({ has: page.getByText("PF 실행월·필요액 산정과 Term Sheet 초안", { exact: true }) }).first();
+  await section.locator(":scope > summary").click();
+  await section.getByLabel("가정 만기월").fill("2026-02");
+  await section.getByRole("button", { name: "계산하고 분석 초안 저장" }).click();
+  await expect(section.getByRole("heading", { name: paymentPlan.resultSnapshot.termSheet.title })).toBeVisible();
+  await expect(section.getByText("조달안 적용 후 최저잔액 · M9 · 2026-01", { exact: true })).toBeVisible();
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await section.locator(":scope > summary").click();
+  await section.getByLabel("저장 초안 다시 열기").selectOption(paymentPlan.calculationRunId);
+  await section.getByText("거래조건서 미리보기", { exact: true }).click();
+  await expect(section.getByText("추가 대출 필요액", { exact: true })).toBeVisible();
+  const download = page.waitForEvent("download");
+  await section.getByRole("button", { name: "월별 수식 Excel" }).click();
+  expect((await download).suggestedFilename()).toBe("본PF 조달 검토 초안.xlsx");
+});

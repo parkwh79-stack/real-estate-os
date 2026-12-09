@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { PfLiquiditySizing } from "../../../../components/feasibility/pf-liquidity-sizing";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useParams, useSearchParams } from "next/navigation";
 import { AlertTriangle, ArrowLeft, Calculator, Loader2, PlayCircle, RefreshCw, ShieldCheck, TrendingDown, Wallet } from "lucide-react";
@@ -243,7 +244,10 @@ function CashflowWorkspace({ projectId, requestedRunId, track }: {
 
       {cashflow?.artifactType === "calculation_run" && cashflow.runId && !loading && !running && !buildingFeas
         ? <><CashflowExportOptions projectId={projectId} runId={cashflow.runId} />
-          <CashflowWorkbookEdits key={`workbook-edits-${projectId}`} projectId={projectId} track={track} /></> : null}
+          <CashflowWorkbookEdits key={`workbook-edits-${projectId}`} projectId={projectId} track={track} />
+          {cashflow.periodBasis?.kind === "calendar_monthly" ? <PfLiquiditySizing key={`pf-sizing-${cashflow.runId}`}
+            projectId={projectId} runId={cashflow.runId}
+            supportsReplacement={(cashflow.inputSnapshot?.capturedWorkbookCashFlow as { sourceProfile?: string } | undefined)?.sourceProfile === "sangbong-sale-feasibility"} /> : null}</> : null}
 
       {!viewingSavedRun ? <>
         <CashFlowRecalculationBasisSelector value={recalculationBasis} onChange={setRecalculationBasis} disabled={loading || running || buildingFeas} />
